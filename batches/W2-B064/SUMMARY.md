@@ -210,3 +210,96 @@ Some(0), endpos}`; промах → `ent: None, endpos=to`. Entity-полови�
 Осталось интегратору: подставить `BspTraceHook` в живой `EngineHooks`
 при загруженной карте (сейчас поведение по умолчанию не тронуто);
 brush-сабмодели/студии и area-tree клип — прежний периметр.
+
+## DELTA.LST
+
+Baseline до правок: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064lst cargo test` —
+**GREEN, 27 unit + 1 integration passed / 0 failed** (+0 doc).
+
+### Разобранный формат (net_encode.c: Delta_InitFields/ParseTable/ParseField,
+токенизатор COM_ParseFile из common.c; сверено с реальным
+`/home/heratxd/Games/cs16/cstrike/delta.lst`, только чтение)
+
+Секция на структуру (порядок секций любой, 8 структур `dt_info`):
+`<struct> <none|gamedll|clientdll> [encodeFunc] { ... }`; для `none`
+func = `"null"`. Внутри — `DEFINE_DELTA( name, FLAGS, bits, multiplier )`
+и `DEFINE_DELTA_POST( name, FLAGS, bits, multiplier, post_multiplier )`,
+FLAGS — `DT_*`-токены через `|` до запятой (неизвестные токены C молча
+игнорирует). Запятая после `)` опциональна (C подглядывает токен и
+откатывает, если не `,`). Токенизатор: пропуск пробелов/`//`-комментариев
+до конца строки, `"`-строки, одиночные `{ } ( ) ' ,`, слова до пробела/
+разделителя. Имя поля валидируется по статическому `*_fields[]` структуры
+(регистр важен, `Q_strcmp`), имя структуры — без регистра (`Q_stricmp`).
+После всех секций C безусловно делает `Delta_AddField(event_t,
+velocity[0..2], DT_FLOAT|DT_SIGNED, 16, 8.0, 1.0)` (пропуск существующих).
+Повторная секция той же структуры в C сбрасывает `numFields` — у нас
+заменяет предыдущую. Отступление от C (осознанное): `|` — ещё и
+разделитель токенов, поэтому `DT_SIGNED|DT_FLOAT` без пробелов даёт те же
+флаги (в C это одно неизвестное слово → flags=0). Числа — префиксные
+`Q_atoi`/`Q_atof`; мусор без цифр в Rust = `Err` (в C молча 0).
+
+Реальный CS-файл: 7 секций (movevars_t нет) — clientdata_t none 47
+полей, entity_state_t gamedll Entity_Encode 52, entity_state_player_t
+gamedll Player_Encode 48, custom_entity_state_t gamedll Custom_Encode 19
+(вкл. `DEFINE_DELTA_POST scale/animtime ..., 0.1`), usercmd_t none 15
+(без weaponselect; порядок viewangles[1] перед [0]), weapon_data_t none
+18, event_t none 14 + 3 авто-velocity = 17.
+
+### Реализовано (только `batches/W2-B064/`, фасад не тронут)
+
+- `pub fn parse_delta_lst(text:&str)->Result<Vec<DeltaTableDef>,String>` —
+  `DeltaFieldDef{name,flags,bits,multiplier,post_multiplier}` +
+  `DeltaTableDef{name,encode_dll,encode_func,custom_encode,fields}`
+  (custom: `CUSTOM_NONE=0/SERVER_ENCODE=1/CLIENT_ENCODE=2`); неизвестная
+  структура/поле, нет `{`, обрезанное поле → `Err` (C-аналоги
+  `Sys_Error`/`Host_Error`); авто-velocity добавляется только если секция
+  event_t есть в файле (секция не изобретается).
+- Применение поверх builtin: `pub fn delta_fields_with_lst(table, parsed,
+  large_coord)` и холдер `DeltaTables{parse,get,fields_for}` — таблица из
+  файла (даже пустая) побеждает, иначе `builtin_delta_fields` (для
+  movevars_t без секции — точный C-хардкод `Delta_Init`). Конверсия —
+  `delta_table_def_to_fields`: name/offset/size резолвятся по builtin-
+  носителю (`usercmd_t`/`movevars_t`/`entity_state_*`); для
+  `event_t`/`clientdata_t`/`weapon_data_t` (носителя в батче нет) —
+  offset/size 0, интегратор мапит на свои структуры.
+- Интеграция у оркестратора: хранить `DeltaTables::parse(text)` и в
+  `EngineHooks::delta_fields` вернуть `self.lst.fields_for(table, false)`;
+  дефолт трейта (builtin) не изменён.
+
+### Тесты
+
+`CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064lst cargo test` —
+**GREEN, 29 unit + 1 bsp + 1 delta_lst_live passed / 0 failed** (+0 doc;
+остались 2 предсуществующих warning в нетронутом коде: `self.time =
+self.time` lib и `unused_mut` в trace-тесте lib-test).
+
+- новые unit (+2): `delta_lst_synthetic_parse_and_roundtrip` (синтетика:
+  комментарии, unspaced `|`, пропущенные запятые; parse→override→
+  `delta_write_field`/`delta_read_field` roundtrip usercmd целиком и
+  entity origin[0]; movevars fallback = builtin, modelindex bits 10 ≠
+  builtin 11), `delta_lst_parse_errors` (пустой/комментарий = Ok0,
+  unknown struct/field, нет `{`, нет `)`/`,` , EOF → Err).
+- новый integration `tests/delta_lst_live.rs` (skip без файла; поиск:
+  DELTA_LST → CS16_DIR/cstrike/delta.lst → CS16_DIR/delta.lst → известные
+  пути): дословно при `CS16_DIR=/home/heratxd/Games/cs16`:
+  `table clientdata_t none null fields=47`,
+  `table entity_state_t gamedll Entity_Encode fields=52`,
+  `table entity_state_player_t gamedll Player_Encode fields=48`,
+  `table custom_entity_state_t gamedll Custom_Encode fields=19`,
+  `table usercmd_t none null fields=15`,
+  `table weapon_data_t none null fields=18`,
+  `table event_t none null fields=17`,
+  `live delta.lst ok: 7 tables from "/home/heratxd/Games/cs16/cstrike/delta.lst"`;
+  + roundtrip по реальной usercmd-таблице (forwardmove 100.0 при 12 бит).
+
+### Остаток (интегратор)
+
+- Подключить `DeltaTables` в живой `EngineHooks::delta_fields` (дефолт
+  трейта по-прежнему builtin) и `customEncode=gamedll`-колбэки
+  (`Delta_AddEncoder`: Entity_Encode/Player_Encode/Custom_Encode) —
+  здесь по-прежнему не вызываются (все поля активны).
+- Носители `event_t`/`clientdata_t`/`weapon_data_t` в батче отсутствуют:
+  их parsed-поля идут с offset/size 0 до мапинга на реальные структуры.
+- Расхождения с C: `|`-разделитель (см. выше); авто-velocity без секции
+  event_t в файле не создаётся (C создал бы поля на неинициализированной
+  таблице); дубли полей внутри секции не проверяются (как в C).

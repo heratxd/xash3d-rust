@@ -119,6 +119,17 @@ pub const SOLID_BBOX: i32 = 2;
 pub const SOLID_SLIDEBOX: i32 = 3;
 pub const SOLID_BSP: i32 = 4;
 pub const SOLID_CUSTOM: i32 = 5;
+// const.h contents (минимум для TraceRes.inwater)
+pub const CONTENTS_EMPTY: i32 = -1;
+pub const CONTENTS_SOLID: i32 = -2;
+pub const CONTENTS_WATER: i32 = -3;
+pub const CONTENTS_SLIME: i32 = -4;
+pub const CONTENTS_LAVA: i32 = -5;
+
+/// Вода ли это по листовому contents (C: WATER/SLIME/LAVA — fInWater).
+pub fn is_water_contents(contents: i32) -> bool {
+    matches!(contents, CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA)
+}
 // resourcetype_t (custom.h)
 pub type ResType = i32;
 pub const T_SOUND: ResType = 0;
@@ -505,6 +516,7 @@ pub struct SvClient {
     pub fakeclient: bool,
     pub hltv_proxy: bool,
     pub frames: Vec<ClientFrame>,
+    pub inwater: bool,
     // netchan subset
     pub remote: NetAddr,
     pub qport: i32,
@@ -942,8 +954,14 @@ pub trait Transport {
     fn add_to_master(&mut self, _from: &NetAddr, _line: &str) {}
 }
 
-#[derive(Clone, Debug)]
-pub struct TraceRes { pub ent: Option<usize>, pub endpos: Vec3 }
+#[derive(Clone, Debug, Default)]
+pub struct TraceRes {
+    pub ent: Option<usize>,
+    pub endpos: Vec3,
+    /// Точка конца в воде: hull0-contents(endpos) ∈ {WATER, SLIME, LAVA}
+    /// (ставит BSP-хук после трейса; `false` у нейтрального трейта).
+    pub inwater: bool,
+}
 
 // ---------------------------------------------------------------- delta codec
 // Port of the delta core of `net_encode.c` (Delta_CompareField /
@@ -1298,6 +1316,333 @@ pub fn builtin_delta_fields(table: &str, large_coord: bool) -> Vec<DeltaField> {
         "entity_state_t" | "entity_state_player_t" | "custom_entity_state_t" => builtin_entity_fields(),
         _ => Vec::new(),
     }
+}
+
+// ---- delta.lst parser (net_encode.c Delta_InitFields / Delta_ParseTable /
+// Delta_ParseField, tokenizer = COM_ParseFile in common.c) ----
+// File grammar (one section per struct, sections in any order):
+//   <struct> <none|gamedll|clientdll> [encodeFunc] {
+//       DEFINE_DELTA( name, FLAGS, bits, multiplier ),
+//       DEFINE_DELTA_POST( name, FLAGS, bits, multiplier, post_multiplier )
+//   }
+// FLAGS = DT_* tokens joined by '|' (unknown tokens ignored, as in C).
+// The trailing ',' after ')' is optional (C peeks and rewinds if absent).
+// After the last section C appends event_t.velocity[0..2] unconditionally
+// (Delta_AddField: skipped when already present); mirrored here only when
+// an event_t section exists (no section is invented).
+
+/// `CUSTOM_NONE` (net_encode.h: encodeDll `none`).
+pub const CUSTOM_NONE: i32 = 0;
+/// `CUSTOM_SERVER_ENCODE` (encodeDll `gamedll`).
+pub const CUSTOM_SERVER_ENCODE: i32 = 1;
+/// `CUSTOM_CLIENT_ENCODE` (encodeDll `clientdll`).
+pub const CUSTOM_CLIENT_ENCODE: i32 = 2;
+
+/// One parsed `DEFINE_DELTA[_POST]` line (owned twin of `DeltaField`:
+/// the carrier offset/size are resolved only on `DeltaField` conversion).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaFieldDef {
+    pub name: String,
+    pub flags: i32,
+    pub bits: i32,
+    pub multiplier: f32,
+    pub post_multiplier: f32,
+}
+
+/// One parsed `delta.lst` section (`delta_info_t` subset: name, encoder
+/// dll/func, custom-encode kind, and the active field list in file order).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaTableDef {
+    pub name: String,
+    pub encode_dll: String,
+    pub encode_func: String,
+    pub custom_encode: i32,
+    pub fields: Vec<DeltaFieldDef>,
+}
+
+/// Parsed `delta.lst` tables; the integrator stores one and overrides
+/// `EngineHooks::delta_fields` to return `fields_for(table, large_coord)`
+/// (parsed table when present, `builtin_delta_fields` otherwise — exactly
+/// the C precedence: file table wins, hard-coded movevars only as fallback).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeltaTables {
+    pub tables: Vec<DeltaTableDef>,
+}
+impl DeltaTables {
+    /// Parse `delta.lst` text (see [`parse_delta_lst`]).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Ok(DeltaTables { tables: parse_delta_lst(text)? })
+    }
+    /// Table by name (case-insensitive, as `Delta_FindStruct`).
+    pub fn get(&self, table: &str) -> Option<&DeltaTableDef> {
+        self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table))
+    }
+    /// Active fields for `table`: the parsed `delta.lst` table converted to
+    /// carrier descriptors when present, else the built-in fallback.
+    pub fn fields_for(&self, table: &str, large_coord: bool) -> Vec<DeltaField> {
+        delta_fields_with_lst(table, &self.tables, large_coord)
+    }
+}
+
+fn lst_canonical_table(name: &str) -> Option<&'static str> {
+    DELTA_TABLE_NAMES.iter().copied().find(|t| t.eq_ignore_ascii_case(name))
+}
+fn lst_field_names(table: &str) -> &'static [&'static str] {
+    match table {
+        "usercmd_t" => &CMD_FIELD_NAMES,
+        "movevars_t" => &PM_FIELD_NAMES,
+        "event_t" => &EV_FIELD_NAMES,
+        "weapon_data_t" => &WD_FIELD_NAMES,
+        "clientdata_t" => &CD_FIELD_NAMES,
+        "entity_state_t" | "entity_state_player_t" | "custom_entity_state_t" => &ENT_FIELD_NAMES,
+        _ => &[],
+    }
+}
+
+/// Tokenizer mirroring `COM_ParseFile` (common.c): whitespace/`//`-comment
+/// skip, `"`-quoted strings, single-char tokens `{ } ( ) ' ,`, regular words
+/// up to whitespace or a single-char delimiter. Deviation: `|` is also a
+/// delimiter token, so `DT_SIGNED|DT_FLOAT` (no spaces) parses the same as
+/// the spaced form C requires (C would read one unknown word, flags = 0).
+struct LstTokens {
+    chars: Vec<char>,
+    pos: usize,
+}
+impl LstTokens {
+    fn new(text: &str) -> Self { LstTokens { chars: text.chars().collect(), pos: 0 } }
+    fn next_token(&mut self) -> Option<String> {
+        loop {
+            while self.pos < self.chars.len() && self.chars[self.pos] <= ' ' {
+                self.pos += 1;
+            }
+            if self.pos + 1 < self.chars.len() && self.chars[self.pos] == '/' && self.chars[self.pos + 1] == '/' {
+                while self.pos < self.chars.len() && self.chars[self.pos] != '\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if self.pos >= self.chars.len() { return None; }
+        let c = self.chars[self.pos];
+        if c == '"' {
+            self.pos += 1;
+            let mut s = String::new();
+            while self.pos < self.chars.len() {
+                let c = self.chars[self.pos];
+                self.pos += 1;
+                if c == '\\' && self.pos < self.chars.len() && self.chars[self.pos] == '"' {
+                    s.push('"');
+                    self.pos += 1;
+                    continue;
+                }
+                if c == '"' { break; }
+                s.push(c);
+            }
+            return Some(s);
+        }
+        if matches!(c, '{' | '}' | '(' | ')' | '\'' | ',' | '|') {
+            self.pos += 1;
+            return Some(c.to_string());
+        }
+        let mut s = String::new();
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            if c <= ' ' || matches!(c, '{' | '}' | '(' | ')' | '\'' | ',' | '|') { break; }
+            s.push(c);
+            self.pos += 1;
+        }
+        Some(s)
+    }
+    fn expect(&mut self, want: &str, ctx: &str) -> Result<String, String> {
+        match self.next_token() {
+            Some(t) if t == want => Ok(t),
+            Some(t) => Err(format!("delta.lst: {}: expected '{}', found '{}'", ctx, want, t)),
+            None => Err(format!("delta.lst: {}: expected '{}', found end of file", ctx, want)),
+        }
+    }
+    fn next_or_err(&mut self, ctx: &str) -> Result<String, String> {
+        self.next_token().ok_or_else(|| format!("delta.lst: {}: unexpected end of file", ctx))
+    }
+}
+
+/// `Q_atoi`/`Q_atof` prefix semantics, as an error when there is no number.
+fn lst_atoi(tok: &str) -> Result<i32, String> {
+    let t: String = tok.chars().take_while(|&c| c.is_ascii_digit() || c == '-' || c == '+').collect();
+    let digits: String = t.trim_start_matches(|c| c == '-' || c == '+').to_string();
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("delta.lst: expected integer bits, found '{}'", tok));
+    }
+    t.parse::<i32>().map_err(|_| format!("delta.lst: bits out of range: '{}'", tok))
+}
+fn lst_atof(tok: &str) -> Result<f32, String> {
+    let mut end = 0usize;
+    for (i, c) in tok.char_indices() {
+        let ok = c.is_ascii_digit() || c == '.' || ((c == '-' || c == '+') && (i == 0 || matches!(tok.as_bytes()[i - 1], b'e' | b'E'))) || c == 'e' || c == 'E';
+        if !ok { break; }
+        end = i + c.len_utf8();
+    }
+    if end == 0 {
+        return Err(format!("delta.lst: expected float multiplier, found '{}'", tok));
+    }
+    tok[..end].parse::<f32>().map_err(|_| format!("delta.lst: bad float multiplier '{}'", tok))
+}
+
+/// `Delta_ParseField`: `( name , FLAGS , bits , mult [, post] )` where FLAGS
+/// is `DT_*` tokens separated by `|` (unknown tokens ignored, as in C) and
+/// terminated by `,`; the optional trailing `,` is consumed when present.
+fn lst_parse_field(ts: &mut LstTokens, table: &str, b_post: bool) -> Result<DeltaFieldDef, String> {
+    let ctx = format!("{} field", table);
+    ts.expect("(", &ctx)?;
+    let name = ts.next_or_err(&format!("{}: missing field name", ctx))?;
+    if !lst_field_names(table).contains(&name.as_str()) {
+        return Err(format!("delta.lst: unknown field '{}' for struct '{}'", name, table));
+    }
+    ts.expect(",", &format!("{}: after field name '{}'", ctx, name))?;
+    let mut flags = 0i32;
+    loop {
+        let tok = ts.next_or_err(&format!("{}: flags of '{}'", ctx, name))?;
+        if tok == "," { break; }
+        if tok == "|" { continue; }
+        flags |= match tok.as_str() {
+            "DT_BYTE" => DT_BYTE,
+            "DT_SHORT" => DT_SHORT,
+            "DT_FLOAT" => DT_FLOAT,
+            "DT_INTEGER" => DT_INTEGER,
+            "DT_ANGLE" => DT_ANGLE,
+            "DT_TIMEWINDOW_8" => DT_TIMEWINDOW_8,
+            "DT_TIMEWINDOW_BIG" => DT_TIMEWINDOW_BIG,
+            "DT_STRING" => DT_STRING,
+            "DT_SIGNED" => DT_SIGNED,
+            _ => 0,
+        };
+    }
+    let bits_tok = ts.next_or_err(&format!("{}: bits of '{}'", ctx, name))?;
+    let bits = lst_atoi(&bits_tok)?;
+    ts.expect(",", &format!("{}: after bits of '{}'", ctx, name))?;
+    let mult_tok = ts.next_or_err(&format!("{}: multiplier of '{}'", ctx, name))?;
+    let multiplier = lst_atof(&mult_tok)?;
+    let post_multiplier = if b_post {
+        ts.expect(",", &format!("{}: after multiplier of '{}'", ctx, name))?;
+        let post_tok = ts.next_or_err(&format!("{}: post_multiplier of '{}'", ctx, name))?;
+        lst_atof(&post_tok)?
+    } else {
+        1.0
+    };
+    ts.expect(")", &format!("{}: after '{}'", ctx, name))?;
+    // optional ',' post-symbol (C: peek one token, rewind when not ',')
+    let save = ts.pos;
+    match ts.next_token() {
+        Some(t) if t == "," => {}
+        _ => ts.pos = save,
+    }
+    Ok(DeltaFieldDef { name, flags, bits, multiplier, post_multiplier })
+}
+
+/// Parse a whole `delta.lst` (`Delta_InitFields` + `Delta_ParseTable`):
+/// sections of `<struct> <dll> [func] { DEFINE_DELTA[_POST](...)... }` in
+/// any order; a repeated struct section replaces the earlier one (C resets
+/// `numFields` per section). C `Sys_Error`/`Host_Error` cases are returned
+/// as `Err` (unknown struct/field, missing `{`, truncated field, ...).
+pub fn parse_delta_lst(text: &str) -> Result<Vec<DeltaTableDef>, String> {
+    let mut ts = LstTokens::new(text);
+    let mut tables: Vec<DeltaTableDef> = Vec::new();
+    while let Some(tok) = ts.next_token() {
+        let canon = lst_canonical_table(&tok)
+            .ok_or_else(|| format!("delta.lst: unknown struct '{}'", tok))?;
+        let encode_dll = ts.next_or_err(&format!("{}: missing encoder dll", canon))?;
+        let encode_func = if encode_dll.eq_ignore_ascii_case("none") {
+            "null".to_string()
+        } else {
+            ts.next_or_err(&format!("{}: missing encoder func", canon))?
+        };
+        let open = ts.next_or_err(&format!("{}: missing '{{'", canon))?;
+        if open != "{" {
+            return Err(format!("delta.lst: missing '{{' in section {}, found '{}'", canon, open));
+        }
+        let custom_encode = if encode_dll.eq_ignore_ascii_case("none") {
+            CUSTOM_NONE
+        } else if encode_dll.eq_ignore_ascii_case("gamedll") {
+            CUSTOM_SERVER_ENCODE
+        } else if encode_dll.eq_ignore_ascii_case("clientdll") {
+            CUSTOM_CLIENT_ENCODE
+        } else {
+            CUSTOM_NONE
+        };
+        let mut fields = Vec::new();
+        loop {
+            let t = ts.next_or_err(&format!("{}: unexpected end of file in section", canon))?;
+            if t == "DEFINE_DELTA" {
+                fields.push(lst_parse_field(&mut ts, canon, false)?);
+            } else if t == "DEFINE_DELTA_POST" {
+                fields.push(lst_parse_field(&mut ts, canon, true)?);
+            } else if t.starts_with('}') {
+                break;
+            }
+            // any other token is skipped, as in Delta_ParseTable
+        }
+        let def = DeltaTableDef {
+            name: canon.to_string(),
+            encode_dll,
+            encode_func,
+            custom_encode,
+            fields,
+        };
+        if let Some(old) = tables.iter_mut().find(|t| t.name == canon) {
+            *old = def;
+        } else {
+            tables.push(def);
+        }
+    }
+    // Delta_InitFields tail: Delta_AddField(event_t, velocity[i], ...) x3
+    // (skipped per-field when the file already defines it).
+    if let Some(ev) = tables.iter_mut().find(|t| t.name == "event_t") {
+        for nm in ["velocity[0]", "velocity[1]", "velocity[2]"] {
+            if !ev.fields.iter().any(|f| f.name == nm) {
+                ev.fields.push(DeltaFieldDef {
+                    name: nm.to_string(),
+                    flags: DT_FLOAT | DT_SIGNED,
+                    bits: 16,
+                    multiplier: 8.0,
+                    post_multiplier: 1.0,
+                });
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// Convert one parsed table to codec descriptors: name/offset/size are
+/// resolved against the built-in carrier table (the static `*_fields[]`
+/// names are the same list C validates against). Tables without a carrier
+/// struct in this batch (`event_t`/`clientdata_t`/`weapon_data_t`) get
+/// offset/size 0 — the integrator must map them onto its own structs.
+pub fn delta_table_def_to_fields(def: &DeltaTableDef) -> Vec<DeltaField> {
+    let builtin = builtin_delta_fields(&def.name, false);
+    def.fields.iter().map(|f| {
+        if let Some(b) = builtin.iter().find(|b| b.name == f.name.as_str()) {
+            DeltaField { name: b.name, offset: b.offset, size: b.size, flags: f.flags,
+                         multiplier: f.multiplier, post_multiplier: f.post_multiplier,
+                         bits: f.bits, inactive: false }
+        } else {
+            let name: &'static str = lst_field_names(&def.name).iter()
+                .find(|&&n| n == f.name.as_str()).copied().unwrap_or("");
+            DeltaField { name, offset: 0, size: 0, flags: f.flags,
+                         multiplier: f.multiplier, post_multiplier: f.post_multiplier,
+                         bits: f.bits, inactive: false }
+        }
+    }).collect()
+}
+
+/// `delta_fields` applying `delta.lst` tables over the built-ins: when
+/// `parsed` contains `table` (even with zero fields), that table wins
+/// ([`delta_table_def_to_fields`]); otherwise `builtin_delta_fields`
+/// (the hard-coded C `movevars_t` fallback included).
+pub fn delta_fields_with_lst(table: &str, parsed: &[DeltaTableDef], large_coord: bool) -> Vec<DeltaField> {
+    if let Some(def) = parsed.iter().find(|t| t.name.eq_ignore_ascii_case(table)) {
+        return delta_table_def_to_fields(def);
+    }
+    builtin_delta_fields(table, large_coord)
 }
 
 // ---- little-endian byte images (C struct memory) ----
@@ -5214,6 +5559,154 @@ mod tests {
         assert_eq!(f3.multiplier, 16.0);
         assert_eq!(f3.post_multiplier, 8.0);
         assert!(matches!(f3.flags & DT_FLOAT, x if x != 0));
+    }
+
+    // ---- delta.lst parser (Delta_InitFields) ----
+    const SYNTH_LST: &str = r##"
+// synthetic delta.lst (comments, unspaced |, missing trailing commas)
+usercmd_t none
+{
+	DEFINE_DELTA( lerp_msec, DT_SHORT, 9, 1.0 ),
+	DEFINE_DELTA( msec, DT_BYTE, 8, 1.0 ),
+	DEFINE_DELTA( viewangles[1], DT_ANGLE, 16, 1.0 ),
+	DEFINE_DELTA( buttons, DT_SHORT, 16, 1.0 ),
+	DEFINE_DELTA( forwardmove, DT_SIGNED|DT_FLOAT, 12, 1.0 ),
+	DEFINE_DELTA( sidemove, DT_SIGNED | DT_FLOAT, 16, 8.0 ),
+	DEFINE_DELTA( impact_position[0], DT_SIGNED | DT_FLOAT, 16, 8.0 )
+}
+
+entity_state_t gamedll Entity_Encode
+{
+	DEFINE_DELTA( origin[0], DT_SIGNED | DT_FLOAT, 16, 8.0 ),
+	DEFINE_DELTA( modelindex, DT_INTEGER, 10, 1.0 ),
+	DEFINE_DELTA( health, DT_INTEGER | DT_SIGNED, 16, 1.0 ),
+	DEFINE_DELTA( frame, DT_FLOAT, 8, 1.0 )
+}
+
+custom_entity_state_t gamedll Custom_Encode
+{
+	DEFINE_DELTA_POST( scale, DT_FLOAT, 8, 1.0, 0.1 ),
+	DEFINE_DELTA( body, DT_INTEGER, 8, 1.0 )
+}
+
+event_t none
+{
+	DEFINE_DELTA( entindex, DT_INTEGER, 11, 1.0 ),
+	DEFINE_DELTA( ducking, DT_INTEGER, 1, 1.0 )
+}
+"##;
+
+    #[test]
+    fn delta_lst_synthetic_parse_and_roundtrip() {
+        let tables = parse_delta_lst(SYNTH_LST).expect("parse synthetic delta.lst");
+        assert_eq!(tables.len(), 4);
+        assert_eq!(tables[0].name, "usercmd_t");
+        assert_eq!(tables[0].encode_dll, "none");
+        assert_eq!(tables[0].encode_func, "null");
+        assert_eq!(tables[0].custom_encode, CUSTOM_NONE);
+        let uc = &tables[0].fields;
+        assert_eq!(uc.len(), 7);
+        assert_eq!(uc[0].name, "lerp_msec");
+        assert_eq!(uc[0].flags, DT_SHORT);
+        assert_eq!(uc[0].bits, 9);
+        assert_eq!(uc[0].multiplier, 1.0);
+        assert_eq!(uc[0].post_multiplier, 1.0);
+        // unspaced DT_SIGNED|DT_FLOAT must split into both flags
+        assert_eq!(uc[4].name, "forwardmove");
+        assert_eq!(uc[4].flags, DT_FLOAT | DT_SIGNED);
+        assert_eq!(uc[4].bits, 12);
+        assert_eq!(uc[5].multiplier, 8.0);
+        let ent = &tables[1];
+        assert_eq!(ent.name, "entity_state_t");
+        assert_eq!(ent.encode_dll, "gamedll");
+        assert_eq!(ent.encode_func, "Entity_Encode");
+        assert_eq!(ent.custom_encode, CUSTOM_SERVER_ENCODE);
+        assert_eq!(ent.fields.len(), 4);
+        assert_eq!(ent.fields[1].bits, 10);
+        let cust = &tables[2];
+        assert_eq!(cust.fields[0].name, "scale");
+        assert_eq!(cust.fields[0].multiplier, 1.0);
+        assert_eq!(cust.fields[0].post_multiplier, 0.1);
+        assert_eq!(cust.fields[1].post_multiplier, 1.0);
+        // Delta_InitFields tail: event velocity[0..2] auto-added
+        let ev = &tables[3];
+        assert_eq!(ev.fields.len(), 2 + 3);
+        assert_eq!(ev.fields[2].name, "velocity[0]");
+        assert_eq!(ev.fields[2].flags, DT_FLOAT | DT_SIGNED);
+        assert_eq!(ev.fields[2].bits, 16);
+        assert_eq!(ev.fields[4].name, "velocity[2]");
+
+        // override поверх builtin: parsed table wins, absent table falls back
+        let set = DeltaTables { tables };
+        let uc_fields = set.fields_for("usercmd_t", false);
+        assert_eq!(uc_fields.len(), 7);
+        assert_eq!(uc_fields[0].name, "lerp_msec");
+        assert_eq!(uc_fields[0].bits, 9); // builtin было 16
+        assert_eq!(uc_fields[4].flags, DT_FLOAT | DT_SIGNED);
+        let ent_fields = set.fields_for("entity_state_t", false);
+        assert_eq!(ent_fields.len(), 4);
+        assert_eq!(ent_fields.iter().find(|f| f.name == "modelindex").unwrap().bits, 10); // builtin 11
+        let mv_fields = set.fields_for("movevars_t", false);
+        let mv_builtin = builtin_delta_fields("movevars_t", false);
+        assert_eq!(mv_fields.len(), mv_builtin.len());
+        assert_eq!(mv_fields[0].name, mv_builtin[0].name);
+        assert_eq!(mv_fields[0].bits, mv_builtin[0].bits);
+
+        // roundtrip: parse -> encode field -> decode (usercmd, byte image)
+        let from = UserCmd::default();
+        let mut to = UserCmd::default();
+        to.lerp_msec = 42;
+        to.msec = 20;
+        to.viewangles = [0.0, 90.0, 0.0];
+        to.buttons = 1 | (1 << 9);
+        to.forwardmove = 100.0; // 12 bits, mult 1.0: exact
+        to.sidemove = -2.25; // 16 bits, mult 8.0: exact on 1/8
+        to.impact_position = [1.5, 0.0, 0.0];
+        let fb = usercmd_to_bytes(&from);
+        let tb = usercmd_to_bytes(&to);
+        let mut buf = BitBuf::new();
+        for f in &uc_fields { delta_write_field(&mut buf, f, &fb, &tb, 0.0); }
+        let mut r = BitReader::new(buf.data.clone());
+        let mut outb = fb.clone();
+        for f in &uc_fields { delta_read_field(&mut r, f, &fb, &mut outb, 0.0); }
+        let out = usercmd_from_bytes(&outb);
+        assert_eq!(out.lerp_msec, 42);
+        assert_eq!(out.msec, 20);
+        assert!((out.viewangles[1] - 90.0).abs() < 0.01, "{}", out.viewangles[1]);
+        assert_eq!(out.buttons, 1 | (1 << 9));
+        assert_eq!(out.forwardmove, 100.0);
+        assert_eq!(out.sidemove, -2.25);
+        assert_eq!(out.impact_position[0], 1.5);
+
+        // roundtrip одного поля entity_state (origin[0], mult 8.0)
+        let f0 = ent_fields.iter().find(|f| f.name == "origin[0]").unwrap();
+        let efrom = EntityState::default();
+        let mut eto = EntityState::default();
+        eto.origin = [100.0, 0.0, 0.0];
+        let efb = entity_state_to_bytes(&efrom);
+        let etb = entity_state_to_bytes(&eto);
+        let mut ebuf = BitBuf::new();
+        assert!(delta_write_field(&mut ebuf, f0, &efb, &etb, 0.0));
+        let mut er = BitReader::new(ebuf.data.clone());
+        let mut eoutb = efb.clone();
+        assert!(delta_read_field(&mut er, f0, &efb, &mut eoutb, 0.0));
+        let eout = entity_state_from_bytes(&eoutb);
+        assert_eq!(eout.origin[0], 100.0);
+    }
+
+    #[test]
+    fn delta_lst_parse_errors() {
+        assert_eq!(parse_delta_lst("").unwrap().len(), 0);
+        assert_eq!(parse_delta_lst("// only a comment\n").unwrap().len(), 0);
+        assert!(parse_delta_lst("bogus_t none { }").unwrap_err().contains("unknown struct"));
+        assert!(parse_delta_lst("usercmd_t none DEFINE_DELTA( msec, DT_BYTE, 8, 1.0 )")
+            .unwrap_err().contains("missing '{'"));
+        assert!(parse_delta_lst("usercmd_t none { DEFINE_DELTA( nope, DT_BYTE, 8, 1.0 ) }")
+            .unwrap_err().contains("unknown field"));
+        assert!(parse_delta_lst("usercmd_t none { DEFINE_DELTA( msec, DT_BYTE, 8, 1.0 }")
+            .is_err());
+        assert!(parse_delta_lst("usercmd_t none { DEFINE_DELTA( msec DT_BYTE, 8, 1.0 ) }").is_err());
+        assert!(parse_delta_lst("usercmd_t none {").is_err());
     }
 
     #[test]
