@@ -3142,6 +3142,22 @@ impl RealClientHost {
     /// Авто-загрузки при connect здесь НЕТ сознательно: вызов только
     /// явный, по pub-методу; подключение к client-connect — отдельный
     /// wiring-проход (см. SUMMARY "RUNTIME WORLD MODEL").
+    /// SERVER SPAWN: применить серверную точку спавна (W2-B070
+    /// `primary_player_spawn`) к камере/физике. Фасад зовёт это после
+    /// загрузки мира, если серверная сторона поднялась; клиентский скан
+    /// entity-лампа в `load_world_model` остаётся фолбэком.
+    pub fn apply_server_spawn(&mut self, org: [f32; 3], ang: [f32; 3]) {
+        self.view_state.origin = org;
+        self.view_state.angles = ang;
+        self.view_state.view_ofs = [0.0, 0.0, 28.0];
+        if self.player_world.is_some() {
+            self.player_state = w2_b074::PlayerState {
+                origin: [org[0], org[1], org[2] + 36.0],
+                ..Default::default()
+            };
+        }
+    }
+
     pub fn load_world_model(&mut self, map_name: &str) -> Result<usize, String> {
         let path = world_map_path(map_name)
             .ok_or_else(|| format!("load_world_model: empty map name '{map_name}'"))?;

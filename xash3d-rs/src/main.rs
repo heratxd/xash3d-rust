@@ -98,8 +98,18 @@ fn main() {
     // Optional world load for render smoke: XASH_RUST_MAP=<name> (e.g. awp_lego_2)
     if let Ok(map) = std::env::var("XASH_RUST_MAP") {
         if !map.is_empty() {
+            // SERVER SPAWN: точка спавна с сервера (W2-B070), мир — клиентом.
+            let spawn = svc.server_spawn_point(&map);
             match svc.load_world_model_for_render(&map) {
-                Ok(n) => eprintln!("[rust-engine] world loaded: {} ({} surfaces)", map, n),
+                Ok(n) => {
+                    eprintln!("[rust-engine] world loaded: {} ({} surfaces)", map, n);
+                    if let Some((org, ang)) = spawn {
+                        if let Some(cl) = svc.cl_host_mut() {
+                            cl.apply_server_spawn(org, ang);
+                        }
+                        eprintln!("[rust-engine] server spawn: {:?} {:?}", org, ang);
+                    }
+                }
                 Err(e) => eprintln!("[rust-engine] WARNING: world load failed: {}", e),
             }
         }

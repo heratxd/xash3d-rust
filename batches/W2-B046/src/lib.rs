@@ -2170,6 +2170,26 @@ impl RealHostServices {
         }
     }
 
+    /// SERVER SPAWN: загрузить карту серверной стороной (W2-B070
+    /// `sv_spawn_server` + `sv_level_init` → `spawn_entities`) и вернуть
+    /// первичную точку спавна игрока оттуда. Клиентский мир грузится всё
+    /// тем же путём, что и раньше; точка спавна берётся с сервера, а не
+    /// клиентским сканом entity-лампа.
+    /// Возвращает `(origin, angles)`; `None` — сервер не поднялся.
+    pub fn server_spawn_point(&mut self, map_name: &str) -> Option<([f32; 3], [f32; 3])> {
+        self.ensure_sv_host();
+        let (host, state) = match (&mut self.sv_host, &mut self.sv_state) {
+            (Some(h), Some(s)) => (h, s),
+            _ => return None,
+        };
+        state.sv_init_game(host);
+        if !state.sv_spawn_server(host, map_name, None) {
+            return None;
+        }
+        state.sv_level_init(host, map_name, None, None, false);
+        host.primary_player_spawn().map(|s| (s.origin, s.angles))
+    }
+
     /// RUNTIME WORLD LOAD: есть ли загруженный мир у cl-хоста
     /// ([`w2_b019::RealClientHost::has_world_model`]). `false`, если хост
     /// ещё не построен; ленивое конструирование здесь НЕ выполняется.
