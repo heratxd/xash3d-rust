@@ -519,68 +519,83 @@ pub fn scale_alpha_cb(alpha: c_int, enable: bool, factor: f32) -> c_int {
 }
 
 // Состояние Con_UtfProcessChar (Utils.cpp:435-501, ветка FWGS):
-// function-static m/k/uc → три статика. Потокобезопасность не обещается
-// (как в C++ — process-global); интегратор при нужде сериализует.
-pub static mut CON_UTF_M: c_int = -1;
-pub static mut CON_UTF_K: c_int = 0;
-pub static mut CON_UTF_UC: c_int = 0;
+// function-static m/k/uc. В C++ — process-global-статики без синхронизации;
+// здесь — один `static` Mutex: наблюдаемое однопоточное поведение то же
+// (C-static), конкурентные вызовы сериализуются вместо UB. Интегратору:
+// W3-B144 держит thread-local вариант — на склейке оставить этот канон.
+struct ConUtfState {
+    m: c_int,
+    k: c_int,
+    uc: c_int,
+}
+static CON_UTF_STATE: std::sync::Mutex<ConUtfState> =
+    std::sync::Mutex::new(ConUtfState { m: -1, k: 0, uc: 0 });
+
+/// Снимок состояния декодера `(m, k, uc)` (для тестов/интегратора).
+pub fn con_utf_state() -> (c_int, c_int, c_int) {
+    let st = CON_UTF_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    (st.m, st.k, st.uc)
+}
 
 /// Сбросить/вернуть состояние декодера (для тестов/интегратора).
 pub fn con_utf_reset() {
-    unsafe {
-        *core::ptr::addr_of_mut!(CON_UTF_M) = -1;
-        *core::ptr::addr_of_mut!(CON_UTF_K) = 0;
-        *core::ptr::addr_of_mut!(CON_UTF_UC) = 0;
-    }
+    let mut st = CON_UTF_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    st.m = -1;
+    st.k = 0;
+    st.uc = 0;
 }
 
 /// C: `Con_UtfProcessChar(in)` (Utils.cpp:435, FWGS-ветка) — дословный порт.
 pub fn con_utf_process_char(input: c_int) -> c_int {
-    unsafe {
-        let m_ptr = core::ptr::addr_of_mut!(CON_UTF_M);
-        let k_ptr = core::ptr::addr_of_mut!(CON_UTF_K);
-        let uc_ptr = core::ptr::addr_of_mut!(CON_UTF_UC);
-        if input == 0 {
-            *m_ptr = -1;
-            *k_ptr = 0;
-            *uc_ptr = 0;
-            return 0;
-        }
-        if *m_ptr == -1 {
-            *uc_ptr = 0;
-            if input >= 0xF8 {
-                return 0;
-            } else if input >= 0xF0 {
-                *uc_ptr = input & 0x07;
-                *m_ptr = 3;
-            } else if input >= 0xE0 {
-                *uc_ptr = input & 0x0F;
-                *m_ptr = 2;
-            } else if input >= 0xC0 {
-                *uc_ptr = input & 0x1F;
-                *m_ptr = 1;
-            } else if input <= 0x7F {
-                return input;
-            }
-            *k_ptr = 0;
-            return 0;
-        }
-        if *k_ptr <= *m_ptr {
-            *uc_ptr <<= 6;
-            *uc_ptr += input & 0x3F;
-            *k_ptr += 1;
-        }
-        if input > 0xBF || *m_ptr < 0 {
-            *m_ptr = -1;
-            return 0;
-        }
-        if *k_ptr == *m_ptr {
-            *k_ptr = -1;
-            *m_ptr = -1;
-            return *uc_ptr;
-        }
-        0
+    let mut st = CON_UTF_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    // Disjoint-field reborrows через raw-указатели на поля того же lock:
+    // компилятор не видит disjointness через tuple из &mut — берём адреса.
+    let (m_ptr, k_ptr, uc_ptr) = (
+        &mut st.m as *mut c_int,
+        &mut st.k as *mut c_int,
+        &mut st.uc as *mut c_int,
+    );
+    let (m_ptr, k_ptr, uc_ptr) = unsafe { (&mut *m_ptr, &mut *k_ptr, &mut *uc_ptr) };
+    if input == 0 {
+        *m_ptr = -1;
+        *k_ptr = 0;
+        *uc_ptr = 0;
+        return 0;
     }
+    if *m_ptr == -1 {
+        *uc_ptr = 0;
+        if input >= 0xF8 {
+            return 0;
+        } else if input >= 0xF0 {
+            *uc_ptr = input & 0x07;
+            *m_ptr = 3;
+        } else if input >= 0xE0 {
+            *uc_ptr = input & 0x0F;
+            *m_ptr = 2;
+        } else if input >= 0xC0 {
+            *uc_ptr = input & 0x1F;
+            *m_ptr = 1;
+        } else if input <= 0x7F {
+            return input;
+        }
+        *k_ptr = 0;
+        return 0;
+    }
+    if *k_ptr <= *m_ptr {
+        *uc_ptr <<= 6;
+        *uc_ptr += input & 0x3F;
+        *k_ptr += 1;
+    }
+    if input > 0xBF || *m_ptr < 0 {
+        *m_ptr = -1;
+        return 0;
+    }
+    if *k_ptr == *m_ptr {
+        *k_ptr = -1;
+        *m_ptr = -1;
+        return *uc_ptr;
+    }
+    0
 }
 
 unsafe fn cstr_bytes(p: *const c_char) -> &'static [u8] {

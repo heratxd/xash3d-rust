@@ -244,14 +244,23 @@ impl UtfCharEngine for UtfProcessor {
     }
 }
 
-std::thread_local! {
-    static CON_UTF_STATE: std::cell::RefCell<UtfProcessor> =
-        std::cell::RefCell::new(UtfProcessor::new());
-}
-/// `Con_UtfProcessChar(int)` (Utils.cpp:435): статическое состояние в C++
-/// заменено thread-local (расхождение при многопоточности — см. NEEDS).
+// REMAINING audit (2026-12-19): в C++ состояние Con_UtfProcessChar —
+// process-global function-static. Канон после аудита — global `Mutex`
+// (W3-B135, `CON_UTF_STATE` там), этот global-вариант ему эквивалентен.
+// Thread-local вариант убран: на склейке интегратор берёт ОДИН из двух
+// глобалок (здесь/в B135) и зовёт его из UtfProcessor-адаптера.
+static CON_UTF_STATE: std::sync::Mutex<UtfProcessor> =
+    std::sync::Mutex::new(UtfProcessor { m: -1, k: 0, uc: 0 });
+/// `Con_UtfProcessChar(int)` (Utils.cpp:435): process-global состояние,
+/// сериализовано мьютексом (в C++ конкурентные вызовы — UB).
 pub fn con_utf_process_char(input: i32) -> i32 {
-    CON_UTF_STATE.with(|s| s.borrow_mut().process_char(input))
+    let mut st = CON_UTF_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    st.process_char(input)
+}
+/// Сброс глобального состояния (для тестов/интегратора).
+pub fn con_utf_reset() {
+    let mut st = CON_UTF_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    st.reset();
 }
 
 /// Таблица cp1251 (Utils.cpp:413-422) для ветки `XASH_DISABLE_FWGS_EXTENSIONS`.

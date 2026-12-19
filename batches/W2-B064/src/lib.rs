@@ -113,7 +113,12 @@ pub const MOVETYPE_WALK: i32 = 3;
 pub const MOVETYPE_NOCLIP: i32 = 8;
 pub const MOVETYPE_FOLLOW: i32 = 12;
 pub const MOVETYPE_PUSHSTEP: i32 = 13;
+pub const SOLID_NOT: i32 = 0;
+pub const SOLID_TRIGGER: i32 = 1;
+pub const SOLID_BBOX: i32 = 2;
+pub const SOLID_SLIDEBOX: i32 = 3;
 pub const SOLID_BSP: i32 = 4;
+pub const SOLID_CUSTOM: i32 = 5;
 // resourcetype_t (custom.h)
 pub type ResType = i32;
 pub const T_SOUND: ResType = 0;
@@ -891,6 +896,31 @@ pub fn escape_command(s: &str) -> String {
 }
 fn deg2rad(d: f32) -> f32 { d * std::f32::consts::PI / 180.0 }
 fn vec_len(v: Vec3) -> f32 { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() }
+fn vec_sub(a: Vec3, b: Vec3) -> Vec3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn lerp_vec(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+/// Slab entry parameter of segment `from → to` into the AABB, if any.
+/// Returns entry `t` in `[0, 1]` (0 = start inside/on the box).
+fn seg_aabb_entry(from: Vec3, to: Vec3, mins: Vec3, maxs: Vec3) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    for i in 0..3 {
+        let d = to[i] - from[i];
+        if d == 0.0 {
+            if from[i] < mins[i] || from[i] > maxs[i] { return None; }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (mins[i] - from[i]) * inv;
+            let mut t1 = (maxs[i] - from[i]) * inv;
+            if t0 > t1 { std::mem::swap(&mut t0, &mut t1); }
+            if t0 > tmin { tmin = t0; }
+            if t1 < tmax { tmax = t1; }
+            if tmin > tmax { return None; }
+        }
+    }
+    Some(tmin)
+}
 fn dot(a: Vec3, b: Vec3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 
 // ------------------------------------------------------------------- traits
@@ -1854,6 +1884,17 @@ pub trait EngineHooks {
     fn trace_move(&mut self, _from: Vec3, to: Vec3, _ignore: usize) -> TraceRes {
         TraceRes { ent: None, endpos: to }
     }
+    /// Entity-AABB source for the local point trace used by
+    /// `sv_get_cross_ent` when the hook trace above reports no hit.
+    ///
+    /// C `SV_ClipToLinks` tests the solid edicts linked in the area tree
+    /// (sv_world.c) against the swept box; this batch has no area tree or
+    /// BSP world-0, so the candidate set is read through this hook. Default
+    /// empty (neutral empty world). Values per index: (valid, free,
+    /// absmin, absmax, solid, owner). Index 0 (worldspawn) is never
+    /// returned here — the BSP/world trace belongs to the integrator's
+    /// `trace_move` override.
+    fn trace_ents(&self) -> Vec<(bool, bool, Vec3, Vec3, i32, Option<usize>)> { Vec::new() }
     /// Active delta fields for `table` (`"usercmd_t"`, `"movevars_t"`,
     /// `"entity_state_t"`, `"entity_state_player_t"`, `"custom_entity_state_t"`,
     /// `"event_t"`, `"clientdata_t"`, `"weapon_data_t"`).
@@ -3639,6 +3680,22 @@ impl Server {
     // --------------------------------------------------------- ent tools
     /// `SV_GetCrossEnt`: entity under the player's crosshair (trace + dot
     /// scan with box-clamped LOS), exactly the C selection loop.
+    ///
+    /// REMAINING audit: the hook `trace_move` still owns the BSP/world
+    /// trace (C `SV_ClipMoveToEntity(EDICT_NUM(0))`) — no BSP here. What
+    /// this batch now adds on top of the former neutral default is the
+    /// *entity* half of `SV_Move` (`SV_ClipToLinks`, sv_world.c): when the
+    /// hook reports `ent: None` (empty world), the segment is clipped
+    /// against the solid entity AABBs from `hooks.trace_ents()` (default:
+    /// `self.ents`) with the C skip rules — passedict, `SOLID_NOT`,
+    /// `SOLID_TRIGGER` (trigger-in-clip-list is a design error in C, here
+    /// simply skipped; the world tree that would raise it is the
+    /// integrator's), owner/passedict-owner pairs, and zero-size points
+    /// against a sized passer. `SOLID_BSP`/`SOLID_CUSTOM` brushes go
+    /// through the same AABB clip as the C hull clip's brush-submodel
+    /// approximation would bound them — exact BSP hulls stay with the
+    /// integrator's override. Nearest hit wins; a hit at `t == 0` (start
+    /// inside a box) is ignored, matching fraction-0 = no progress in C.
     pub fn sv_get_cross_ent(&mut self, player: usize, hooks: &mut dyn EngineHooks) -> Option<usize> {
         self.ensure_ent(player);
         let (origin, view_ofs, v_angle) = {
@@ -3650,6 +3707,7 @@ impl Server {
         let target: Vec3 = [view_pos[0] + forward[0] * 1000.0, view_pos[1] + forward[1] * 1000.0,
                             view_pos[2] + forward[2] * 1000.0];
         let trace = hooks.trace_move(view_pos, target, player);
+        let trace = self.combine_trace(hooks, view_pos, target, player, trace);
         let mut closest = trace.ent;
         let dv: Vec3 = [view_pos[0] - trace.endpos[0], view_pos[1] - trace.endpos[1], view_pos[2] - trace.endpos[2]];
         let mut max_len = vec_len(dv) + 30.0;
@@ -3684,6 +3742,7 @@ impl Server {
             let d = dot(vec_los, forward);
             if d <= fl_max_dot { continue; }
             let tr = hooks.trace_move(view_pos, vec_origin, player);
+            let tr = self.combine_trace(hooks, view_pos, vec_origin, player, tr);
             let vt: Vec3 = [tr.endpos[0] - view_pos[0], tr.endpos[1] - view_pos[1], tr.endpos[2] - view_pos[2]];
             if vec_len(vt) + 30.0 < trace_len { continue; }
             closest = Some(idx);
@@ -3691,6 +3750,64 @@ impl Server {
             let _ = &mut max_len;
         }
         closest.filter(|&i| self.ent_valid(i))
+    }
+
+    /// Combine the hook (BSP/world) trace with the local entity-AABB clip:
+    /// the nearer hit wins; on a tie the hook hit wins (world geometry in
+    /// C is clipped first and entities only shorten the trace). A hook hit
+    /// is never extended by the local clip.
+    fn combine_trace(&self, hooks: &mut dyn EngineHooks, from: Vec3, to: Vec3,
+                     ignore: usize, hook: TraceRes) -> TraceRes {
+        let local = self.trace_move_local(hooks, from, to, ignore);
+        match (hook.ent, local.ent) {
+            (Some(_), Some(_)) => {
+                let dh = vec_len(vec_sub(hook.endpos, from));
+                let dl = vec_len(vec_sub(local.endpos, from));
+                // Strictly nearer wins; equality keeps the hook hit.
+                if dl < dh { local } else { hook }
+            }
+            (Some(_), None) => hook,
+            (None, Some(_)) => local,
+            (None, None) => hook,
+        }
+    }
+
+    /// Local point trace `from → to` against entity AABBs (the
+    /// `SV_ClipToLinks` half of `SV_Move`): nearest entry wins; start
+    /// inside a box (`t == 0`) does not count as a hit (C fraction-0
+    /// semantics: `SV_Move` proceeds only when fraction != 0).
+    fn trace_move_local(&self, hooks: &dyn EngineHooks, from: Vec3, to: Vec3,
+                        ignore: usize) -> TraceRes {
+        let passed_size = self.ents.get(ignore).map(|e| e.size).unwrap_or([0.0; 3]);
+        let passed_owner = self.ents.get(ignore).and_then(|e| e.owner);
+        let mut cands = hooks.trace_ents();
+        if cands.is_empty() {
+            cands = self.ents.iter().map(|e| (e.valid, e.free, e.absmin, e.absmax, e.solid, e.owner)).collect();
+        }
+        let mut best: Option<(usize, f32, Vec3)> = None;
+        for (idx, (valid, free, absmin, absmax, solid, owner)) in cands.iter().enumerate() {
+            if idx == 0 { continue; } // worldspawn — не здесь (BSP у интегратора)
+            if !*valid || *free { continue; }
+            if idx == ignore { continue; }
+            if *solid == SOLID_NOT || *solid == SOLID_TRIGGER { continue; }
+            // owner/passedict-owner пары не клипятся (C SV_ClipToLinks)
+            if let Some(po) = passed_owner { if po == idx { continue; } }
+            if let Some(o) = owner { if *o == ignore { continue; } }
+            // точки не взаимодействуют (C: sized passer vs zero-size touch)
+            let touch_size: Vec3 = [absmax[0] - absmin[0], absmax[1] - absmin[1], absmax[2] - absmin[2]];
+            if vec_len(passed_size) > 0.0 && vec_len(touch_size) == 0.0 { continue; }
+            if let Some(t) = seg_aabb_entry(from, to, *absmin, *absmax) {
+                if t <= 0.0 || t >= 1.0 { continue; }
+                let better = match &best { None => true, Some((_, bt, _)) => t < *bt };
+                if better {
+                    best = Some((idx, t, lerp_vec(from, to, t)));
+                }
+            }
+        }
+        match best {
+            Some((ent, _, endpos)) => TraceRes { ent: Some(ent), endpos },
+            None => TraceRes { ent: None, endpos: to },
+        }
     }
     /// `SV_EntList_f`.
     pub fn sv_ent_list_f(&mut self, slot: usize, args: &[String]) {
@@ -5087,5 +5204,55 @@ mod tests {
         assert!(msg_read_delta_entity(&mut r2, &EntityState::default(), &mut out, 3, false, s.time as f32, &fields));
         assert_eq!(out.origin, [10.0, 20.0, 30.0]);
         assert_eq!(out.modelindex, 5);
+    }
+
+    #[test]
+    fn local_aabb_trace_hits_nearest_and_skips_owner() {
+        // World is empty (neutral hook trace); the entity-AABB half of
+        // SV_Move must find the box at x=50 entry, skip SOLID_NOT and the
+        // passedict-owned missile, and miss beside the box.
+        let mut s = server(2);
+        s.ensure_ent(2); s.ensure_ent(3); s.ensure_ent(4);
+        // ent2: solid box ahead
+        s.ents[2].valid = true; s.ents[2].free = false; s.ents[2].solid = 2;
+        s.ents[2].absmin = [50.0, -10.0, -10.0]; s.ents[2].absmax = [60.0, 10.0, 10.0];
+        // ent3: SOLID_NOT (0) — never clipped
+        s.ents[3].valid = true; s.ents[3].free = false; s.ents[3].solid = 0;
+        s.ents[3].absmin = [20.0, -10.0, -10.0]; s.ents[3].absmax = [30.0, 10.0, 10.0];
+        // ent4: owned by player 1 — passedict-owner pair skipped
+        s.ents[4].valid = true; s.ents[4].free = false; s.ents[4].solid = 2;
+        s.ents[4].absmin = [10.0, -10.0, -10.0]; s.ents[4].absmax = [15.0, 10.0, 10.0];
+        s.ents[4].owner = Some(1);
+        s.ents[1].size = [32.0, 32.0, 56.0];
+        let mut h = RecHooks::default();
+        let tr = s.trace_move_local(&h, [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 1);
+        assert_eq!(tr.ent, Some(2));
+        assert_eq!(tr.endpos, [50.0, 0.0, 0.0]);
+        // beside the box: no hit
+        let miss = s.trace_move_local(&h, [0.0, 50.0, 0.0], [1000.0, 50.0, 0.0], 1);
+        assert_eq!(miss.ent, None);
+        assert_eq!(miss.endpos, [1000.0, 50.0, 0.0]);
+        // start inside box 2: t == 0 ignored (C fraction-0 semantics)
+        let inside = s.trace_move_local(&h, [55.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 1);
+        assert_eq!(inside.ent, None);
+    }
+
+    #[test]
+    fn cross_ent_finds_boxed_ent_via_local_trace() {
+        // Player at origin looking +X; solid ent2 box spans the view axis
+        // but is MOVETYPE_PUSHSTEP — cross-ent must still find it through
+        // the long trace (C: SOLID_BSP/PUSHSTEP found by trace only).
+        let mut s = server(2);
+        s.ensure_ent(2);
+        s.ents[1].origin = [0.0, 0.0, 0.0];
+        s.ents[1].view_ofs = [0.0, 0.0, 0.0];
+        s.ents[1].v_angle = [0.0, 0.0, 0.0];
+        s.ents[1].size = [32.0, 32.0, 56.0];
+        s.ents[2].valid = true; s.ents[2].free = false; s.ents[2].solid = 3;
+        s.ents[2].movetype = 13; // MOVETYPE_PUSHSTEP
+        s.ents[2].absmin = [90.0, -10.0, -10.0]; s.ents[2].absmax = [110.0, 10.0, 10.0];
+        s.ents[2].size = [20.0, 20.0, 20.0];
+        let mut h = RecHooks::default();
+        assert_eq!(s.sv_get_cross_ent(1, &mut h), Some(2));
     }
 }

@@ -44,6 +44,9 @@ pub const DEFAULT_COLOR_BASE: u32 = 0xFF505050;
 pub const UI_COLOR_WHITE: u32 = 0xFFFF_FFFF;
 /// `uiColorBlack` (BaseMenu.cpp).
 pub const UI_COLOR_BLACK: u32 = 0x8000_0000;
+/// `uiInputFgColor` (BaseMenu.cpp:74) — дефолт `colorStroke` в
+/// `CMenuBaseItem::VidInit` (BaseItem.cpp:68).
+pub const UI_INPUT_FG_COLOR: u32 = 0xFF55_5555;
 
 // ---------------------------------------------------------------------------
 // dedup: Point / Size / CColor / HImage / EAnimation
@@ -759,10 +762,12 @@ impl MenuBackgroundBitmap {
 
     /// `VidInit()`: растянуться на родителя (сырой размер при
     /// `QMF_DISABLESCAILING` у родителя, иначе `Size::Scale()`),
-    /// `colorBase.SetDefault(0xFF505050)`, затем базовая инициализация.
+    /// `colorBase.SetDefault(0xFF505050)`, затем базовая часть
+    /// [`Self::base_vid_init`].
     ///
-    /// Базовая часть (`CMenuBaseItem::VidInit` = CalcPosition/CalcSizes) —
-    /// NEEDS интеграции с BaseItem; здесь не вызывается.
+    /// BaseItem-поля, которых нет в этом срезе (`colorFocus`/
+    /// `charSize`/`m_scChSize`, `GetPositionOffset`, абсолютное
+    /// позиционирование) — dedup при слиянии с W3-B149; см. REMAINING.
     pub fn vid_init<B: BackgroundBackend>(&mut self, backend: &mut B) {
         if let Some(parent) = &self.parent {
             self.pos = Point::ZERO;
@@ -775,7 +780,67 @@ impl MenuBackgroundBitmap {
         }
 
         self.color_base.set_default(DEFAULT_COLOR_BASE);
-        // CMenuBaseItem::VidInit() — dedup, см. док выше.
+        self.base_vid_init(backend);
+    }
+
+    /// `CMenuBaseItem::VidInit()` (BaseItem.cpp:60-73):
+    /// `CalcPosition()` + `CalcSizes()` + `SetDefault` для
+    /// colorFocus/colorStroke. calc берёт экран из backend
+    /// (`ScreenWidth/ScreenHeight`), scale — из backend uiStatic.
+    /// colorFocus в срезе нет (dedup) — только colorStroke.
+    pub fn base_vid_init<B: BackgroundBackend>(&mut self, backend: &mut B) {
+        self.calc_position(backend);
+        self.calc_sizes(backend);
+        self.color_stroke.set_default(UI_INPUT_FG_COLOR);
+    }
+
+    /// `CMenuBaseItem::CalcPosition()` (BaseItem.cpp:154-186) без
+    /// `IsAbsolutePositioned()`/`GetPositionOffset()` (dedup, W3-B149):
+    /// родительское смещение не добавляется.
+    fn calc_position<B: BackgroundBackend>(&mut self, backend: &mut B) {
+        if self.i_flags & QMF_DISABLESCAILING != 0 {
+            self.m_sc_pos = self.pos;
+        } else {
+            self.m_sc_pos = self.pos.scale(backend.scale_x(), backend.scale_y());
+        }
+        if self.m_sc_pos.x < 0 {
+            let base = match &self.parent {
+                Some(p) => p.size.w,
+                None => backend.screen_width() as i32,
+            };
+            self.m_sc_pos.x = base + self.m_sc_pos.x;
+        }
+        if self.m_sc_pos.y < 0 {
+            let base = match &self.parent {
+                Some(p) => p.size.h,
+                None => backend.screen_height() as i32,
+            };
+            self.m_sc_pos.y = base + self.m_sc_pos.y;
+        }
+    }
+
+    /// `CMenuBaseItem::CalcSizes()` (BaseItem.cpp:188-220) без
+    /// `m_scChSize` (в срезе поля нет — dedup).
+    fn calc_sizes<B: BackgroundBackend>(&mut self, backend: &mut B) {
+        if self.i_flags & QMF_DISABLESCAILING != 0 {
+            self.m_sc_size = self.size;
+        } else {
+            self.m_sc_size = self.size.scale(backend.scale_x(), backend.scale_y());
+        }
+        if self.m_sc_size.w < 0 {
+            let base = match &self.parent {
+                Some(p) => p.size.w,
+                None => backend.screen_width() as i32,
+            };
+            self.m_sc_size.w = base + self.m_sc_size.w - self.m_sc_pos.x;
+        }
+        if self.m_sc_size.h < 0 {
+            let base = match &self.parent {
+                Some(p) => p.size.h,
+                None => backend.screen_height() as i32,
+            };
+            self.m_sc_size.h = base + self.m_sc_size.h - self.m_sc_pos.y;
+        }
     }
 
     /// `DrawInGameBackground()`: чёрная заливка всего rect'а.
@@ -1072,6 +1137,41 @@ mod tests {
         b.vid_init(&mut rec);
         assert_eq!(b.size, Size::new(10, 20));
         assert_eq!(b.color_base.rgba, DEFAULT_COLOR_BASE);
+    }
+
+    #[test]
+    fn vid_init_runs_base_calc_with_disable_scaling() {
+        // Фон всегда QMF_DISABLESCAILING: m_sc* = сырые pos/size,
+        // отрицательные — от родителя/экрана (BaseItem.cpp:161-218).
+        let mut b = MenuBackgroundBitmap::new();
+        b.pos = Point::new(-10, 5);
+        b.size = Size::new(-20, 40);
+        let mut rec = Rec::new();
+        rec.screen = (800.0, 600.0);
+        b.vid_init(&mut rec);
+        assert_eq!(b.m_sc_pos, Point::new(790, 5));
+        assert_eq!(b.m_sc_size, Size::new(-10, 40)); // 800 + (-20) - 790 (как в C)
+        assert_eq!(b.color_stroke.rgba, UI_INPUT_FG_COLOR);
+    }
+
+    #[test]
+    fn vid_init_base_calc_parent_base_and_scaled() {
+        // Родитель есть: отрицательный pos/size считаются от РАЗМЕРА
+        // родителя (не экрана), scale — backend uiStatic.
+        let mut b = MenuBackgroundBitmap::new();
+        b.i_flags = 0; // без DISABLESCAILING — ветка Scale()
+        b.pos = Point::new(-5, -7);
+        b.size = Size::new(-30, 50);
+        b.parent = Some(ParentInfo { size: Size::new(200, 100), ..Default::default() });
+        let mut rec = Rec::new();
+        rec.scale = (2.0, 1.0);
+        rec.screen = (800.0, 600.0);
+        b.vid_init(&mut rec);
+        // vid_init растянул pos/size на родителя до calc:
+        assert_eq!(b.pos, Point::ZERO);
+        assert_eq!(b.size, Size::new(400, 100));
+        assert_eq!(b.m_sc_pos, Point::new(0, 0));
+        assert_eq!(b.m_sc_size, Size::new(800, 100));
     }
 
     #[test]
