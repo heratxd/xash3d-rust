@@ -2505,6 +2505,11 @@ pub struct RealClientHost {
     /// MAIN MENU: защёлки клавиш (ESC/Enter — edge-trigger).
     menu_esc_latched: bool,
     menu_enter_latched: bool,
+    /// MAIN MENU PIC: GL-имена по id MenuPicBackend (переживают кадры).
+    pub menu_gl_textures: std::collections::HashMap<i32, u32>,
+    pub menu_gl_next: i32,
+    /// MAIN MENU PIC: текущий pic_set id (для pic_draw бинда).
+    pub menu_pic_current: i32,
     /// Последний посчитанный refdef (w3_b026 compute_frame_view_from_host).
     pub last_refdef: Option<w3_b026::FrameRefDef>,
     /// Кадры, где реально рисовался мир (путь с моделью, без GL-ошибки).
@@ -2685,6 +2690,9 @@ impl RealClientHost {
             view_state: w3_b026::FrameViewState::default(),
             main_menu: None,
             menu_esc_latched: false,
+            menu_gl_textures: std::collections::HashMap::new(),
+            menu_gl_next: 1,
+            menu_pic_current: 0,
             menu_enter_latched: false,
             last_refdef: None,
             world_frames_drawn: 0,
@@ -3212,8 +3220,32 @@ impl RealClientHost {
         self.gl.vertex2f(w as f32, h as f32);
         self.gl.vertex2f(0.0, h as f32);
         self.gl.end();
-        let mut eng = MenuBackendShim { host: self };
-        menu.draw(&mut eng);
+        // PIC-меню: MenuPicBackend (FsPicSource по gamedir-кандидатам)
+        // поверх шима; новые декодированные id сразу аплоадим в GL.
+        // Borrow: menu уже take()нут выше; шим держит только host,
+        // gl-карта живёт в полях хоста (PicInnerGl ходит через host).
+        let root = self
+            .world_game_dir_candidates()
+            .into_iter()
+            .find(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let shim = MenuBackendShim { host: self };
+        let mut pic = w3_b127::MenuPicBackend::new(
+            shim,
+            w3_b127::FsPicSource::new(root),
+        );
+        pic.ensure_buttons_pub();
+        if std::env::var_os("XASH_RUST_PIXELCHECK").is_some() {
+            eprintln!(
+                "[menucheck] buttons_slices={} cached={}",
+                pic.buttons.len(),
+                pic.cache.len()
+            );
+        }
+        menu.draw(&mut pic);
+        // Поднять в GL всё декодированное, чего ещё нет в текущей сессии.
+        upload_menu_pics(&mut pic);
         self.main_menu = Some(menu);
     }
 
@@ -4853,14 +4885,47 @@ impl<'a> w3_b127::UiBackend for MenuBackendShim<'a> {
         self.host.gl.vertex2f(x as f32, (y + h) as f32);
         self.host.gl.end();
     }
-    fn pic_draw(&mut self, x: i32, y: i32, w: i32, h: i32) {
-        // PIC-текстуры меню не загружены (load_external) — светлый блок.
+    fn pic_load(&mut self, name: &str) -> i32 {
+        // Декод делает MenuPicBackend снаружи; здесь только честный промах
+        // (inner pic_load B127 не зовём — id принадлежит MenuPicBackend).
+        let _ = name;
+        0
+    }
+    fn pic_set(&mut self, h: i32, r: i32, g: i32, b: i32, a: i32) {
         use w3_b003::GlBackend as _;
-        self.host.gl.color4f(0.75, 0.78, 0.85, 1.0);
+        self.host.menu_pic_current = h;
+        if let Some(&tex) = self.host.menu_gl_textures.get(&h) {
+            // Прямой GL-bind: у w3_b003 RealGl bind_texture идёт через
+            // trait-метод с другим именем; здесь — локальный FFI.
+            #[link(name = "GL")]
+            extern "C" {
+                fn glBindTexture(target: u32, texture: u32);
+            }
+            unsafe { glBindTexture(0x0DE1, tex) };
+        }
+        self.host.gl.color4f(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0);
+    }
+    fn pic_draw(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        // Текстура текущего pic_set уже забиндена в host.gl (upload_menu_pics
+        // + bind в pic_set обёртке ниже через gl_textures[current]).
+        use w3_b003::GlBackend as _;
+        let tex = self.host.menu_gl_textures.get(&self.host.menu_pic_current).copied();
+        let (tu0, tv0, tu1, tv1) = match tex {
+            Some(_) => (0.0, 0.0, 1.0, 1.0),
+            None => (0.0, 0.0, 0.0, 0.0),
+        };
+        if tex.is_none() {
+            // Фолбэк-блок как раньше (файлов pic в CS16 нет — честный мисс).
+            self.host.gl.color4f(0.75, 0.78, 0.85, 1.0);
+        }
         self.host.gl.begin(w3_b003::GL_QUADS);
+        self.host.gl.tex_coord2f(tu0, tv0);
         self.host.gl.vertex2f(x as f32, y as f32);
+        self.host.gl.tex_coord2f(tu1, tv0);
         self.host.gl.vertex2f((x + w) as f32, y as f32);
+        self.host.gl.tex_coord2f(tu1, tv1);
         self.host.gl.vertex2f((x + w) as f32, (y + h) as f32);
+        self.host.gl.tex_coord2f(tu0, tv1);
         self.host.gl.vertex2f(x as f32, (y + h) as f32);
         self.host.gl.end();
     }
@@ -4930,6 +4995,80 @@ fn upload_rgba_texture(gl: &mut w3_b023::RealStudioGl, w: i32, h: i32, rgba: &[u
         glTexImage2D(0x0DE1, 0, 0x1908, w, h, 0, 0x1908, 0x1401, rgba.as_ptr().cast());
         let _ = gl;
         id as i32
+    }
+}
+
+/// MAIN MENU PIC: поднять в GL декодированные картинки MenuPicBackend,
+/// которых ещё нет в текущей сессии (по id). Id MapPicBackend ведём сами
+/// в host.menu_gl_textures через shim.gl_textures (акцессор ниже).
+trait PicInnerGl {
+    fn as_gl_textures(&self) -> &std::collections::HashMap<i32, u32>;
+    fn as_gl_textures_mut(&mut self) -> &mut std::collections::HashMap<i32, u32>;
+}
+impl<'a> PicInnerGl for MenuBackendShim<'a> {
+    fn as_gl_textures(&self) -> &std::collections::HashMap<i32, u32> {
+        &self.host.menu_gl_textures
+    }
+    fn as_gl_textures_mut(&mut self) -> &mut std::collections::HashMap<i32, u32> {
+        &mut self.host.menu_gl_textures
+    }
+}
+fn upload_menu_pics<B: w3_b127::UiBackend + PicInnerGl, S: w3_b127::PicSource>(
+    pic: &mut w3_b127::MenuPicBackend<B, S>,
+) {
+    // Декодированные картинки лежат в pic.decoded (id -> DecodedImage).
+    let pending: Vec<i32> = pic.decoded.keys().copied().collect();
+    for id in pending {
+        if pic.inner.as_gl_textures().contains_key(&id) {
+            continue;
+        }
+        let Some(img) = pic.decoded.get(&id).cloned() else { continue };
+        let tex = {
+            #[link(name = "GL")]
+            extern "C" {
+                fn glGenTextures(n: i32, textures: *mut u32);
+                fn glBindTexture(target: u32, texture: u32);
+                fn glTexParameteri(target: u32, pname: u32, param: i32);
+                fn glTexImage2D(
+                    target: u32,
+                    level: i32,
+                    internal_format: i32,
+                    width: i32,
+                    height: i32,
+                    border: i32,
+                    format: u32,
+                    ty: u32,
+                    pixels: *const std::ffi::c_void,
+                );
+            }
+            unsafe {
+                let mut t: u32 = 0;
+                glGenTextures(1, &mut t);
+                if t == 0 {
+                    continue;
+                }
+                glBindTexture(0x0DE1, t);
+                glTexParameteri(0x0DE1, 0x2802, 0x812F); // WRAP_S CLAMP_TO_EDGE
+                glTexParameteri(0x0DE1, 0x2803, 0x812F);
+                glTexParameteri(0x0DE1, 0x2800, 0x2601);
+                glTexParameteri(0x0DE1, 0x2801, 0x2601);
+                glTexImage2D(
+                    0x0DE1,
+                    0,
+                    0x1908,
+                    img.w,
+                    img.h,
+                    0,
+                    0x1908,
+                    0x1401,
+                    img.rgba.as_ptr().cast(),
+                );
+                t
+            }
+        };
+        if tex != 0 {
+            pic.inner.as_gl_textures_mut().insert(id, tex);
+        }
     }
 }
 

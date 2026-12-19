@@ -1042,6 +1042,11 @@ impl<B: UiBackend, S: PicSource> MenuPicBackend<B, S> {
             current_rect: (0, 26),
         }
     }
+    /// Разобрать обратно на inner (интегратор: shim держал &mut поля хоста,
+    /// после кадра надо вернуть их — borrow заканчивается здесь).
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
     pub fn decoded_of(&self, id: HImage) -> Option<&DecodedImage> {
         self.decoded.get(&id)
     }
@@ -1055,6 +1060,10 @@ impl<B: UiBackend, S: PicSource> MenuPicBackend<B, S> {
             self.next_id = 1;
         }
         id
+    }
+    /// Публичный доступ к приватному ensure (интегратор греет кнопки до draw).
+    pub fn ensure_buttons_pub(&mut self) {
+        self.ensure_buttons();
     }
     fn ensure_buttons(&mut self) {
         if !self.buttons.is_empty() {
