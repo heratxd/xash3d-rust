@@ -995,10 +995,36 @@ impl RealSvInitHost {
         } else {
             match self.fs.find_library(&requested, false) {
                 Some(user) => user.full_path,
-                None => requested.clone(), // dlopen ниже честно упадёт с dlerror
+                None => {
+                    // FS GAMEINFO-провал: sibling FS мог строиться до
+                    // регистрации gamedir (cstrike) — ищем файл напрямую
+                    // под basedir кандидатами с liblist.gam, как карта.
+                    let rel = requested.replace('\\', "/");
+                    let mut found: Option<String> = None;
+                    for cand in self.world_game_dir_candidates() {
+                        let p = cand.join(&rel);
+                        if p.is_file() {
+                            found = Some(p.to_string_lossy().into_owned());
+                            break;
+                        }
+                    }
+                    found.unwrap_or_else(|| requested.clone())
+                }
             }
         };
-        let handle = w3_b081::dlopen_native(&resolved_path);
+        // 64-бит процесс не грузит 32-бит cs.so (wrong ELF class) —
+        // пробуем соседний amd64 вариант того же имени, как ищет C
+        // FS_FindLibrary по суффиксам платформы.
+        let mut handle = w3_b081::dlopen_native(&resolved_path);
+        if handle == 0 {
+            let alt = resolved_path.replacen(".so", "_amd64.so", 1);
+            if alt != resolved_path && std::path::Path::new(&alt).is_file() {
+                if std::env::var_os("XASH_RUST_PIXELCHECK").is_some() {
+                    eprintln!("[svspawn] dll {} failed, trying {}", resolved_path, alt);
+                }
+                handle = w3_b081::dlopen_native(&alt);
+            }
+        }
         if handle == 0 {
             let err = format!(
                 "SV_LoadProgs: can't load \"{}\": {}\n",

@@ -2182,13 +2182,40 @@ impl RealHostServices {
             (Some(h), Some(s)) => (h, s),
             _ => return None,
         };
-        // SERVER SPAWN FIX: sv_init_game ставит svs.initialized только
-        // после load_progs; без завершённого DLL-хендшейка (W2-B069 в
-        // работе) это честный false. Для headless-спавна точки — явный
-        // opt-in на stub-success (контракт W2-B070, не фейк): спавн
-        // берётся парсингом entity-лампа, pfnSpawn не вызывается.
-        host.allow_stub_progs = true;
+        // PFNSPAWN LIVE: load_progs теперь делает настоящий хендшейк
+        // (W2-B069 handshake_live_game_dll на cs_amd64.so) и pfnSpawn
+        // вызывается в spawn_entities. Stub-opt-in больше не нужен:
+        // без gamedll в хинте load_progs честно вернёт false.
+        // Хендшейку нужен открытый probe-хэндл: пробуем DLL заранее
+        // (game_dll из gameinfo-хинта; пустой — probe даст честную ошибку
+        // в library_error и sv_init_game останется неинициализированным).
+        let dbg = std::env::var_os("XASH_RUST_PIXELCHECK").is_some();
+        if host.game_dll_handle == 0 && !host.game_dll_name.is_empty() {
+            match host.probe_game_dll(&host.game_dll_name.clone()) {
+                Ok(p) => {
+                    if dbg {
+                        eprintln!("[svspawn] probe ok: {} handle={:#x}", p.resolved_path, p.handle);
+                    }
+                }
+                Err(e) => {
+                    if dbg {
+                        eprintln!("[svspawn] probe failed for {:?}: {}", host.game_dll_name, e);
+                    }
+                }
+            }
+        } else if dbg {
+            eprintln!("[svspawn] no probe: handle={:#x} dll={:?}", host.game_dll_handle, host.game_dll_name);
+        }
         state.sv_init_game(host);
+        if dbg {
+            eprintln!(
+                "[svspawn] after init_game: initialized={} progs_loaded={} handshake={} liberr={:?}",
+                state.svs.initialized,
+                host.progs_loaded,
+                host.game_dll_handshake_complete,
+                host.library_error_text
+            );
+        }
         if !state.sv_spawn_server(host, map_name, None) {
             return None;
         }
@@ -2473,6 +2500,12 @@ impl RealHostServices {
     pub fn set_sv_game_dll(&mut self, v: impl Into<String>) {
         self.sv_game_dll_hint = v.into();
         if let Some(h) = self.sv_host.as_mut() { h.game_dll_name = self.sv_game_dll_hint.clone(); }
+    }
+    /// FS GAMEINFO: папка игры из `-game` (приоритет в fs_load_game_info).
+    /// Ставится фасадом ДО fs_init/fs_load_game_info, когда настоящий
+    /// мутатор loaded_gamefolder ещё не существует как pub.
+    pub fn set_loaded_gamefolder(&mut self, v: impl Into<String>) {
+        self.loaded_gamefolder = v.into();
     }
     pub fn set_cl_dedicated(&mut self, v: bool) {
         self.cl_dedicated_hint = v;
@@ -3376,9 +3409,61 @@ impl HostServices for RealHostServices {
     fn image_init(&mut self) { self.note("image_init"); }
     fn sound_init(&mut self) { self.note("sound_init"); }
     fn fs_load_game_info(&mut self) {
-        // W2-B045::load_game_info — todo!()-стаб (парсер gameinfo), не зовём.
-        // Fallback: valve/, иначе первый подкаталог rootdir с liblist.gam.
+        // FS GAMEINFO: настоящий парсер W2-B045 (gameinfo.txt/liblist.gam).
+        // Если нашёл папку — берём gamefolder/title оттуда; фолбэк ниже
+        // (valve/ или первый подкаталог с liblist.gam) — для голых корней.
         let root = self.resolved_root();
+        // Сначала настоящий парсер: находит папку с gameinfo/liblist и
+        // заполняет GameInfo (title/gamedll/...). Запоминаем результат —
+        // title из него приоритетнее фолбэк-эвристики ниже.
+        let parsed_title = if !root.is_empty() {
+            // Приоритет — явная папка из -game (queued как cbuf "game <dir>",
+            // но fs_load_game_info зовётся до cbuf_execute — читаем хинт
+            // напрямую из поля, если интегратор его выставил). Иначе —
+            // первый кандидат парсера (valve), как C.
+            let wanted = if !self.loaded_gamefolder.is_empty() {
+                let cand = format!("{root}/{}", self.loaded_gamefolder);
+                let mut gi = w2_b045::GameInfo {
+                    gamefolder: self.loaded_gamefolder.clone(),
+                    ..Default::default()
+                };
+                if w2_b045::parse_game_info(&cand, &mut gi) {
+                    if !gi.game_dll_linux.is_empty() {
+                        self.sv_game_dll_hint = gi.game_dll_linux.clone();
+                    }
+                    if !gi.title.is_empty() {
+                        Some((gi.gamefolder.clone(), gi.title.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut probe_fs = self.sibling_fs();
+            if wanted.is_some() {
+                wanted
+            } else if w2_b045::load_game_info(&mut probe_fs, &root) {
+                let folder = probe_fs.gamedir.clone();
+                let mut gi = w2_b045::GameInfo { gamefolder: folder.clone(), ..Default::default() };
+                let cand = format!("{root}/{folder}");
+                if w2_b045::parse_game_info(&cand, &mut gi) && !gi.title.is_empty() {
+                    // game_dll из gameinfo — в sv-хинт (для живого хендшейка).
+                    if !gi.game_dll_linux.is_empty() {
+                        self.sv_game_dll_hint = gi.game_dll_linux.clone();
+                    }
+                    Some((folder, gi.title))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut gf = String::new();
         if !root.is_empty() && std::path::Path::new(&format!("{root}/valve")).is_dir() {
             gf = "valve".to_string();
@@ -3397,11 +3482,26 @@ impl HostServices for RealHostServices {
                 }
             }
         }
+        if gf.is_empty() {
+            if let Some((folder, _)) = &parsed_title {
+                gf = folder.clone();
+            }
+        }
         self.loaded_gamefolder = gf.clone();
         if !gf.is_empty() {
             self.fs.add_game_directory(&format!("{root}/{gf}/"), w2_b045::FS_GAMEDIR_PATH);
             if !self.games.iter().any(|(f, _)| f.eq_ignore_ascii_case(&gf)) {
-                let title = if gf.eq_ignore_ascii_case("valve") { "Half-Life".to_string() } else { gf.clone() };
+                let title = parsed_title
+                    .as_ref()
+                    .filter(|(f, _)| f.eq_ignore_ascii_case(&gf))
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(|| {
+                        if gf.eq_ignore_ascii_case("valve") {
+                            "Half-Life".to_string()
+                        } else {
+                            gf.clone()
+                        }
+                    });
                 self.games.push((gf, title));
             }
         }

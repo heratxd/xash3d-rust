@@ -98,6 +98,14 @@ fn main() {
     // Optional world load for render smoke: XASH_RUST_MAP=<name> (e.g. awp_lego_2)
     if let Ok(map) = std::env::var("XASH_RUST_MAP") {
         if !map.is_empty() {
+            // FS GAMEINFO до спавна: иначе sv-хинт gamedll пуст и живой
+            // хендшейк не стартует (probe_game_dll без имени — ошибка).
+            use xash3d::w2_b046::HostServices as _;
+            if let Some(game) = arg_value(&args, "-game") {
+                svc.set_loaded_gamefolder(game);
+            }
+            svc.fs_init();
+            svc.fs_load_game_info();
             // SERVER SPAWN: точка спавна с сервера (W2-B070), мир — клиентом.
             let spawn = svc.server_spawn_point(&map);
             match svc.load_world_model_for_render(&map) {
