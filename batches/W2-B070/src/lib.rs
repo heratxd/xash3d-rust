@@ -1067,6 +1067,21 @@ impl RealSvInitHost {
     /// стабами handshake-таблицы; spawn-тела патчатся позже, перед спавном).
     /// Успех = таблица жива и pfnSpawn != 0; флаг
     /// `game_dll_handshake_complete=true` и `progs_loaded=true`.
+    /// LIVE game-frame: один шаг DLL (StartFrame + Think + Pre/PostThink)
+    /// на переданные time/frametime. No-op без хендшейка/пула.
+    pub fn live_game_frame(&mut self, time: f32, frametime: f32) -> Option<w2_b069::FrameStepReport> {
+        if self.game_handshake.is_none() || self.spawn_state.is_none() {
+            return None;
+        }
+        // SAFETY: dllapi жив в game_handshake; state — пул edict'ов.
+        unsafe {
+            let hs = self.game_handshake.as_mut().expect("checked above");
+            let st = self.spawn_state.as_mut().expect("checked above");
+            let mut frame = w2_b069::GameFrame { dllapi: &hs.dllapi, state: st };
+            Some(w2_b069::game_frame_step(&mut frame, time, frametime))
+        }
+    }
+
     pub fn handshake_live_game_dll(&mut self, call_game_init: bool) -> Result<String, String> {
         if self.game_handshake.is_some() {
             return Ok("already_handshaken".to_string());
@@ -1741,6 +1756,16 @@ impl SvInitHost for RealSvInitHost {
     fn server_activate(&mut self, num_entities: i32, max_clients: i32) {
         self.last_server_activate = Some((num_entities, max_clients));
         self.record(format!("server_activate:{}:{}", num_entities, max_clients));
+        // LIVE: настоящий pfnServerActivate в DLL (W2-B069), если
+        // хендшейкнуто и пул заспавнен; иначе только запись выше.
+        if self.game_handshake.is_some() && self.spawn_state.is_some() {
+            // SAFETY: edicts — Box<[EdictFfi]> пула; dllapi жив в game_handshake.
+            unsafe {
+                let hs = self.game_handshake.as_mut().expect("checked above");
+                let st = self.spawn_state.as_mut().expect("checked above");
+                w2_b069::call_server_activate(&hs.dllapi, st);
+            }
+        }
     }
     fn server_deactivate(&mut self) {
         self.server_deactivate_count += 1;
@@ -1829,6 +1854,15 @@ impl SvInitHost for RealSvInitHost {
     fn physics(&mut self) {
         self.physics_count += 1;
         self.record("physics".to_string());
+        // LIVE: настоящий игровой кадр поверх physics-счётчика.
+        // time/frametime — из SpawnState (ставит спавн/интегратор);
+        // фолбэк 1.0/0.016 как на первом кадре C после спавна.
+        let (t, ft) = self
+            .spawn_state
+            .as_ref()
+            .map(|s| (s.time, 0.016f32))
+            .unwrap_or((1.0, 0.016));
+        let _ = self.live_game_frame(t, ft);
     }
     fn update_movevars(&mut self, initialize: bool) {
         self.movevars_updates.push(initialize);
