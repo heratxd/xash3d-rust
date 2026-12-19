@@ -154,3 +154,21 @@ warning (`self.time = self.time`).
   полный `sv_delta_info_f` → `sv_baselines_f` с реальными байтами).
 - старый `parse_client_move_good_and_checksum_fail` переписан на настоящий
   delta-блок (16 нулевых changed-битов usercmd) — семантика та же.
+
+## REMAINING audit+fix (2026-12-19)
+
+Инвентарь: `grep todo!/unimplemented! src` = 0; `trace_move` дефолт —
+нейтральный (пустой мир). Закрыто (entity-половина `SV_Move`):
+`Server::trace_move_local` — slab-clip сегмента по solid-AABB
+(`hooks.trace_ents()`, дефолт пустой → `self.ents`), скипы C
+`SV_ClipToLinks` (passedict, SOLID_NOT/TRIGGER, owner-пары, zero-size
+touch против sized passer; `t==0` не хит), `combine_trace` (ближний хит
+выигрывает, tie → hook). `sv_get_cross_ent` теперь находит ent даже при
+нейтральном hook-трейсе. Попутно исправлены константы: `SOLID_TRIGGER`
+был 2 (верно 1, const.h:87), добавлены `SOLID_BBOX=2/SLIDEBOX=3/CUSTOM=5`.
++2 теста. Осталось (интегратор): BSP/world-0 трейс (`SV_ClipMoveToEntity`
+по hulls), area-tree/`SV_ClipToLinks` рекурсия, `MOVE_*`-типы/`FMOVE_*`
+флаги, monsterclip/groupinfo/pfnShouldCollide фильтры — периметр
+движка; `trace_move`-дефолт нейтрален намеренно.
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-b064rem3 cargo test` —
+`25 passed; 0 failed; 0 ignored` (+0 doc).

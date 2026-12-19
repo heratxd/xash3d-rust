@@ -90,3 +90,17 @@ process-global CON_UTF_* (как C++ static): интегратору один в
 баг оригинала (len-1 на ASCII) сохранён.
 Тесты: `16 passed; 0 failed; 0 ignored` (baseline).
 
+## REMAINING audit+fix (2026-12-19)
+
+Инвентарь: `grep todo!/unimplemented! src` = 0; единственный
+`unreachable!()` — закрытая ветка (не стаб). Закрыто расхождение
+Con_UTF: thread-local `CON_UTF_STATE` → global `Mutex<UtfProcessor>`
+(канон — C++ process-static; W3-B135 держит такой же global-Mutex).
+Добавлен `con_utf_reset()`. Интегратору: оставить ОДИН global из двух
+(B135 `con_utf_process_char` или этот), `UtfProcessor` — локальный
+декодер для `color_str_len`/тестов. Осталось (интегратор): трейты
+`EngineFuncs`/`UtfCharEngine`/`UiExports` — контракты, тел нет по
+построению; `CBMP::Increase/RemapLogo` — батч BMPUtils.
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-b144rem2 cargo test` —
+`16 passed; 0 failed; 0 ignored` (+0 doc).
+

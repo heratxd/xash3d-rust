@@ -84,3 +84,19 @@ Doc-tests `0 passed`. Команда:
 `load_file`→`COM_LoadFile`, `file_exists`, `client_in_game`, `cvar_float`,
 `screen_width/height`, uiStatic alpha/scale). Для W2-B019: ничего напрямую
 (шлюз — W3-B127 `load_background`).
+
+## REMAINING audit+fix (2026-12-19)
+
+Инвентарь: `grep todo!/unimplemented! src` = 0. Закрыто:
+`VidInit → CMenuBaseItem::VidInit` — новый `base_vid_init()`:
+`CalcPosition`/`CalcSizes` (BaseItem.cpp:154-220, scale/экран из backend,
+отрицательные pos/size от размера родителя или экрана) +
+`colorStroke.SetDefault(uiInputFgColor=0xFF555555)` (константа
+`UI_INPUT_FG_COLOR`); вызывается в конце `vid_init` после
+`colorBase.SetDefault(0xFF505050)`. +2 теста (disable-scaling screen-base,
+scaled parent-base). Осталось (интегратор, W3-B149): поля среза нет —
+`colorFocus`, `charSize`/`m_scChSize`, `IsAbsolutePositioned()`,
+`GetPositionOffset()` (родительское смещение в calc не добавляется);
+`BackgroundBackend`-дефолты остаются контрактом движка.
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-b147rem3 cargo test` —
+`35 passed; 0 failed; 0 ignored` (+0 doc).

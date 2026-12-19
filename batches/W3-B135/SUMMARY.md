@@ -161,3 +161,18 @@ pub fn con_utf_reset();
 Тесты: `3 passed; 0 failed; 0 ignored` (baseline 2 + 1 recording:
 alpha-scale/logo-suppress/character/color/font-geometry/UTF).
 
+## REMAINING audit+fix (2026-12-19)
+
+Инвентарь: `grep todo!/unimplemented! src` = 0 (до правок тоже 0).
+Закрыто: `CON_UTF_M/K/UC` (три `pub static mut`, process-global без
+синхронизации) → один `static CON_UTF_STATE: Mutex<ConUtfState>` +
+`con_utf_state()`; `con_utf_process_char`/`con_utf_reset` — та же
+C-логика под локом (в C++ конкурентные вызовы — UB, здесь сериализация).
+Старые публичные статикс удалены — интегратору: на склейке брать этот
+вариант (W3-B144 после этой правки зеркалит его global-Mutex; его
+`UtfProcessor` остаётся локальным декодером для `color_str_len`).
+Осталось (интегратор): `ENG_FONT_MGR`/uiStatic/globals таблицы —
+контракты трейтов, тел движка здесь нет по построению батча.
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-b135rem2 cargo test` —
+`3 passed; 0 failed; 0 ignored` (+0 doc).
+
