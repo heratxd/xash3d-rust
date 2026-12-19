@@ -170,3 +170,110 @@ _DRAW_NOTES:_ `draw` зовёт только `UiBackend::pic_draw` по види
 Тесты: `34 passed; 0 failed; 0 ignored` (baseline 31 + 3 новых main_menu:
 draw/key recording MP-grayed, hazard/quit/disconnect, in-game Escape).
 
+## MENU PICS (2026-12-19, аудит+адаптер загрузки PIC)
+
+Baseline B127 `cargo test`: `34 passed; 0 failed; 0 ignored`.
+Итог: `39 passed; 0 failed; 0 ignored` (+ doctest-блок `0 passed`).
+Advisory env: `CARGO_TARGET_DIR=/tmp/opencode/rt-W3-B127pic`.
+
+### Аудит имён (C: xash3d/mainui + движок)
+
+- **Диск CS16**: `valve/gfx/shell/` содержит ТОЛЬКО `kb_act.lst`, `kb_def.lst`,
+  `kb_keys.lst`; `cstrike/gfx/shell/` — `kb_act.lst`, `kb_def.lst`. Файлов
+  `min_n/min_f/min_d/cls_n/cls_f/cls_d/btns_main/splash/larrow*` на диске НЕТ
+  (проверено find по CS16 — 0 совпадений). В C их грузит движок через
+  `pfnPIC_Load` (`cl_menu.c:366`) -> `GL_LoadTexture(name, raw, size, TF_IMAGE)`:
+  imagelib пробует расширения сам (W3-B010 `LoaderKind::Auto`).
+- **CMenuMain (`menus/Main.cpp`)**:
+  - угловые bitmap-кнопки `SetPicture(ART_*)` + `PIC_Load` в precache:
+    `gfx/shell/min_n|min_f|min_d`, `gfx/shell/cls_n|cls_f|cls_d` (без расширения);
+  - pic-кнопки Default — НЕ файлы: `buttonsPics[PC_*]` из `UI_LoadBmpButtons`
+    (`Btns.cpp`): `gfx/shell/btns_main.bmp` режется на куски `width x 78`,
+    каждый грузится как `#btns_<i>.bmp` с raw-буфером; `PicButton::Draw`
+    рисует `rect[state]` (0/26/52..78). Используемые Main PC_*:
+    `Console=55, ResumeGame=1, Disconnect=54, NewGame=0, HazardCourse=2,
+    SaveRestore=PC_LOAD_GAME(4)/PC_SAVE_LOAD_GAME(5) по CL, Config=3,
+    MultiPlayer=8, CustomGame=62, Previews=59, Quit=7`.
+- **BaseMenu (`BaseMenu.cpp:944-952` precache)**: `UI_LEFTARROW*`, `UI_RIGHTARROW*`,
+  `UI_UPARROW*`, `UI_DOWNARROW*` (`gfx/shell/larrowdefault|larrowflyover|...` без
+  расширения) + `gfx/shell/splash` (фон: `ART_BACKGROUND=gfx/shell/splash.bmp`).
+- **W3-B190**: `MainEngine::pic_load(path)` — void/no-op в recording-моке;
+  `MainDrawBackend::pic_set(name,...)` получает SLOT-имя (`newGame`, ...), не путь;
+  `draw_pic/pic_draw_additive_rect` — без id. Пробел: id Default-кнопок и путь
+  bitmap-кнопок до адаптера не разрешались (серые блоки).
+- **W3-B127 (до)**: `UiBackend::pic_load` дефолт = `1` (фиктивный id) — серый блок
+  в W2-B019 (`MenuBackendShim::pic_draw` рисует заливку 0.75/0.78/0.85);
+  `pic_set/pic_draw*` — no-op дефолты. GlBackend-шов в B127 ОТСУТСТВУЕТ
+  (grep GlBackend/gl_/texture — 0) — настоящий шов = сам `UiBackend`.
+
+### Реализовано (только B127, B190 не тронут)
+
+- `PicSource` trait (`read(rel)->Option<Vec<u8>>`) + `FsPicSource`
+  (корень = `CS16_DIR`/явный `root`; кандидаты: дословный путь, `<root>/<rel>`,
+  `<root>/valve/<rel>`, `<root>/cstrike/<rel>`).
+- Декодеры (копии семантики сиблингов под периметр B127, без новых deps
+  на B010/B017 — Cargo B127 только `xtypes` + `w3_b190`):
+  `decode_tga` (типы 2/3/10/11, 24/32bpp + 8bpp gray, ориентация по descriptor;
+  как W3-B017), `decode_bmp` (1/4/8bpp палитра, 24/32bpp BI_RGB, top-down/
+  bottom-up; как W3-B010 `load_bmp`), `decode_pic_bytes` (BM -> BMP, иначе
+  TGA->BMP), `normalize_pic_name` (lower, `\`->`/`, срезать `.tga/.bmp/.png/.jpg`),
+  `pic_path_candidates` (`.tga`, `.bmp`, без расширения).
+- `slice_btns_main` (`Btns.cpp`): BMP высотой кратной 78 -> `Vec<DecodedImage>`
+  по 78 строк; PC0 = верхний срез (`img_data` в C стартует с последнего среза
+  файла = верха при bottom-up и шагает вверх).
+- `MenuPicBackend<B: UiBackend, S: PicSource>`: `pic_load(name)` перехватывает:
+  нормализация -> кэш -> `#btns_<pc>.bmp` = `button_pic(pc)` (ленивая нарезка
+  `gfx/shell/btns_main.bmp`) / кандидаты расширений -> декод -> монотонный
+  ненулевой id кэшируется (`loads`, `decoded: HashMap<HImage,DecodedImage>`,
+  `decoded_of(id)`, `cached_id(name)`); промах -> 0 (как C `GL_LoadTexture` -> 0).
+  `pic_draw*` проксируются в inner только при `current != 0`. GL-аплоад не
+  выдумывается: inner `pic_load` дергается для подъёма; RGBA — `decoded_of`.
+  `GlUpload`/`RecordingGlUpload` — опциональный шов интегратора (ids с 1).
+- `MainDrawAdapter<'a, B, S>`: `w3_b190::MainDrawBackend` поверх `MenuPicBackend`:
+  `pic_set(slot,...)` -> `pic_button_id(slot)` (slot->PC_*->`button_pic`, иначе
+  `pic_load_decoded(slot)`) -> inner `pic_set(id,...)`; `pic_draw_additive_rect`
+  -> inner `pic_draw_additive` + журнал `(id,x,y,w,h,top,bottom)` (UV-срез —
+  интегратор); `draw_pic` (bitmap: путь -> `pic_load_decoded` -> set+draw);
+  `fill_rect/draw_rectangle` -> inner `fill_rgba`. `sets/draws` журналы.
+  `saveRestore` в адаптере = `PC_LOAD_GAME` (CL-зависимый выбор — вне draw;
+  интегратор переопределяет перед draw при CL).
+- `MainMenu::draw` (фасад B127) теперь `pic_load(#btns_<pic>.bmp) -> pic_set ->
+  pic_draw`, id==0 пропускается (как `UiStatic::draw_pic` при failed load).
+- Новые тесты (5): `menu_pic_decode_tga_bmp_and_slice`,
+  `menu_pic_backend_loads_and_caches`, `menu_pic_cs16_dir_listing_files`
+  (реальный CS16_DIR: kb_act.lst резолвится в valve/gfx/shell; pic-имён на
+  диске нет — честный промах), `menu_pic_main_menu_draw_emits_loaded_ids`
+  (фасад B127: sets с id!=0, decoded 2x78),
+  `menu_pic_b190_draw_emits_loaded_ids` (MenuMain B190 поверх адаптера:
+  pic_set/pic_draw с id!=0 из btns_main 71x78 synth).
+
+### Спека подключения для W2-B019 (интегратор, код не тронут)
+
+```rust
+// Cargo: w3_b127 уже в deps W2-B019; добавить при желании w3_b190 — не нужен,
+// MenuMain B190 подключается в B127-адаптере.
+// Тонкая обёртка хоста: MenuBackendShim остаётся inner UiBackend (GL-заливки),
+// картинки поверх неё:
+type MenuPics<H> = w3_b127::MenuPicBackend< /* inner shim */, w3_b127::FsPicSource >;
+let root = std::env::var_os("CS16_DIR").map(std::path::PathBuf::from)
+    .unwrap_or_else(|| std::path::PathBuf::from(".")); // или FsPicSource::from_env()
+let mut pic = w3_b127::MenuPicBackend::new(shim, w3_b127::FsPicSource::new(root));
+// GL-подъём: на каждый новый id из pic.decoded (или в pic_load-колбэке inner)
+// glGenTextures+glTexImage2D(rgba) — как upload_rgba_texture в W2-B019;
+// pic_set(id,...) в shim уже ставит текущий id/gl-texture;
+// pic_draw* shim рисует текущий id вместо серой заливки.
+// precache: for n in ["gfx/shell/min_n","gfx/shell/min_f","gfx/shell/min_d",
+//   "gfx/shell/cls_n","gfx/shell/cls_f","gfx/shell/cls_d"] { pic.pic_load(n); }
+//   + pic.button_pic(pc) для всех используемых PC_* (см. аудит);
+//   фон: pic.pic_load("gfx/shell/splash.bmp") при наличии файла.
+// draw B190: let mut ad = w3_b127::MainDrawAdapter::new(&mut pic);
+//   menu_main.draw(&ui_snapshot, &mut eng, &mut ad);
+// draw фасада B127: mm.draw(&mut pic) — сам грузит #btns_<pc>.bmp.
+```
+
+Честный остаток: на диске CS16 pic-файлов меню НЕТ (`btns_main.bmp`,
+`min_*`/`cls_*` отсутствуют) — в C основная масса кнопок это btns_main.bmp,
+который в раздаче отсутствует, поэтому без файлов `pic_load` = 0 и кнопка
+честно не рисуется; реальный путь (декод+кэш+id) покрыт synthetic-тестами
+и `FsPicSource` по `CS16_DIR`.
+

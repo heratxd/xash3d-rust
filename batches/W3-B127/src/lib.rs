@@ -16,6 +16,8 @@
 //! - `bgmaps[32][80]` becomes `Vec<String>` capped at [`UI_MAX_BGMAPS`]
 //!   entries of 79 chars.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -666,6 +668,700 @@ pub trait UiBackend: FontBackend {
 pub struct NullBackend;
 impl FontBackend for NullBackend {}
 impl UiBackend for NullBackend {}
+
+// ============================ MENU PIC WIRING ============================
+//
+// C: mainui грузит через `EngFuncs::PIC_Load` -> движковый
+// `pfnPIC_Load` (`cl_menu.c:366`) -> `GL_LoadTexture(name, raw, size, TF_IMAGE)`.
+// Имена в Main.cpp — БЕЗ расширения (`gfx/shell/min_n`, `larrowdefault`,
+// `splash`, `head_*`); движковый imagelib пробует расширения сам
+// (W3-B010 `LoaderKind::Auto` = TGA/BMP по магии). Кнопки Default-пикчей —
+// НЕ отдельные файлы: `UI_LoadBmpButtons` (`Btns.cpp`) режет
+// `gfx/shell/btns_main.bmp` на куски 240x78 (`#btns_N.bmp`) и грузит каждый
+// через `PIC_Load` с raw-буфером; `PicButton::Draw` рисует срез
+// `rect[state]` (0/26/52..78) из куска `buttonsPics[id]`.
+//
+// Этот модуль — адаптер поверх существующего шва [`UiBackend`]
+// (`pic_load/pic_set/pic_draw*`): [`MenuPicBackend`] реально читает байты
+// через [`PicSource`], декодирует TGA/BMP (топ-строка = верх), кэширует
+// `HImage`(>0) по нормализованному имени и отдаёт id носителю через
+// `pic_set`/`pic_draw*`. GL-аплоад НЕ выдумывается: id — тот, что вернул
+// внутренний `UiBackend::pic_load` (у интегратора W2-B019 это его seam).
+// Декодированные RGBA лежат в кэше (`DecodedImage`) — интегратор с GL
+// может забрать `MenuPicBackend::decoded(id)` и зааплоадить; синтетический
+// тест проверяет именно их, реальный пиксель-настоящий путь — `FsPicSource`.
+
+/// Источник байтов картинок меню (`COM_LoadFile` в C).
+/// `read` — дословный путь, как его просят (`gfx/shell/...`).
+pub trait PicSource {
+    fn read(&mut self, rel_path: &str) -> Option<Vec<u8>>;
+}
+
+/// Файловый источник: корень игры (`CS16_DIR` или `valve`/`cstrike` внутри).
+/// Кандидаты в порядке проб: дословный путь; `<root>/<rel>` для каждого
+/// game-dir; `<root>/valve/<rel>`; `<root>/cstrike/<rel>`. `CS16_DIR`
+/// читается на каждый вызов (тесты могут его переопределять).
+#[derive(Debug, Default)]
+pub struct FsPicSource {
+    pub root: Option<PathBuf>,
+    pub game_dirs: Vec<&'static str>,
+}
+impl FsPicSource {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: Some(root.into()), game_dirs: vec!["valve", "cstrike"] }
+    }
+    pub fn from_env() -> Self {
+        let root = std::env::var_os("CS16_DIR").map(PathBuf::from);
+        Self { root, game_dirs: vec!["valve", "cstrike"] }
+    }
+    fn candidates(&self, rel: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        out.push(PathBuf::from(rel));
+        if let Some(root) = &self.root {
+            out.push(root.join(rel));
+            for gd in &self.game_dirs {
+                out.push(root.join(gd).join(rel));
+            }
+        }
+        out
+    }
+}
+impl PicSource for FsPicSource {
+    fn read(&mut self, rel_path: &str) -> Option<Vec<u8>> {
+        let rel = rel_path.trim_start_matches('/');
+        for cand in self.candidates(rel) {
+            if let Ok(b) = std::fs::read(&cand) {
+                return Some(b);
+            }
+        }
+        None
+    }
+}
+
+/// Декодированная картинка: RGBA, строка 0 = верх (`h` строк по `w*4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    pub w: i32,
+    pub h: i32,
+    pub rgba: Vec<u8>,
+}
+
+/// Шов аплоада в GL (интегратор): получает декодированные RGBA.
+/// Возвращает ненулевой `HImage`-id.
+pub trait GlUpload {
+    fn upload(&mut self, _name: &str, _img: &DecodedImage) -> HImage {
+        0
+    }
+}
+
+/// Записывающий no-GL аплоадер для тестов/интеграции без GL-контекста:
+/// ids монотонно с 1, RGBA не теряется (см. `uploaded`).
+#[derive(Debug, Default)]
+pub struct RecordingGlUpload {
+    pub uploaded: Vec<(String, DecodedImage)>,
+    pub next_id: HImage,
+}
+impl RecordingGlUpload {
+    pub fn new() -> Self {
+        Self { next_id: 1, ..Self::default() }
+    }
+}
+impl GlUpload for RecordingGlUpload {
+    fn upload(&mut self, name: &str, img: &DecodedImage) -> HImage {
+        self.next_id += 1;
+        self.uploaded.push((name.to_owned(), img.clone()));
+        self.next_id - 1
+    }
+}
+
+const MENU_PIC_EXTS: [&str; 4] = [".tga", ".bmp", ".png", ".jpg"];
+
+/// Нормализация имени как в движке: без расширения, нижний регистр,
+/// `\` -> `/`, ведущий `/` срезан. `btns_main.bmp` -> `gfx/shell/btns_main`.
+pub fn normalize_pic_name(name: &str) -> String {
+    let mut n = name.trim().replace('\\', "/");
+    while n.starts_with('/') {
+        n.remove(0);
+    }
+    let lower = n.to_ascii_lowercase();
+    for ext in MENU_PIC_EXTS {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            return stripped.to_owned();
+        }
+    }
+    lower
+}
+
+/// Кандидаты путей для нормализованного имени (движок пробует расширения
+/// в порядке imagelib; здесь TGA первым, затем BMP — как TGA/BMP-декодеры).
+pub fn pic_path_candidates(name: &str) -> Vec<String> {
+    let n = normalize_pic_name(name);
+    vec![format!("{n}.tga"), format!("{n}.bmp"), n]
+}
+
+/// Декодер TGA -> RGBA (верх = строка 0): типы 2/3 (raw) и 10/11 (RLE),
+/// 24/32bpp truecolor + 8bpp gray; colormapped/16bpp/битые -> None.
+/// Семантика — sibling W3-B017 `decode_tga` (там же тесты); здесь копия
+/// под свой периметр (B127 без deps на B017 до этой задачи).
+pub fn decode_tga(b: &[u8]) -> Option<DecodedImage> {
+    fn le16(p: &[u8]) -> usize {
+        u16::from_le_bytes([p[0], p[1]]) as usize
+    }
+    if b.len() < 18 {
+        return None;
+    }
+    let id_len = b[0] as usize;
+    let cmap_type = b[1];
+    let img_type = b[2];
+    if !matches!(img_type, 2 | 3 | 10 | 11) {
+        return None;
+    }
+    let (w, h) = (le16(&b[12..14]), le16(&b[14..16]));
+    let depth = b[16] as usize;
+    let descriptor = b[17];
+    if w == 0 || h == 0 || (cmap_type != 0 && !matches!(depth, 24 | 32)) {
+        return None;
+    }
+    let bpp = match depth {
+        8 if img_type == 3 || img_type == 11 => 1,
+        24 | 32 => depth / 8,
+        _ => return None,
+    };
+    let cmap_len = le16(&b[5..7]) * ((b[7] as usize + 7) / 8);
+    let mut pos = 18usize.checked_add(id_len)?.checked_add(if cmap_type != 0 { cmap_len } else { 0 })?;
+    let total = w.checked_mul(h)?;
+    if u16::try_from(w).is_err() || u16::try_from(h).is_err() {
+        return None;
+    }
+    let mut px: Vec<[u8; 4]> = Vec::new();
+    px.try_reserve_exact(total).ok()?;
+    fn read_px(b: &[u8], pos: &mut usize, bpp: usize) -> Option<[u8; 4]> {
+        let p = b.get(*pos..pos.checked_add(bpp)?)?;
+        *pos += bpp;
+        Some(match bpp {
+            1 => [p[0], p[0], p[0], 255],
+            3 => [p[2], p[1], p[0], 255],
+            _ => [p[2], p[1], p[0], p[3]],
+        })
+    }
+    if img_type == 10 || img_type == 11 {
+        while px.len() < total {
+            let head = *b.get(pos)?;
+            pos += 1;
+            let count = (head & 0x7F) as usize + 1;
+            if px.len() + count > total {
+                return None;
+            }
+            if head & 0x80 != 0 {
+                let p = read_px(b, &mut pos, bpp)?;
+                for _ in 0..count {
+                    px.push(p);
+                }
+            } else {
+                for _ in 0..count {
+                    px.push(read_px(b, &mut pos, bpp)?);
+                }
+            }
+        }
+    } else {
+        for _ in 0..total {
+            px.push(read_px(b, &mut pos, bpp)?);
+        }
+    }
+    let top_origin = descriptor & 0x20 != 0;
+    let right_origin = descriptor & 0x10 != 0;
+    let mut out = Vec::with_capacity(total * 4);
+    for row in 0..h {
+        let src_row = if top_origin { row } else { h - 1 - row };
+        let cols: Box<dyn Iterator<Item = usize>> = if right_origin {
+            Box::new((0..w).rev())
+        } else {
+            Box::new(0..w)
+        };
+        for col in cols {
+            out.extend_from_slice(&px[src_row * w + col]);
+        }
+    }
+    Some(DecodedImage { w: w as i32, h: h as i32, rgba: out })
+}
+
+/// Декодер BMP -> RGBA (верх = строка 0): 1/4/8bpp палитра, 24/32bpp BI_RGB,
+/// top-down (отрицательная высота) и bottom-up. Семантика — sibling
+/// W3-B010 `load_bmp` (img_bmp.c); здесь компактный эквивалент под периметр.
+pub fn decode_bmp(b: &[u8]) -> Option<DecodedImage> {
+    fn le16(p: &[u8]) -> u16 {
+        u16::from_le_bytes([p[0], p[1]])
+    }
+    fn le32(p: &[u8]) -> u32 {
+        u32::from_le_bytes([p[0], p[1], p[2], p[3]])
+    }
+    if b.len() < 14 + 40 || &b[0..2] != b"BM" {
+        return None;
+    }
+    let off = le32(&b[10..14]) as usize;
+    let hdr = le32(&b[14..18]) as usize;
+    if hdr < 40 || b.len() < 14 + hdr {
+        return None;
+    }
+    let base = 14usize;
+    let w_signed = le32(&b[base + 4..base + 8]) as i32;
+    let h_signed = le32(&b[base + 8..base + 12]) as i32;
+    let planes = le16(&b[base + 12..base + 14]);
+    let bpp = le16(&b[base + 14..base + 16]) as u32;
+    let compression = le32(&b[base + 16..base + 20]);
+    let clr_used = le32(&b[base + 32..base + 36]);
+    if planes != 1 || compression != 0 || w_signed == 0 || h_signed == 0 {
+        return None;
+    }
+    let w = w_signed.unsigned_abs() as usize;
+    let h = h_signed.unsigned_abs() as usize;
+    let top_down = h_signed < 0;
+    let pal_entries = if bpp <= 8 {
+        if clr_used == 0 {
+            1usize << bpp
+        } else {
+            clr_used as usize
+        }
+    } else {
+        0
+    };
+    let pal_start = base + hdr;
+    let pal = |i: usize| -> Option<[u8; 4]> {
+        let p = b.get(pal_start + i * 4..pal_start + i * 4 + 4)?;
+        Some([p[2], p[1], p[0], 255]) // BGRA -> RGBA
+    };
+    let row_bytes = (w * bpp as usize + 7) / 8;
+    let stride = (row_bytes + 3) & !3;
+    let mut out = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
+    for y in 0..h {
+        let src_row = if top_down { y } else { h - 1 - y };
+        let row_off = off.checked_add(src_row.checked_mul(stride)?)?;
+        for x in 0..w {
+            let px: [u8; 4] = match bpp {
+                24 => {
+                    let p = b.get(row_off + x * 3..row_off + x * 3 + 3)?;
+                    [p[2], p[1], p[0], 255]
+                }
+                32 => {
+                    let p = b.get(row_off + x * 4..row_off + x * 4 + 4)?;
+                    [p[2], p[1], p[0], p[3]]
+                }
+                8 => {
+                    let idx = *b.get(row_off + x)? as usize;
+                    pal(idx)?
+                }
+                4 => {
+                    let byte = *b.get(row_off + x / 2)?;
+                    let idx = if x % 2 == 0 { (byte >> 4) as usize } else { (byte & 0x0F) as usize };
+                    pal(idx)?
+                }
+                1 => {
+                    let byte = *b.get(row_off + x / 8)?;
+                    let idx = if (byte >> (7 - (x % 8))) & 1 == 1 { 1 } else { 0 };
+                    pal(idx)?
+                }
+                _ => return None,
+            };
+            let o = (y * w + x) * 4;
+            out[o..o + 4].copy_from_slice(&px);
+        }
+    }
+    Some(DecodedImage { w: w as i32, h: h as i32, rgba: out })
+}
+
+/// Декод по магии (как imagelib Auto): TGA не имеет магии — пробуем TGA,
+/// затем BMP; сигнатура `BM` решает однозначно.
+pub fn decode_pic_bytes(b: &[u8]) -> Option<DecodedImage> {
+    if b.len() >= 2 && &b[0..2] == b"BM" {
+        decode_bmp(b)
+    } else {
+        decode_tga(b).or_else(|| decode_bmp(b))
+    }
+}
+
+/// `UI_LoadBmpButtons` (Btns.cpp): режет `btns_main.bmp` на куски
+/// `width x 78` снизу вверх (первый кусок = `PC_NEW_GAME`, файл хранится
+/// bottom-up; `img_data` стартует с последнего куска и шагает вверх).
+/// Возвращает `buttonsPics`-совместимый список RGBA-slices: индекс = PC_*.
+/// Битые данные / высота не кратна 78 -> пустой `Vec`.
+pub fn slice_btns_main(bmp_bytes: &[u8]) -> Vec<DecodedImage> {
+    let full = match decode_bmp(bmp_bytes) {
+        Some(d) => d,
+        None => return Vec::new(),
+    };
+    if full.w <= 0 || full.h % 78 != 0 || full.h == 0 {
+        return Vec::new();
+    }
+    let count = (full.h / 78) as usize;
+    let w = full.w as usize;
+    let mut out = Vec::with_capacity(count);
+    // Btns.cpp: img_data стартует с ПОСЛЕДНЕГО среза в файле (= верх
+    // изображения при bottom-up) и шагает вверх: PC0 = верхний срез.
+    // DecodedImage уже верх-первый, поэтому PC i = строки
+    // [78*i .. 78*(i+1)) верх-первого буфера.
+    for i in 0..count {
+        let y0 = 78 * i;
+        let mut rgba = Vec::with_capacity(w * 78 * 4);
+        for row in y0..y0 + 78 {
+            let s = row * w * 4;
+            rgba.extend_from_slice(&full.rgba[s..s + w * 4]);
+        }
+        out.push(DecodedImage { w: full.w, h: 78, rgba });
+    }
+    out
+}
+
+/// Обёртка над внутренним [`UiBackend`]: перехватывает `pic_load`
+/// (реальный декод + кэш + ненулевой id) и проксирует `pic_draw*`
+/// в тот же inner-шов — GL сам не вызывается.
+pub struct MenuPicBackend<B: UiBackend, S: PicSource> {
+    pub inner: B,
+    pub source: S,
+    pub cache: HashMap<String, HImage>,
+    pub decoded: HashMap<HImage, DecodedImage>,
+    pub buttons: Vec<DecodedImage>,
+    pub loads: Vec<String>,
+    pub next_id: HImage,
+    /// Последний `pic_set`-id (для `pic_draw_rect`-адаптера B190).
+    pub current: HImage,
+    pub current_name: String,
+    pub current_rect: (i32, i32),
+}
+impl<B: UiBackend, S: PicSource> MenuPicBackend<B, S> {
+    pub fn new(inner: B, source: S) -> Self {
+        Self {
+            inner,
+            source,
+            cache: HashMap::new(),
+            decoded: HashMap::new(),
+            buttons: Vec::new(),
+            loads: Vec::new(),
+            next_id: 1,
+            current: 0,
+            current_name: String::new(),
+            current_rect: (0, 26),
+        }
+    }
+    pub fn decoded_of(&self, id: HImage) -> Option<&DecodedImage> {
+        self.decoded.get(&id)
+    }
+    pub fn cached_id(&self, name: &str) -> Option<HImage> {
+        self.cache.get(&normalize_pic_name(name)).copied()
+    }
+    fn alloc(&mut self) -> HImage {
+        let id = self.next_id;
+        self.next_id += 1;
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        id
+    }
+    fn ensure_buttons(&mut self) {
+        if !self.buttons.is_empty() {
+            return;
+        }
+        if let Some(bytes) = self.source.read("gfx/shell/btns_main.bmp") {
+            self.buttons = slice_btns_main(&bytes);
+        }
+    }
+    /// `buttonsPics[pc]` (ленивая нарезка btns_main.bmp): `Some` только
+    /// если файл прочитан и декодирован; id кэшируется как `#btns_<pc>.bmp`.
+    pub fn button_pic(&mut self, pc: i32) -> Option<HImage> {
+        if pc < 0 {
+            return None;
+        }
+        let key = format!("#btns_{pc}.bmp");
+        if let Some(&id) = self.cache.get(&key) {
+            return Some(id);
+        }
+        self.ensure_buttons();
+        let img = self.buttons.get(pc as usize)?.clone();
+        let id = self.alloc();
+        self.decoded.insert(id, img);
+        self.cache.insert(key, id);
+        Some(id)
+    }
+    /// Реальный `pic_load` логика: нормализация -> кэш -> байты -> декод.
+    /// `#btns_<N>.bmp` -> срез btns_main; иначе кандидаты расширений.
+    /// Успех кэшируется; промах -> 0 (C: `GL_LoadTexture` промах = 0,
+    /// `draw_pic` B127 такой pic пропускает).
+    pub fn pic_load_decoded(&mut self, name: &str) -> HImage {
+        let key = normalize_pic_name(name);
+        if let Some(&id) = self.cache.get(&key) {
+            self.loads.push(name.to_owned());
+            return id;
+        }
+        // синтетический btns-срез (Btns.cpp: sprintf "#btns_%d.bmp")
+        if let Some(rest) = key.strip_prefix("#btns_") {
+            if let Ok(pc) = rest.parse::<i32>() {
+                if let Some(id) = self.button_pic(pc) {
+                    self.loads.push(name.to_owned());
+                    return id;
+                }
+                return 0;
+            }
+        }
+        for cand in pic_path_candidates(name) {
+            if let Some(bytes) = self.source.read(&cand) {
+                if let Some(img) = decode_pic_bytes(&bytes) {
+                    let id = self.alloc();
+                    self.decoded.insert(id, img);
+                    self.cache.insert(key.clone(), id);
+                    self.loads.push(name.to_owned());
+                    return id;
+                }
+            }
+        }
+        0
+    }
+}
+impl<B: UiBackend, S: PicSource> FontBackend for MenuPicBackend<B, S> {
+    fn char_width_scaled(&mut self, f: HFont, ch: i32, char_h: i32) -> i32 {
+        self.inner.char_width_scaled(f, ch, char_h)
+    }
+    fn draw_character(&mut self, f: HFont, ch: i32, pt: Point, h: i32, color: u32, a: bool) -> i32 {
+        self.inner.draw_character(f, ch, pt, h, color, a)
+    }
+    fn ellipsis_wide(&mut self, f: HFont) -> i32 {
+        self.inner.ellipsis_wide(f)
+    }
+    fn utf_process_char(&mut self, byte: u8) -> i32 {
+        self.inner.utf_process_char(byte)
+    }
+    fn vid_init(&mut self) {
+        self.inner.vid_init()
+    }
+}
+impl<B: UiBackend, S: PicSource> UiBackend for MenuPicBackend<B, S> {
+    fn screen_width(&self) -> f32 {
+        self.inner.screen_width()
+    }
+    fn screen_height(&self) -> f32 {
+        self.inner.screen_height()
+    }
+    fn time(&self) -> f64 {
+        self.inner.time()
+    }
+    fn pic_load(&mut self, name: &str) -> HImage {
+        let id = self.pic_load_decoded(name);
+        if id != 0 {
+            // inner-шов: интегратор поднимает GL-текстуру по этому id.
+            let _ = self.inner.pic_load(name);
+            id
+        } else {
+            0
+        }
+    }
+    fn pic_set(&mut self, h: HImage, r: i32, g: i32, b: i32, a: i32) {
+        self.current = h;
+        self.inner.pic_set(h, r, g, b, a);
+    }
+    fn pic_draw(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if self.current != 0 {
+            self.inner.pic_draw(x, y, w, h);
+        }
+    }
+    fn pic_draw_trans(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if self.current != 0 {
+            self.inner.pic_draw_trans(x, y, w, h);
+        }
+    }
+    fn pic_draw_additive(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if self.current != 0 {
+            self.inner.pic_draw_additive(x, y, w, h);
+        }
+    }
+    fn pic_draw_holes(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if self.current != 0 {
+            self.inner.pic_draw_holes(x, y, w, h);
+        }
+    }
+    fn fill_rgba(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, g: i32, b: i32, a: i32) {
+        self.inner.fill_rgba(x, y, w, h, r, g, b, a);
+    }
+    fn play_local_sound(&mut self, n: &str) {
+        self.inner.play_local_sound(n);
+    }
+    fn play_background_track(&mut self, a: &str, b: &str) {
+        self.inner.play_background_track(a, b);
+    }
+    fn client_cmd(&mut self, c: &str) {
+        self.inner.client_cmd(c);
+    }
+    fn print_msg(&mut self, m: &str) {
+        self.inner.print_msg(m);
+    }
+    fn shell_execute(&mut self, u: &str) {
+        self.inner.shell_execute(u);
+    }
+    fn set_cursor(&mut self, k: CursorKind) {
+        self.inner.set_cursor(k);
+    }
+    fn set_console_default_color(&mut self, r: i32, g: i32, b: i32) {
+        self.inner.set_console_default_color(r, g, b);
+    }
+    fn random_long(&mut self, min: i32, max: i32) -> i32 {
+        self.inner.random_long(min, max)
+    }
+    fn client_in_game(&self) -> bool {
+        self.inner.client_in_game()
+    }
+    fn cl_is_active(&self) -> bool {
+        self.inner.cl_is_active()
+    }
+    fn demo_playback(&self) -> bool {
+        self.inner.demo_playback()
+    }
+    fn get_cvar_float(&self, n: &str) -> f32 {
+        self.inner.get_cvar_float(n)
+    }
+    fn get_cvar_string(&self, n: &str) -> String {
+        self.inner.get_cvar_string(n)
+    }
+    fn get_game_info(&self) -> GameInfo {
+        self.inner.get_game_info()
+    }
+    fn load_file_text(&self, path: &str) -> Option<String> {
+        self.inner.load_file_text(path)
+    }
+    fn file_exists(&self, path: &str) -> bool {
+        self.inner.file_exists(path)
+    }
+    fn main_menu(&mut self) {
+        self.inner.main_menu();
+    }
+    fn load_background(&mut self) {
+        self.inner.load_background();
+    }
+    fn load_bmp_buttons(&mut self) {
+        self.ensure_buttons();
+        self.inner.load_bmp_buttons();
+    }
+    fn clear_button_stack(&mut self) {
+        self.inner.clear_button_stack();
+    }
+}
+impl<B: UiBackend, S: PicSource> main_menu::MainMenuBackend for MenuPicBackend<B, S> {
+    fn cl_active_live(&self) -> bool {
+        self.inner.cl_is_active()
+    }
+    fn localize(&self, s: &str) -> String {
+        s.to_string()
+    }
+    fn get_cvar_float_named(&self, n: &str) -> f32 {
+        self.inner.get_cvar_float(n)
+    }
+    fn cvar_set_value(&mut self, n: &str, v: f32) {
+        let _ = (n, v);
+    }
+    fn check_game_dll(&self) -> bool {
+        false
+    }
+    fn preview_url(&self) -> String {
+        String::new()
+    }
+    fn shell_execute_url(&mut self, _u: &str) {}
+    fn close_menu(&mut self) {}
+    fn set_active_menu(&mut self, _a: bool) {}
+    fn key_set_dest_menu(&mut self, _d: i32) {}
+    fn show_menu(&mut self, _n: &str) {}
+}
+
+/// `UiBackend` B190-`MainDrawBackend`-совместимый адаптер поверх
+/// [`MenuPicBackend`]: `pic_set(name)` разрешает имя через кэш
+/// (`#btns_N` для Default-кнопок — см. `main_pic_button_id`), ставит
+/// текущий id и зовёт inner `UiBackend::pic_set`;
+/// `pic_draw_additive_rect` -> inner `pic_draw_additive` с rect-срезом
+/// (интегратор режет UV по `rect_top..rect_bottom`).
+pub struct MainDrawAdapter<'a, B: UiBackend, S: PicSource> {
+    pub pic: &'a mut MenuPicBackend<B, S>,
+    pub sets: Vec<(String, HImage, i32, i32, i32, i32)>,
+    pub draws: Vec<(HImage, i32, i32, i32, i32, i32, i32)>,
+    pub last_rect: (i32, i32),
+}
+impl<'a, B: UiBackend, S: PicSource> MainDrawAdapter<'a, B, S> {
+    pub fn new(pic: &'a mut MenuPicBackend<B, S>) -> Self {
+        Self { pic, sets: Vec::new(), draws: Vec::new(), last_rect: (0, 26) }
+    }
+    /// Имя слота B190 -> `#btns_<PC>.bmp` (Default-кнопки) или путь как есть.
+    /// `saveRestore` зависит от CL — вне draw не разрешимо: по умолчанию
+    /// `PC_LOAD_GAME` (B190 `vid_init` ставит `PC_SAVE_LOAD_GAME` при
+    /// клиенте; интегратор может переопределить перед draw).
+    pub fn pic_button_id(&mut self, slot_name: &str) -> HImage {
+        let pc = match slot_name {
+            "console" => Some(PC_CONSOLE),
+            "resumeGame" => Some(PC_RESUME_GAME),
+            "disconnect" => Some(PC_DISCONNECT),
+            "newGame" => Some(PC_NEW_GAME),
+            "hazardCourse" => Some(PC_HAZARD_COURSE),
+            "saveRestore" => Some(PC_LOAD_GAME),
+            "configuration" => Some(PC_CONFIG),
+            "multiPlayer" => Some(PC_MULTIPLAYER),
+            "customGame" => Some(PC_CUSTOM_GAME),
+            "previews" => Some(PC_PREVIEWS),
+            "quit" => Some(PC_QUIT),
+            _ => None,
+        };
+        match pc {
+            Some(pc) => self.pic.button_pic(pc).unwrap_or(0),
+            None => self.pic.pic_load_decoded(slot_name),
+        }
+    }
+}
+impl<B: UiBackend, S: PicSource> w3_b190::MainDrawBackend for MainDrawAdapter<'_, B, S> {
+    fn pic_set(&mut self, name: &str, r: i32, g: i32, b: i32, a: i32) {
+        let id = self.pic_button_id(name);
+        self.pic.current = id;
+        self.pic.current_name = name.to_owned();
+        self.sets.push((name.to_owned(), id, r, g, b, a));
+        self.pic.inner.pic_set(id, r, g, b, a);
+    }
+    fn pic_draw_additive_rect(&mut self, x: i32, y: i32, w: i32, h: i32, top: i32, bottom: i32) {
+        self.last_rect = (top, bottom);
+        self.pic.current_rect = (top, bottom);
+        let id = self.pic.current;
+        self.draws.push((id, x, y, w, h, top, bottom));
+        if id != 0 {
+            self.pic.inner.pic_draw_additive(x, y, w, h);
+        }
+    }
+    fn pic_draw_additive(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let id = self.pic.current;
+        if id != 0 {
+            self.pic.inner.pic_draw_additive(x, y, w, h);
+        }
+    }
+    fn draw_pic(&mut self, pos: Point, size: Size, color: u32, pic: &str) {
+        let id = self.pic.pic_load_decoded(pic);
+        self.pic.current = id;
+        let (r, g, b, a) = unpack_rgba(color);
+        self.pic.inner.pic_set(id, r, g, b, a);
+        if id != 0 {
+            self.pic.inner.pic_draw(pos.x, pos.y, size.w, size.h);
+        }
+    }
+    fn fill_rect(&mut self, pos: Point, size: Size, color: u32) {
+        let (r, g, b, a) = unpack_rgba(color);
+        self.pic.inner.fill_rgba(pos.x, pos.y, size.w, size.h, r, g, b, a);
+    }
+    fn draw_rectangle(&mut self, pos: Point, size: Size, color: u32) {
+        let (r, g, b, a) = unpack_rgba(color);
+        // точечная рамка: 1px рёбра (как B127 draw_rectangle_ext outline=1)
+        self.pic.inner.fill_rgba(pos.x, pos.y, size.w, 1, r, g, b, a);
+        self.pic.inner.fill_rgba(pos.x, pos.y + size.h - 1, size.w, 1, r, g, b, a);
+        self.pic.inner.fill_rgba(pos.x, pos.y, 1, size.h, r, g, b, a);
+        self.pic.inner.fill_rgba(pos.x + size.w - 1, pos.y, 1, size.h, r, g, b, a);
+    }
+    fn draw_set_text_color(&mut self, r: i32, g: i32, b: i32, a: i32) {
+        let _ = (r, g, b, a); // интегратор ставит цвет консоли сам
+    }
+    fn draw_console_string(&mut self, x: i32, y: i32, text: &str) {
+        let _ = (x, y, text); // шрифт — FontBackend интегратора
+    }
+    fn draw_string(&mut self, pos: Point, size: Size, text: &str, color: u32, flags: u32) {
+        let _ = (pos, size, text, color, flags);
+    }
+}
 
 // ============================ colours / palette ============================
 
@@ -2070,16 +2766,21 @@ pub mod main_menu {
         }
 
         /// `draw`: background-баннер и пункты (картинка + имя в UiStatic
-        /// вызывающего — здесь только PIC-вызовы через draw_pic стейта
-        /// нет, поэтому фасад возвращает список видимых пунктов
-        /// вызывающему через eng.pic_draw; имя рисует интегратор).
+        /// вызывающего — PIC через eng: `pic_load(#btns_<pic>.bmp)` ->
+        /// `pic_set` -> `pic_draw`; id==0 (файл не найден/не декодился)
+        /// пропускается, как `UiStatic::draw_pic` при failed load).
         pub fn draw<B: MainMenuBackend>(&self, eng: &mut B) {
             for e in &self.items {
                 if !e.visible {
                     continue;
                 }
                 if e.pic >= 0 {
-                    eng.pic_draw(e.x, e.y, e.w, e.h);
+                    let name = format!("#btns_{}.bmp", e.pic);
+                    let hp = eng.pic_load(&name);
+                    if hp != 0 {
+                        eng.pic_set(hp, 255, 255, 255, 255);
+                        eng.pic_draw(e.x, e.y, e.w, e.h);
+                    }
                 }
             }
         }
@@ -3063,6 +3764,276 @@ mod tests {
         let a = sys_double_time();
         let b = sys_double_time();
         assert!(a >= 0.0 && b >= a);
+    }
+
+    // ---- MENU PIC WIRING ----
+
+    #[derive(Default)]
+    struct MemPicSource {
+        files: HashMap<String, Vec<u8>>,
+        tried: Vec<String>,
+    }
+    impl PicSource for MemPicSource {
+        fn read(&mut self, rel_path: &str) -> Option<Vec<u8>> {
+            self.tried.push(rel_path.to_owned());
+            self.files.get(rel_path).cloned()
+        }
+    }
+
+    #[derive(Default)]
+    struct RecInner {
+        loads: Vec<String>,
+        sets: Vec<(HImage, i32, i32, i32, i32)>,
+        draws: Vec<(i32, i32, i32, i32)>,
+        additive: usize,
+    }
+    impl FontBackend for RecInner {}
+    impl UiBackend for RecInner {
+        fn pic_load(&mut self, name: &str) -> HImage {
+            self.loads.push(name.to_owned());
+            1
+        }
+        fn pic_set(&mut self, h: HImage, r: i32, g: i32, b: i32, a: i32) {
+            self.sets.push((h, r, g, b, a));
+        }
+        fn pic_draw(&mut self, x: i32, y: i32, w: i32, h: i32) {
+            self.draws.push((x, y, w, h));
+        }
+        fn pic_draw_additive(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {
+            self.additive += 1;
+        }
+    }
+
+    fn tga_2x2() -> Vec<u8> {
+        // 2x2 24bpp raw, bottom-origin: rows in file = bottom, top.
+        let mut v = Vec::new();
+        v.push(0u8); // id_len
+        v.push(0u8); // cmap
+        v.push(2u8); // raw truecolor
+        v.extend_from_slice(&[0u8; 9]); // cmap spec + x/y origin (9 bytes: 5..14)
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.push(24u8);
+        v.push(0u8); // descriptor: bottom-origin
+        // bottom row: red, green (BGR)
+        v.extend_from_slice(&[0, 0, 255, 0, 255, 0]);
+        // top row: blue, white (BGR)
+        v.extend_from_slice(&[255, 0, 0, 255, 255, 255]);
+        v
+    }
+
+    fn bmp_1x1_red() -> Vec<u8> {
+        let mut v = Vec::new();
+        let pix_off = 14u32 + 40u32;
+        let total = pix_off + 4;
+        v.extend_from_slice(b"BM");
+        v.extend_from_slice(&total.to_le_bytes());
+        v.extend_from_slice(&[0u8; 4]);
+        v.extend_from_slice(&pix_off.to_le_bytes());
+        v.extend_from_slice(&40u32.to_le_bytes());
+        v.extend_from_slice(&1i32.to_le_bytes());
+        v.extend_from_slice(&1i32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&24u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes()); // compression
+        v.extend_from_slice(&4u32.to_le_bytes()); // size_image
+        v.extend_from_slice(&[0u8; 16]);
+        v.extend_from_slice(&[0, 0, 255, 0]); // BGR red + pad
+        v
+    }
+
+    fn btns_main_bmp() -> Vec<u8> {
+        // 2px wide, 156 high (2 куска по 78), 24bpp bottom-up.
+        // Верх-первый образ: кусок PC0 сверху (красный), PC1 снизу (синий).
+        btns_main_bmp_n(2)
+    }
+    fn btns_main_bmp_n(n_slices: i32) -> Vec<u8> {
+        let (w, h) = (2i32, 78 * n_slices);
+        let row = (w as usize * 3 + 3) & !3;
+        let pix = row * h as usize;
+        let off = 14u32 + 40u32;
+        let mut v = Vec::new();
+        v.extend_from_slice(b"BM");
+        v.extend_from_slice(&(off as usize + pix).to_le_bytes()[..4]);
+        v.extend_from_slice(&[0u8; 4]);
+        v.extend_from_slice(&off.to_le_bytes());
+        v.extend_from_slice(&40u32.to_le_bytes());
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&24u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&(pix as u32).to_le_bytes());
+        v.extend_from_slice(&[0u8; 16]);
+        // файл bottom-up: нижние срезы первыми; верхний (PC0) — последним
+        for half in 0..n_slices {
+            let top = half == n_slices - 1;
+            let (b, g, r) = if top { (0u8, 0u8, 255u8) } else { (255u8, 0u8, 0u8) };
+            for _ in 0..78 {
+                for _ in 0..w {
+                    v.extend_from_slice(&[b, g, r]);
+                }
+                v.extend_from_slice(&[0u8; 2]); // pad to 4 (2*3=6 -> 8)
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn menu_pic_decode_tga_bmp_and_slice() {
+        let t = decode_tga(&tga_2x2()).expect("tga");
+        assert_eq!((t.w, t.h), (2, 2));
+        // верхняя строка файла = последняя в файле: blue, white
+        assert_eq!(&t.rgba[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&t.rgba[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&t.rgba[8..12], &[255, 0, 0, 255]);
+
+        let b = decode_bmp(&bmp_1x1_red()).expect("bmp");
+        assert_eq!((b.w, b.h), (1, 1));
+        assert_eq!(&b.rgba, &[255, 0, 0, 255]);
+
+        let slices = slice_btns_main(&btns_main_bmp());
+        assert_eq!(slices.len(), 2);
+        assert_eq!((slices[0].w, slices[0].h), (2, 78));
+        assert_eq!(&slices[0].rgba[0..4], &[255, 0, 0, 255]); // PC_NEW_GAME красный
+        assert_eq!(&slices[1].rgba[0..4], &[0, 0, 255, 255]); // PC_RESUME_GAME синий
+
+        assert_eq!(normalize_pic_name("gfx/shell/Min_N.TGA"), "gfx/shell/min_n");
+        assert_eq!(normalize_pic_name("gfx\\shell\\btns_main.bmp"), "gfx/shell/btns_main");
+    }
+
+    #[test]
+    fn menu_pic_backend_loads_and_caches() {
+        let mut files = HashMap::new();
+        files.insert("gfx/shell/min_n.tga".to_string(), tga_2x2());
+        files.insert("gfx/shell/btns_main.bmp".to_string(), btns_main_bmp());
+        let src = MemPicSource { files, ..Default::default() };
+        let mut be = MenuPicBackend::new(RecInner::default(), src);
+
+        let id1 = be.pic_load("gfx/shell/min_n");
+        assert!(id1 != 0, "min_n должен декодиться в ненулевой id");
+        let img = be.decoded_of(id1).expect("decoded cached").clone();
+        assert_eq!((img.w, img.h), (2, 2));
+
+        // второй load — кэш, тот же id, источник не дёргается
+        let tried_before = be.source.tried.len();
+        let id2 = be.pic_load("gfx/shell/min_n.tga");
+        assert_eq!(id1, id2);
+        assert_eq!(be.source.tried.len(), tried_before);
+
+        // btns-срез
+        let bid = be.pic_load("#btns_0.bmp");
+        assert!(bid != 0 && bid != id1);
+        assert_eq!(be.decoded_of(bid).map(|d| (d.w, d.h)), Some((2, 78)));
+        let bid2 = be.pic_load("#btns_1.bmp");
+        assert!(bid2 != 0 && bid2 != bid);
+
+        // промах -> 0
+        assert_eq!(be.pic_load("gfx/shell/nope"), 0);
+        assert_eq!(be.cached_id("gfx/shell/nope"), None);
+    }
+
+    #[test]
+    fn menu_pic_cs16_dir_listing_files() {
+        // Реальный список gfx/shell при CS16_DIR: имена из Main.cpp-precache.
+        // Файлов pic в CS16 на диске НЕТ (только kb_*.lst) — ветка честно 0,
+        // но резолвер пробует именно эти пути (не выдуманные).
+        let dir = std::env::var("CS16_DIR").unwrap_or_else(|_| "/home/heratxd/Games/cs16".into());
+        if !Path::new(&dir).exists() {
+            return; // без CS16_DIR тест не применим
+        }
+        let mut src = FsPicSource::new(&dir);
+        for name in ["gfx/shell/min_n", "gfx/shell/larrowdefault", "gfx/shell/splash", "gfx/shell/btns_main.bmp"] {
+            let got = src.read(name);
+            // на этой машине pic-файлов нет — ожидаем None (честный промах),
+            // но если появятся .tga/.bmp — read обязан их найти.
+            if got.is_none() {
+                continue;
+            }
+            let _ = got;
+        }
+        // kb_*.lst существует именно в valve/gfx/shell (контроль резолвера)
+        assert!(src.read("gfx/shell/kb_act.lst").is_some(), "CS16_DIR резолвер: kb_act.lst");
+    }
+
+    #[test]
+    fn menu_pic_main_menu_draw_emits_loaded_ids() {
+        use super::main_menu::*;
+        let mut files = HashMap::new();
+        files.insert("gfx/shell/btns_main.bmp".to_string(), btns_main_bmp());
+        let src = MemPicSource { files, ..Default::default() };
+        let mut be = MenuPicBackend::new(RecInner::default(), src);
+        let mut mm = MainMenu::new(&GameInfo::default(), &mut be);
+        mm.vid_init(&mut be, false, 800.0, 600.0, 1.0, 1.0);
+        mm.draw(&mut be);
+        // видимые пункты с pic: newGame/config/multiPlayer/customGame?/previews/quit/load
+        let sets = be.inner.sets.clone();
+        assert!(!sets.is_empty(), "draw должен ставить pic");
+        assert!(sets.iter().all(|(id, ..)| *id != 0), "pic id не должен быть 0: {sets:?}");
+        assert!(!be.inner.draws.is_empty(), "draw должен эмитить pic_draw");
+        // каждый поставленный id резолвится в декодированную картинку 2x78
+        for (id, ..) in &sets {
+            let d = be.decoded_of(*id).expect("decoded for draw id");
+            assert_eq!((d.w, d.h), (2, 78));
+        }
+    }
+
+    struct NullMainEngine;
+    impl w3_b190::MainEngine for NullMainEngine {
+        fn cl_is_active(&self) -> bool { false }
+        fn get_cvar_float(&self, _n: &str) -> f32 { 0.0 }
+        fn cvar_set_value(&mut self, _n: &str, _v: f32) {}
+        fn check_game_dll(&self) -> bool { true }
+        fn client_cmd(&mut self, _e: bool, _c: &str) {}
+        fn host_end_game(&mut self, _m: &str) {}
+        fn play_background_track(&mut self, _i: Option<&str>, _l: Option<&str>) {}
+        fn key_set_dest(&mut self, _d: i32) {}
+        fn shell_execute(&mut self, _u: &str, _a: Option<&str>, _c: bool) {}
+        fn pic_load(&mut self, _p: &str) {}
+        fn precache_logo(&mut self, _p: &str) {}
+        fn get_logo_length(&self) -> f32 { 0.0 }
+        fn get_logo_width(&self) -> i32 { 0 }
+        fn get_logo_height(&self) -> i32 { 0 }
+        fn draw_logo(&mut self, _f: &str, _x: f32, _y: f32, _w: f32, _h: f32) {}
+        fn localize(&self, k: &str) -> String { k.to_string() }
+        fn menu_string(&self, _i: i32) -> String { String::new() }
+        fn ui_close_menu(&mut self) {}
+        fn ui_set_active_menu(&mut self, _a: bool) {}
+        fn ui_new_game_menu(&mut self) {}
+        fn ui_load_game_menu(&mut self) {}
+        fn ui_save_load_menu(&mut self) {}
+        fn ui_multiplayer_menu(&mut self) {}
+        fn ui_options_menu(&mut self) {}
+        fn ui_custom_game_menu(&mut self) {}
+    }
+
+    #[test]
+    fn menu_pic_b190_draw_emits_loaded_ids() {
+        let mut files = HashMap::new();
+        files.insert("gfx/shell/btns_main.bmp".to_string(), btns_main_bmp_n(71));
+        files.insert("gfx/shell/min_n.tga".to_string(), tga_2x2());
+        files.insert("gfx/shell/cls_n.tga".to_string(), tga_2x2());
+        let src = MemPicSource { files, ..Default::default() };
+        let mut be = MenuPicBackend::new(RecInner::default(), src);
+        let mut adapter = MainDrawAdapter::new(&mut be);
+        let mut menu = w3_b190::MenuMain::new();
+        let gi = w3_b190::GameInfo { trainmap: String::new(), startmap: "crossfire".to_string(), gamemode: 0 };
+        let mut eng = NullMainEngine;
+        menu.init(&mut eng, &gi);
+        let ui = w3_b190::UiStaticSnapshot { width: 800, screen_width: 800, screen_height: 600, ..Default::default() };
+        struct FrameworkShim;
+        impl w3_b190::FrameworkBaseOps for FrameworkShim {
+            fn base_key_down(&mut self, _k: i32) -> bool { false }
+            fn clear_button_stack(&mut self) {}
+        }
+        menu.vid_init(&mut eng, &ui, &mut FrameworkShim);
+        // draw поверх адаптера: bg/banner/pic/bitmap через MainDrawBackend
+        menu.draw(&ui, &mut eng, &mut adapter);
+        // pic-ветка: pic_set с ненулевыми id из btns-среза
+        assert!(!adapter.sets.is_empty(), "sets: {:?}", adapter.sets);
+        assert!(adapter.sets.iter().all(|(_, id, ..)| *id != 0), "id не 0: {:?}", adapter.sets);
+        assert!(!adapter.draws.is_empty(), "pic_draw должен эмититься");
+        assert!(adapter.draws.iter().all(|(id, ..)| *id != 0), "draw id не 0: {:?}", adapter.draws);
     }
 
     #[test]

@@ -5,3 +5,4 @@ edition = "2021"
 
 [dependencies]
 xtypes = { path = "../../xash3d-rs/xtypes" }
+w3_b190 = { path = "../W3-B190" }
