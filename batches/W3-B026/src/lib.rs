@@ -793,24 +793,52 @@ pub fn next_keycode<R: EvdevKeyReader>(reader: &mut R) -> Option<i32> {
     }
 }
 
-/// STUB: реальное открытие `/dev/input/event*` (open/read/ioctl EVIOCGRAB из input.c) не портировано.
+/// Реальное устройство `/dev/input/event*` (input.c Evdev_FillEventQueue):
+/// open O_RDONLY|O_NONBLOCK, read struct input_event (24 байта на 64-бит:
+/// timeval 16 + type u16 + code u16 + value i32). EVIOCGRAB — опционально
+/// интегратором; здесь не грабим (совместно с X/Wayland не конфликтуем).
 pub struct EvdevDevice {
     path: std::path::PathBuf,
+    file: Option<std::fs::File>,
 }
 
 impl EvdevDevice {
     pub fn open<P: AsRef<std::path::Path>>(path: P) -> Self {
-        let _ = path.as_ref();
-        todo!("/dev/input open/read: вне input_evdevkey.c, см. input.c (Evdev_FillEventQueue)")
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let p = path.as_ref().to_path_buf();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o2000 /* O_NONBLOCK */)
+            .open(&p)
+            .ok();
+        Self { path: p, file }
     }
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+    /// Устройство открыто успешно.
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
     }
 }
 
 impl EvdevKeyReader for EvdevDevice {
     fn read_event(&mut self) -> Option<EvdevEvent> {
-        todo!("/dev/input read: вне input_evdevkey.c, см. input.c (Evdev_FillEventQueue)")
+        use std::io::Read as _;
+        let f = self.file.as_mut()?;
+        let mut buf = [0u8; 24];
+        match f.read_exact(&mut buf) {
+            Ok(()) => {}
+            Err(_) => return None,
+        }
+        let rd64 = |o: usize| i64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+        Some(EvdevEvent {
+            sec: rd64(0),
+            usec: rd64(8),
+            type_: u16::from_le_bytes(buf[16..18].try_into().unwrap()),
+            code: u16::from_le_bytes(buf[18..20].try_into().unwrap()),
+            value: i32::from_le_bytes(buf[20..24].try_into().unwrap()),
+        })
     }
 }
 
