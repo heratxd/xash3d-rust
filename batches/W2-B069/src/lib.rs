@@ -2409,6 +2409,8 @@ pub struct SpawnState {
     pub player_post_think_calls: u32,
     pub client_connect_calls: u32,
     pub server_activate_calls: u32,
+    /// `pfnRunPlayerMove` (слот 104): живой шаг фальш-клиента выполнен.
+    pub run_player_move_calls: u32,
     // ---- ENGINEFUNCS LIVE (лог/сообщения/трейсы поверх SpawnState) ----
     /// `pfnAlertMessage`/`pfnServerPrint`/`pfnEngineFprintf`/`pfnClientPrintf`
     /// — записанные строки (DLL пишет через variadic-формат `fmt`).
@@ -2857,6 +2859,7 @@ impl SpawnState {
             server_prints: Vec::new(),
             globals: std::ptr::null_mut(),
             frame_start_calls: 0,
+            run_player_move_calls: 0,
             think_calls: 0,
             player_pre_think_calls: 0,
             player_post_think_calls: 0,
@@ -4614,10 +4617,119 @@ mod spawn_bodies {
         if ent.is_null() { return; }
         unsafe { (*(ent as *mut EdictFfi)).v.maxspeed = speed; }
     }
-    extern "C" fn run_player_move(ent: *mut c_void, vecmove: *const f32, cmd: *mut c_void, wants_spectate: c_int) -> c_int {
+    /// `pfnRunPlayerMove` (eiface.h:208, слот 104): живой шаг фальш-клиента.
+    /// Сигнатуры C: `void (*)(edict_t*, const float* viewangles, float fmove,
+    /// float smove, float upmove, unsigned short buttons, byte impulse,
+    /// byte msec)` — предыдущая локальная сигнатура (vecmove/cmd/spectate)
+    /// не соответствовала DLL-вызову. Семантика: только FL_CLIENT/FAKECLIENT
+    /// edict из пула; origin/velocity/basevelocity/view_ofs/oldbuttons/
+    /// flags — как SV_SetupPMove/SV_FinishPMove (без client-слота sv_client_t:
+    /// fakeclient-гейт здесь — флаг edict-а, timebase — SpawnState.time).
+    /// Мир: BSP hull1 из `SpawnState.bsp_hulls`; без BSP — плоская нейтраль
+    /// (шаг без трейса, как пустой мир в W2-B074 FlatHullWorld по умолчанию
+    /// здесь недоступен — честный no-move кроме гравитации по полу z=0
+    /// через hull0-точку, если hulls загружены).
+    extern "C" fn run_player_move(
+        ent: *mut c_void,
+        viewangles: *const f32,
+        forwardmove: f32,
+        sidemove: f32,
+        upmove: f32,
+        buttons: u16,
+        impulse: u8,
+        msec: u8,
+    ) {
         hit(104);
-        let _ = (ent, read_vec3(vecmove), cmd, wants_spectate);
-        0 // PM периметр интегратора; живого движения нет
+        if ent.is_null() {
+            return;
+        }
+        let angles_in = read_vec3(viewangles);
+        let moved = with_spawn_state(|st| {
+            let e = unsafe { &mut *(ent as *mut EdictFfi) };
+            // fakeclient-гейт C: только клиентские edict-ы двигаются.
+            if e.v.flags & (FL_CLIENT | FL_FAKECLIENT) == 0 {
+                return false;
+            }
+            if e.free != 0 {
+                return false;
+            }
+            let Some(hulls) = st.bsp_hulls.as_ref() else {
+                return false;
+            };
+            let ducked = buttons & (w2_b074::IN_DUCK as u16) != 0;
+            let state = w2_b074::PlayerState {
+                origin: e.v.origin,
+                velocity: e.v.velocity,
+                basevelocity: e.v.basevelocity,
+                onground: e.v.flags & FL_ONGROUND != 0,
+                ducked,
+                usehull: if ducked { 3 } else { 1 },
+                view_ofs: if ducked {
+                    w2_b074::PLAYER_DUCK_VIEW_OFS
+                } else if e.v.view_ofs == [0.0; 3] {
+                    w2_b074::PLAYER_VIEW_OFS
+                } else {
+                    e.v.view_ofs
+                },
+            };
+            let input = w2_b074::PlayerMoveInput {
+                forwardmove,
+                sidemove,
+                upmove,
+                buttons: buttons as u32,
+                viewangles: angles_in,
+                msec: msec as u16,
+            };
+            let mut cfg = w2_b074::PlayerStepConfig::default();
+            if e.v.gravity.is_finite() && e.v.gravity > 0.0 {
+                cfg.ent_gravity = e.v.gravity;
+            }
+            if e.v.friction.is_finite() && e.v.friction > 0.0 {
+                cfg.friction = e.v.friction;
+            }
+            let world = w2_b074::BspHullWorld::new(
+                hulls.hull1.clone(),
+                w2_b074::PLAYER_HULL1_MINS,
+                w2_b074::PLAYER_HULL1_MAXS,
+                [0.0; 3],
+            );
+            let r = w2_b074::player_step(&state, &input, &world, &cfg);
+            // FinishPMove-минимум: origin/velocity/basevelocity/view_ofs/
+            // oldbuttons/flags(FL_ONGROUND/FL_DUCKING)+v_angle-fixangle.
+            e.v.origin = r.origin;
+            e.v.oldorigin = r.origin;
+            e.v.velocity = r.velocity;
+            e.v.basevelocity = [0.0; 3]; // player_step съел basevel импульсом (z свёрнут в vz)
+            e.v.view_ofs = r.view_ofs;
+            e.v.oldbuttons = buttons as c_int;
+            e.v.button = buttons as c_int;
+            e.v.impulse = impulse as c_int;
+            if r.ducked {
+                e.v.flags |= FL_DUCKING;
+            } else {
+                e.v.flags &= !FL_DUCKING;
+            }
+            if r.onground {
+                e.v.flags |= FL_ONGROUND;
+                e.v.groundentity = std::ptr::null_mut();
+            } else {
+                e.v.flags &= !FL_ONGROUND;
+                e.v.groundentity = std::ptr::null_mut();
+            }
+            // v_angle/angles: C FinishPMove ставит angles из pmove.angles
+            // (cmd.viewangles), v_angle — setup; здесь минимум — углы из cmd.
+            if e.v.fixangle == 0 {
+                e.v.v_angle = angles_in;
+                e.v.angles = [
+                    -angles_in[0] / 3.0,
+                    angles_in[1],
+                    angles_in[2],
+                ];
+            }
+            st.run_player_move_calls = st.run_player_move_calls.saturating_add(1);
+            true
+        });
+        let _ = moved;
     }
     extern "C" fn crosshair_angle(ent: *mut c_void) -> f32 { hit(94); let _ = ent; 0.0 }
     extern "C" fn static_decal(origin: *const f32, decal_index: c_int, entindex: c_int, level: c_int) {
@@ -6320,9 +6432,14 @@ mod tests {
     }
     fn flat_floor_hulls() -> BspWorldHulls {
         // Плоский пол z=0: корень normal +z dist 0 typ PLANE_Z(2),
-        // front EMPTY / back SOLID. Hull1 — тот же корень (clip_mins
-        // GI), трейс боксом сдвинется на -mins.
+        // front EMPTY / back SOLID. Hull1 в РЕАЛЬНОМ BSP — expanded
+        // clipnodes (Mod_MakeHull0 сдвигает плоскости на clip_mins):
+        // та же геометрия пола z=0 становится плоскостью z=36 в
+        // expanded-пространстве халла, поэтому центр садится на 36.
+        // Синтетика повторяет именно expanded-форму (dist=36), иначе
+        // трейс боксом упёрся бы в z=0 — неверно против C.
         let plane = w2_b074::HullPlane { normal: [0.0, 0.0, 1.0], dist: 0.0, typ: 2 };
+        let plane_h1 = w2_b074::HullPlane { normal: [0.0, 0.0, 1.0], dist: 36.0, typ: 2 };
         let node = w2_b074::HullClipNode { planenum: 0, children: [-1, -2] };
         BspWorldHulls {
             hull0: w2_b074::BspHullData {
@@ -6331,7 +6448,7 @@ mod tests {
                 clip_mins: [0.0; 3], clip_maxs: [0.0; 3],
             },
             hull1: w2_b074::BspHullData {
-                planes: vec![plane], clipnodes: vec![node],
+                planes: vec![plane_h1], clipnodes: vec![node],
                 firstclipnode: 0, lastclipnode: 0,
                 clip_mins: [-16.0, -16.0, -36.0], clip_maxs: [16.0, 16.0, 36.0],
             },
@@ -6457,12 +6574,11 @@ mod tests {
         let inside = st.bsp_trace_line([0.0, 0.0, -50.0], [0.0, 0.0, 100.0]);
         assert!(inside.startsolid);
         assert_eq!(inside.fraction, 0.0);
-        // Hull1 бокс: BspHullWorld offset = clip_mins(GI) - player_mins(GI) = 0,
-        // т.е. трейс идёт в centre-space; расширенная граница пола ~0 (как у
-        // hull0). Реальное расширение даёт только честная clip_mins в локалке.
+        // Hull1 бокс: расширенная плоскость пола dist=36 (как реальный
+        // expanded BSP после Mod_MakeHull0) — центр упирается на z~36.
         let box_out = st.bsp_trace_hull([0.0, 0.0, 100.0], [0.0, 0.0, -100.0], 1);
         assert!(box_out.fraction < 1.0);
-        assert!(box_out.endpos[2].abs() < 1.5, "box endpos={:?}", box_out.endpos);
+        assert!((box_out.endpos[2] - 36.0).abs() < 1.5, "box endpos={:?}", box_out.endpos);
         // PointContents по hull0.
         assert_eq!(st.bsp_point_contents([0.0, 0.0, -5.0]), -2);
         assert_eq!(st.bsp_point_contents([0.0, 0.0, 5.0]), -1);
@@ -6520,7 +6636,54 @@ mod tests {
         };
         unsafe { th(s.as_ptr(), e.as_ptr(), 0, 1, std::ptr::null_mut(), &mut res2 as *mut _ as *mut c_void) };
         assert!(res2.fl_fraction < 1.0);
-        assert!(res2.vec_end_pos[2].abs() < 1.5, "hull1 endpos={:?}", res2.vec_end_pos);
+        assert!((res2.vec_end_pos[2] - 36.0).abs() < 1.5, "hull1 endpos={:?} (expanded пол z=36)", res2.vec_end_pos);
     }
 
+    #[test]
+    fn run_player_move_slot104_steps_fakeclient_on_flat_floor() {
+        // Живой pfnRunPlayerMove (слот 104, C-сигнатура eiface.h:208):
+        // фальш-клиент на плоском полу z=0 (центр hull1 z=36) шагает
+        // вперёд по yaw=0 (+X), гравитация садит, velocity/origin/flags
+        // пишутся обратно в entvars; не-клиент — честный no-op.
+        let mut table = EngineFuncs { words: [0; 158] };
+        let mut st = SpawnState::new(16, 2);
+        install_spawn_enginefuncs(&mut table, &mut st as *mut SpawnState);
+        st.set_bsp_hulls(flat_floor_hulls());
+        type RpmFn = unsafe extern "C" fn(*mut c_void, *const f32, f32, f32, f32, u16, u8, u8);
+        let rpm: RpmFn = unsafe { std::mem::transmute(table.words[104]) };
+        let ent_ptr = edict_ptr_in(&st, 1);
+        {
+            let e = unsafe { &mut *ent_ptr };
+            e.free = 0;
+            e.v.flags = FL_CLIENT | FL_FAKECLIENT;
+            e.v.origin = [0.0, 0.0, 36.0];
+            e.v.velocity = [0.0, 0.0, 0.0];
+            e.v.view_ofs = [0.0, 0.0, 28.0];
+            e.v.maxspeed = 0.0;
+        }
+        let ang = [0.0f32, 0.0, 0.0]; // yaw 0 -> +X
+        for _ in 0..30 {
+            unsafe { rpm(ent_ptr as *mut c_void, ang.as_ptr(), 320.0, 0.0, 0.0, 0, 0, 16) };
+        }
+        let (org, vel, flags, calls) = {
+            let e = unsafe { &*ent_ptr };
+            (e.v.origin, e.v.velocity, e.v.flags, st.run_player_move_calls)
+        };
+        assert_eq!(calls, 30);
+        assert!(org[0] > 20.0, "origin обязан уйти вперёд по +X: {:?}", org);
+        assert!((org[2] - 36.0).abs() < 2.0, "центр hull1 на полу z=0 -> 36: {:?}", org);
+        assert!(vel[0].abs() > 1.0, "скорость вперёд: {:?}", vel);
+        assert!(flags & FL_ONGROUND != 0, "FL_ONGROUND после посадки: {:#x}", flags);
+        // Не-клиент: без FL_CLIENT/FAKECLIENT — no-op (C: only fakeclients).
+        let e2 = edict_ptr_in(&st, 2);
+        {
+            let e = unsafe { &mut *e2 };
+            e.free = 0;
+            e.v.flags = 0;
+            e.v.origin = [100.0, 0.0, 36.0];
+        }
+        unsafe { rpm(e2 as *mut c_void, ang.as_ptr(), 320.0, 0.0, 0.0, 0, 0, 16) };
+        let e = unsafe { &*e2 };
+        assert_eq!(e.v.origin, [100.0, 0.0, 36.0], "не-клиент не двигается");
+    }
 }
