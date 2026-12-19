@@ -2,6 +2,8 @@
 
 Rust rewrite of [FWGS Xash3D](https://github.com/FWGS/xash3d) (the GoldSrc-compatible engine behind Counter-Strike 1.6 etc.), ported file-by-file from C/C++.
 
+> **Fully vibecoded.** This entire port — all 385 crates, the integration seams, the debugging of the grey screen, the FPS fix — was written by AI agents (OpenCode / Muse) driven from the terminal. No human wrote the Rust by hand; a human did drive, screenshot and say "почини". Expect AI-shaped code: honest about its limits below, tests where it matters.
+
 > **Status: experimental port, not a playable game yet.** The Rust engine renders BSP world geometry with real textures, lightmaps and skybox, player physics (walk/gravity/jump) and studio models. Server-side spawn and the CS game-DLL handshake are not wired yet — see "What works / does not" below.
 
 ## Layout
@@ -56,6 +58,14 @@ cd batches/W3-B020 && cargo test
 ```
 
 Tests that need real game files read paths from `CS16_DIR` / `AWP_LEGO_BSP` env vars and skip gracefully when absent.
+
+## Support
+
+If this vibecoded experiment entertained you or proved useful:
+
+- ⭐ Star the repo — cheapest support there is.
+- ☕ [Boosty](https://boosty.to/) / [Ko-fi](https://ko-fi.com/) — ссылки появятся здесь (TODO автора). Пока — просто звезда и форк.
+- 🐛 Issues and PRs welcome, especially: server spawn + CS DLL handshake, the 2 failing wiring tests in `batches/W2-B046`, sound, weapons.
 
 ## License / attribution
 
