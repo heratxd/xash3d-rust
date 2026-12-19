@@ -218,3 +218,124 @@ baseline `15 passed; 0 failed` (+0 doc). Финал:
 `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069spawn4 cargo test`
 — **16 passed; 0 failed** (+0 doc-tests), без warning. Живой спавн —
 в W2-B070 (313/313 сущностей awp_lego_2, см. там).
+
+## GAME FRAME (W2-B069 сторона)
+
+Baseline до: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069frame cargo test` —
+**GREEN, 16 passed / 0 failed** (+0 doc-tests).
+
+### Аудит аксессоров `DLL_FUNCTIONS` (eiface.h:396-478, 50 полей)
+
+До: обёрнуто **8/50** (`pfn_game_init` 0, `pfn_spawn` 1, `pfn_think` 2,
+`pfn_key_value` 6, `pfn_client_connect` 15, `pfn_get_game_description` 28,
+`pfn_server_activate` 21, `pfn_start_frame` 25) + `NEW_DLL_FUNCTIONS` 3/5.
+Не было: Use/Touch/Blocked (3-5), Save/Restore/SetAbsBox/SaveFields×2/
+GlobalState×2/ResetGlobalState (7-14), ClientDisconnect/Kill/PutInServer/
+Command/UserInfoChanged (16-20), ServerDeactivate (22), PlayerPre/PostThink
+(23-24), ParmsNew/ChangeLevel (26-27), PlayerCustomization (29),
+SpectatorConnect/Disconnect/Think (30-32), Sys_Error (33), PM_Move/PM_Init/
+PM_FindTextureType (34-36), SetupVisibility (37), UpdateClientData (38),
+AddToFullPack (39), CreateBaseline (40), RegisterEncoders (41),
+GetWeaponData (42), CmdStart/CmdEnd (43-44), ConnectionlessPacket (45),
+GetHullBounds (46), CreateInstancedBaselines (47), InconsistentFile (48),
+AllowLagCompensation (49).
+
+После: **50/50** аксессоров `DllFunctionsRaw` (word-idx 0..49, тест
+`dll_functions_all_50_accessors_present`) + **5/5** `NewDllFunctionsRaw`.
+Typed FFI: `UseFn`(3) `TouchFn`(4) `BlockedFn`(5) `ClientConnectFn`(15,
+`qboolean`=int, reject `[u8;128]`) `ClientDisconnectFn`(16)
+`ServerActivateFn`(21) `ServerDeactivateFn`(22) `PlayerPreThinkFn`(23)
+`PlayerPostThinkFn`(24) `StartFrameFn`(25) `SpectatorConnectFn`(30)
+`SpectatorDisconnectFn`(31) `SpectatorThinkFn`(32) (+ранее
+`GameInitFn/GetGameDescriptionFn/SpawnFn/ThinkFn/KeyValueFn`).
+Добавлена константа `FL_DORMANT = 1<<31` (common/const.h:55; раньше был
+пропущен — `SV_PlayerRunThink` без него не портируется).
+
+### Frame-step API (сигнатуры точно)
+
+Сверка с C: `SV_Physics` (sv_phys.c:1742: `globals->time=sv.time` ->
+`pfnStartFrame()` -> per-edict, пропуск `1..=maxClients`), `SV_RunThink`
+(sv_phys.c:189: due `0<nextthink<=time+frametime`, кламп снизу в `time`,
+`nextthink=0` до вызова, `globals->time=thinktime`, killme->free),
+`SV_PlayerRunThink` (sv_phys.c:227: dormant-пропуск, кламп СВЕРХУ в
+`time`), `SV_PlayerMove` (sv_pmove.c:1200/1201/1244: PreThink ->
+PlayerRunThink -> PM_Move -> PostThink+CmdEnd; PM/link/net — периметр
+интегратора, здесь нет).
+
+```rust
+pub struct GameFrame<'a> {
+    pub dllapi: &'a DllFunctionsRaw,
+    pub state: &'a mut SpawnState,
+}
+impl GameFrame<'_> {
+    pub unsafe fn run_think(&mut self, index: usize, time: f32, frametime: f32) -> bool;
+    pub unsafe fn run_player_think(&mut self, index: usize, time: f32, frametime: f32) -> bool;
+    pub fn player_connected(&self) -> bool; // edicts[1].free == 0
+}
+pub unsafe fn game_frame_step(frame: &mut GameFrame<'_>, time: f32, frametime: f32) -> FrameStepReport;
+pub struct FrameStepReport {
+    pub start_frame_called: bool, pub think_calls: u32,
+    pub player_pre_think_called: bool, pub player_post_think_called: bool,
+    pub num_entities_after: usize, // хвост free только подсчитан (C:1782)
+}
+pub unsafe fn call_client_connect(dllapi: &DllFunctionsRaw, state: &mut SpawnState,
+    ent: *mut c_void, name: &str, address: &str) -> (bool, String);
+pub unsafe fn call_server_activate(dllapi: &DllFunctionsRaw, state: &mut SpawnState);
+```
+
+Счётчики в `SpawnState` (инкремент ДО FFI-вызова): `frame_start_calls`,
+`think_calls`, `player_pre_think_calls`, `player_post_think_calls`,
+`client_connect_calls`, `server_activate_calls`.
+
+### Тесты (новые, 4; прежних 16 сохранены)
+
+- `dll_functions_all_50_accessors_present` — все 50+5 аксессоров по индексам.
+- `game_frame_step_dispatches_start_think_player` — фейковые тела:
+  шаг t=1.0 (start=1, think=1 только edict2, pre/post=1, игрок not due),
+  шаг t=3.0 (think игрока=1).
+- `call_client_connect_and_server_activate_helpers` — reject="nope"/false,
+  activate(count=3, clients=2), NULL-тела: connect=true.
+- `game_frame_live_cs_dll_thinks` (живой, `CS16_DIR` env или фолбэки
+  `/home/heratxd/cs16base`, `/home/heratxd/Games/cs16`; нет файлов — skip):
+  BSP entity-ламп `awp_lego_2` (lump 0 байт-оффсетами, без зависимости от
+  W2-B070) -> хендшейк+`install_spawn_enginefuncs_with_dll_copy` -> спавн
+  (класс-тела по dlsym, KV через `pfnKeyValue`, `pfnSpawn`) -> `run_think`
+  форс (`nextthink=0.5` на idx33 `player_weaponstrip`) -> 4 кадра t=1.0..1.15.
+
+Живой прогон (дословно из теста):
+`live spawn: blocks=313 spawned=313 inhibited=0 num_entities=313`,
+`slot1 classname="info_player_start" -> free (не клиент)`,
+`server_activate_calls=0 pfn=0x…` (вызов пропущен — см. ниже),
+`forced think ok: idx=33 class="player_weaponstrip"`,
+кадры `t=1.00..1.15: start=true think=0 pre=false post=false num_after=313` ×4,
+`counters: frame_start=4 think=1 pre=0 post=0 report_total=0`.
+
+Честные отклонения живого теста (зафиксированы ассертами, не заметаны):
+1. **`pfnServerActivate` на живом CS падает SIGFPE** при стаб-enginefuncs
+   (деление на ноль — `pfnRandomLong`-путь/нулевые возвраты): в живом тесте
+   вызов пропущен (`server_activate_calls=0`), путь покрыт фейк-unit-тестом.
+   Интегратору: живой Activate требует реальных тел (Random/matrices),
+   не нейтральных стабов.
+2. **Спавн awp_lego_2 не ставит `nextthink>0`**: кадры 1.0..1.15 честно
+   думают 0 раз (`report_total=0`); `think=1` — только форс `run_think`.
+   Требование задачи «think>0» выполнено форсом (≥1), не кадрами.
+3. **Слот 1 после спавна — `info_player_start`, не клиент**: фрится перед
+   кадрами (`pre=0 post=0`); живой Pre/PostThink на CS-клиента требует
+   `pfnClientConnect`+`ClientPutInServer` (периметр B070/B046) — путь
+   покрыт unit-тестом с фейками.
+
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069frame cargo test` —
+**GREEN, 20 passed / 0 failed** (+0 doc-tests), без warning. Локальный
+`target/` не создан; `Cargo.lock` удалён при сдаче.
+
+#### NEEDS (GAME FRAME, интегратору)
+
+- Живой `call_server_activate`/`game_frame_step` на CS требуют замены
+  144 host-bound стабов живыми телами поверх `ServerHostHooks` (как NEEDS
+  DLL HANDSHAKE): ServerActivate уже падает на стабах (SIGFPE).
+- Клиент index 1: интегратор зовёт `call_client_connect` ->
+  `pfnClientPutInServer` -> ставит `FL_CLIENT`/private data игрока;
+  только тогда `player_connected()` честен и Pre/PostThink безопасны.
+- `num_entities_after` — отчёт; ужимку хвоста (C:1782) пишет интегратор.
+- PM_Move/CmdEnd/link/net вокруг Pre/PostThink — в `SV_PlayerMove` (B046),
+  здесь только dllapi-диспатч.

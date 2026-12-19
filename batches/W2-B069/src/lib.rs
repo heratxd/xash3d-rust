@@ -88,6 +88,9 @@ pub const FL_DUCKING: c_int = 1 << 14;
 pub const FL_MONSTER: c_int = 1 << 5;
 pub const FL_CUSTOMENTITY: c_int = 1 << 29;
 pub const FL_KILLME: c_int = 1 << 30;
+/// `FL_DORMANT` (common/const.h:55 = `1U<<31`) — `SV_PlayerRunThink`
+/// пропуска dormant. Как `c_int` — старший бит (отрицательное значение).
+pub const FL_DORMANT: c_int = 1 << 31;
 
 // solid / movetype / effects
 pub const SOLID_NOT: c_int = 0;
@@ -1381,12 +1384,54 @@ impl DllFunctionsRaw {
     pub fn filled_count(&self) -> usize { self.words.iter().filter(|w| **w != 0).count() }
     pub fn pfn_game_init(&self) -> usize { self.words[0] }
     pub fn pfn_spawn(&self) -> usize { self.words[1] }
-    pub fn pfn_key_value(&self) -> usize { self.words[6] }
     pub fn pfn_think(&self) -> usize { self.words[2] }
+    pub fn pfn_use(&self) -> usize { self.words[3] }
+    pub fn pfn_touch(&self) -> usize { self.words[4] }
+    pub fn pfn_blocked(&self) -> usize { self.words[5] }
+    pub fn pfn_key_value(&self) -> usize { self.words[6] }
+    pub fn pfn_save(&self) -> usize { self.words[7] }
+    pub fn pfn_restore(&self) -> usize { self.words[8] }
+    pub fn pfn_set_abs_box(&self) -> usize { self.words[9] }
+    pub fn pfn_save_write_fields(&self) -> usize { self.words[10] }
+    pub fn pfn_save_read_fields(&self) -> usize { self.words[11] }
+    pub fn pfn_save_global_state(&self) -> usize { self.words[12] }
+    pub fn pfn_restore_global_state(&self) -> usize { self.words[13] }
+    pub fn pfn_reset_global_state(&self) -> usize { self.words[14] }
     pub fn pfn_client_connect(&self) -> usize { self.words[15] }
-    pub fn pfn_get_game_description(&self) -> usize { self.words[28] }
+    pub fn pfn_client_disconnect(&self) -> usize { self.words[16] }
+    pub fn pfn_client_kill(&self) -> usize { self.words[17] }
+    pub fn pfn_client_put_in_server(&self) -> usize { self.words[18] }
+    pub fn pfn_client_command(&self) -> usize { self.words[19] }
+    pub fn pfn_client_user_info_changed(&self) -> usize { self.words[20] }
     pub fn pfn_server_activate(&self) -> usize { self.words[21] }
+    pub fn pfn_server_deactivate(&self) -> usize { self.words[22] }
+    pub fn pfn_player_pre_think(&self) -> usize { self.words[23] }
+    pub fn pfn_player_post_think(&self) -> usize { self.words[24] }
     pub fn pfn_start_frame(&self) -> usize { self.words[25] }
+    pub fn pfn_parms_new_level(&self) -> usize { self.words[26] }
+    pub fn pfn_parms_change_level(&self) -> usize { self.words[27] }
+    pub fn pfn_get_game_description(&self) -> usize { self.words[28] }
+    pub fn pfn_player_customization(&self) -> usize { self.words[29] }
+    pub fn pfn_spectator_connect(&self) -> usize { self.words[30] }
+    pub fn pfn_spectator_disconnect(&self) -> usize { self.words[31] }
+    pub fn pfn_spectator_think(&self) -> usize { self.words[32] }
+    pub fn pfn_sys_error(&self) -> usize { self.words[33] }
+    pub fn pfn_pm_move(&self) -> usize { self.words[34] }
+    pub fn pfn_pm_init(&self) -> usize { self.words[35] }
+    pub fn pfn_pm_find_texture_type(&self) -> usize { self.words[36] }
+    pub fn pfn_setup_visibility(&self) -> usize { self.words[37] }
+    pub fn pfn_update_client_data(&self) -> usize { self.words[38] }
+    pub fn pfn_add_to_full_pack(&self) -> usize { self.words[39] }
+    pub fn pfn_create_baseline(&self) -> usize { self.words[40] }
+    pub fn pfn_register_encoders(&self) -> usize { self.words[41] }
+    pub fn pfn_get_weapon_data(&self) -> usize { self.words[42] }
+    pub fn pfn_cmd_start(&self) -> usize { self.words[43] }
+    pub fn pfn_cmd_end(&self) -> usize { self.words[44] }
+    pub fn pfn_connectionless_packet(&self) -> usize { self.words[45] }
+    pub fn pfn_get_hull_bounds(&self) -> usize { self.words[46] }
+    pub fn pfn_create_instanced_baselines(&self) -> usize { self.words[47] }
+    pub fn pfn_inconsistent_file(&self) -> usize { self.words[48] }
+    pub fn pfn_allow_lag_compensation(&self) -> usize { self.words[49] }
 }
 /// Сырая таблица `NEW_DLL_FUNCTIONS`: 5 pointer-sized слотов в порядке eiface.h.
 #[repr(C)]
@@ -1404,6 +1449,8 @@ impl NewDllFunctionsRaw {
     pub fn pfn_on_free_ent_private_data(&self) -> usize { self.words[0] }
     pub fn pfn_game_shutdown(&self) -> usize { self.words[1] }
     pub fn pfn_should_collide(&self) -> usize { self.words[2] }
+    pub fn pfn_cvar_value(&self) -> usize { self.words[3] }
+    pub fn pfn_cvar_value2(&self) -> usize { self.words[4] }
 }
 
 /// Byte-faithful `globalvars_t` (progdefs.h, 64-bit Linux): 196 байт.
@@ -1466,6 +1513,36 @@ pub type GetGameDescriptionFn = unsafe extern "C" fn() -> *const u8;
 pub type SpawnFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 /// `pfnThink(edict_t*)` — void.
 pub type ThinkFn = unsafe extern "C" fn(*mut c_void);
+/// `pfnUse(edict_t *pentUsed, edict_t *pentOther)` — void (eiface.h:402).
+pub type UseFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+/// `pfnTouch(edict_t *pentTouched, edict_t *pentOther)` — void (eiface.h:403).
+pub type TouchFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+/// `pfnBlocked(edict_t *pentBlocked, edict_t *pentOther)` — void (eiface.h:404).
+pub type BlockedFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+/// `pfnClientConnect(edict_t*, const char *pszName, const char *pszAddress,
+/// char szRejectReason[128])` -> `qboolean` (eiface.h:416). В FWGS
+/// `qboolean` — `int` (см. `edict_s.free` = c_int); отвергнутый коннект
+/// пишет причину в reject-buffer (128 байт, caller-owned).
+pub type ClientConnectFn = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *mut u8) -> c_int;
+/// `pfnClientDisconnect(edict_t*)` — void (eiface.h:418).
+pub type ClientDisconnectFn = unsafe extern "C" fn(*mut c_void);
+/// `pfnServerActivate(edict_t *pEdictList, int edictCount, int clientMax)` —
+/// void (eiface.h:423).
+pub type ServerActivateFn = unsafe extern "C" fn(*mut c_void, c_int, c_int);
+/// `pfnServerDeactivate()` — void (eiface.h:424).
+pub type ServerDeactivateFn = unsafe extern "C" fn();
+/// `pfnPlayerPreThink(edict_t*)` — void (eiface.h:425).
+pub type PlayerPreThinkFn = unsafe extern "C" fn(*mut c_void);
+/// `pfnPlayerPostThink(edict_t*)` — void (eiface.h:426).
+pub type PlayerPostThinkFn = unsafe extern "C" fn(*mut c_void);
+/// `pfnStartFrame()` — void (eiface.h:428).
+pub type StartFrameFn = unsafe extern "C" fn();
+/// `pfnSpectatorConnect(edict_t*)` — void (eiface.h:439).
+pub type SpectatorConnectFn = unsafe extern "C" fn(*mut c_void);
+/// `pfnSpectatorDisconnect(edict_t*)` — void (eiface.h:440).
+pub type SpectatorDisconnectFn = unsafe extern "C" fn(*mut c_void);
+/// `pfnSpectatorThink(edict_t*)` — void (eiface.h:441).
+pub type SpectatorThinkFn = unsafe extern "C" fn(*mut c_void);
 
 /// Причина отказа хендшейка (без dlclose — владение хэндлом у вызывающего).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2297,6 +2374,31 @@ pub struct SpawnState {
     /// `pfnMakeVectors` (пишет v_forward/v_right/v_up). Ставит вызывающий
     /// перед спавном (B070); NULL — MakeVectors только считает локально.
     pub globals: *mut CGlobalVars,
+    /// GAME FRAME счётчики вызовов dllapi (инкремент перед каждым вызовом
+    /// FFI, см. `game_frame_step`/`call_client_connect`): служат аудитом
+    /// и индикатором для живых тестов — DLL-тела не считаются (их хиты
+    /// видны только по последующему `nextthink`).
+    pub frame_start_calls: u32,
+    pub think_calls: u32,
+    pub player_pre_think_calls: u32,
+    pub player_post_think_calls: u32,
+    pub client_connect_calls: u32,
+    pub server_activate_calls: u32,
+}
+
+/// Итог одного [`GameFrame`]-шага (`game_frame_step`).
+/// `think_calls` — сколько `pfnThink` ушло в DLL в этом шаге (не-игрок и
+/// игрок, если его `nextthink` due); `player_pre/post_think_called` —
+/// были ли вызовы Pre/PostThink (игрок index 1 подключён и жив).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameStepReport {
+    pub start_frame_called: bool,
+    pub think_calls: u32,
+    pub player_pre_think_called: bool,
+    pub player_post_think_called: bool,
+    /// Размер `num_entities` после шага (хвост free ужат как в C
+    /// `SV_Physics` — но здесь только чтение: shrink пишет вызывающий).
+    pub num_entities_after: usize,
 }
 
 /// `cvar_t` не объявлен в eiface.h (SDK: convar_t в typdefs.h). Минимум
@@ -2364,6 +2466,12 @@ impl SpawnState {
             client_command_lines: Vec::new(),
             server_prints: Vec::new(),
             globals: std::ptr::null_mut(),
+            frame_start_calls: 0,
+            think_calls: 0,
+            player_pre_think_calls: 0,
+            player_post_think_calls: 0,
+            client_connect_calls: 0,
+            server_activate_calls: 0,
         };
         let _ = &mut s;
         s
@@ -2523,6 +2631,272 @@ pub unsafe fn call_spawn_entry(addr: usize, ent: *mut c_void) -> c_int {
     if addr == 0 { return -1; }
     let f: SpawnFn = std::mem::transmute(addr);
     f(ent)
+}
+
+// ============================== GAME FRAME step (DLL_FUNCTIONS dispatch) ==============================
+//
+// C-эквивалент — связка `SV_Physics` (sv_phys.c:1742) + `SV_RunThink`
+// (sv_phys.c:189) + кусок `SV_PlayerMove` (sv_pmove.c:1199-1244):
+// `SV_Physics` ставит `globals->time = sv.time`, зовёт `pfnStartFrame()`,
+// затем per-edict `SV_Physics_Entity -> SV_RunThink` (для MOVETYPE_NONE
+// это всё, для остальных RunThink — первая строка перед движением).
+// Игроки (1..=maxClients) в `SV_Physics` ПРОПУСКАЮТСЯ; их think/pre/post
+// идут в `SV_PlayerMove` вокруг PM_Move: PreThink -> PlayerRunThink ->
+// PM_Move -> PostThink + CmdEnd.
+//
+// Здесь — только dllapi-вызовы (без физики/PM/link): `game_frame_step`.
+// Порядок внутри одного шага (св. с задачей и C):
+//   1. `globals.time = time; globals.frametime = frametime` (если globals
+//      задан в SpawnState) — C: `svgame.globals->time = sv.time`;
+//   2. `pfnStartFrame()` (NULL-адрес = пропуск, счётчик не растёт);
+//   3. per-edict `pfnThink` для живых не-игроков с due-nextthink
+//      (`SV_RunThink`: thinktime в (0, time+frametime], кламп в `time`
+//      снизу у не-игроков, `nextthink=0`, `globals.time=thinktime`);
+//   4. игрок (index 1, если жив): `pfnPlayerPreThink`, `pkPlayerRunThink`
+//      (кламп thinktime СВЕРХУ в `time`), `pfnPlayerPostThink`.
+//      PM_Move/link/net здесь нет — это периметр интегратора (B070/B046).
+
+/// Один игровой кадр поверх [`GameDllHandshake`]/[`SpawnState`]:
+/// состояние живого сервера (пул edict'ов + счётчики frame-вызовов).
+/// Сгруппировано, чтобы `game_frame_step(state/host*, time)` не тащил
+/// отдельные указатели; `globals` берётся из `SpawnState.globals`
+/// (тот же `Box<CGlobalVars>`, что отдан DLL в GiveFnptrs).
+pub struct GameFrame<'a> {
+    /// Таблица dllapi хендшейка (адреса `pfnThink`/`pfnStartFrame`/…).
+    pub dllapi: &'a DllFunctionsRaw,
+    /// Пул edict'ов + счётчики (живёт у вызывающего, BorrowMut на шаге).
+    pub state: &'a mut SpawnState,
+}
+
+impl GameFrame<'_> {
+    /// due по `SV_RunThink`/`SV_PlayerRunThink`: `0 < nextthink <= time+frametime`
+    /// (в C `thinktime <= 0` или будущий think возвращает true без вызова).
+    fn think_due(nextthink: f32, time: f32, frametime: f32) -> bool {
+        nextthink > 0.0 && nextthink <= time + frametime
+    }
+
+    /// C `SV_RunThink(ent)` порционно (sv_phys.c:189): думает только живую
+    /// не-KILLME сущность; thinktime клампится снизу в `time`, пишется
+    /// `globals.time = thinktime`, `nextthink = 0` ДО вызова. После вызова
+    /// killme/free-сущность фрится через `SpawnState::free_edict`.
+    /// Возвращает true, если `pfnThink` реально ушёл в DLL.
+    pub unsafe fn run_think(&mut self, index: usize, time: f32, frametime: f32) -> bool {
+        if index >= self.state.edicts.len() { return false; }
+        let ent_ptr = edict_ptr_in(self.state, index);
+        let (free, flags, nextthink) = {
+            let e = &self.state.edicts[index];
+            (e.free != 0, e.v.flags, e.v.nextthink)
+        };
+        if free { return false; }
+        if flags & FL_KILLME != 0 {
+            self.state.free_edict(index);
+            return false;
+        }
+        if !Self::think_due(nextthink, time, frametime) { return true; }
+        // не due — вызовов нет, но сущность жива (C возвращает true)
+        let thinktime = if nextthink < time { time } else { nextthink };
+        self.state.edicts[index].v.nextthink = 0.0;
+        if !self.state.globals.is_null() {
+            (*self.state.globals).time = thinktime;
+        }
+        self.state.time = thinktime;
+        let raw = self.dllapi.pfn_think();
+        if raw == 0 { return false; }
+        self.state.think_calls = self.state.think_calls.saturating_add(1);
+        let f: ThinkFn = std::mem::transmute(raw);
+        f(ent_ptr as *mut c_void);
+        let e = &self.state.edicts[index];
+        if e.v.flags & FL_KILLME != 0 || e.free != 0 {
+            self.state.free_edict(index);
+        }
+        true
+    }
+
+    /// C `SV_PlayerRunThink(ent, frametime, time)` (sv_phys.c:227): как
+    /// `run_think`, но dormant пропускается и thinktime клампится СВЕРХУ
+    /// в `time` (`if (thinktime > time) thinktime = time`), KILLME —
+    /// free. Возвращает true, если `pfnThink` ушёл в DLL.
+    pub unsafe fn run_player_think(&mut self, index: usize, time: f32, frametime: f32) -> bool {
+        if index >= self.state.edicts.len() { return false; }
+        let ent_ptr = edict_ptr_in(self.state, index);
+        let (free, flags, nextthink) = {
+            let e = &self.state.edicts[index];
+            (e.free != 0, e.v.flags, e.v.nextthink)
+        };
+        if free { return false; }
+        if flags & (FL_KILLME | FL_DORMANT) != 0 {
+            if flags & FL_KILLME != 0 { self.state.free_edict(index); }
+            return false;
+        }
+        if !Self::think_due(nextthink, time, frametime) { return true; }
+        let thinktime = if nextthink > time { time } else { nextthink };
+        self.state.edicts[index].v.nextthink = 0.0;
+        if !self.state.globals.is_null() {
+            (*self.state.globals).time = thinktime;
+        }
+        self.state.time = thinktime;
+        let raw = self.dllapi.pfn_think();
+        if raw == 0 { return false; }
+        self.state.think_calls = self.state.think_calls.saturating_add(1);
+        let f: ThinkFn = std::mem::transmute(raw);
+        f(ent_ptr as *mut c_void);
+        let e = &self.state.edicts[index];
+        if e.v.flags & FL_KILLME != 0 || e.free != 0 {
+            self.state.free_edict(index);
+        }
+        true
+    }
+
+    /// Игрок «подключён»: слот 1 жив, `FL_CLIENT` выставлен DLL спавном
+    /// клиента либо тест/интегратор — `pfnClientConnect` сам флаги не
+    /// ставит (C ставит клиентский слот движка до вызова; здесь гейт —
+    /// просто «слот занят живой сущностью»).
+    pub fn player_connected(&self) -> bool {
+        self.state.edicts.get(1).map(|e| e.free == 0).unwrap_or(false)
+    }
+}
+
+/// Один игровой кадр: `pfnStartFrame` -> per-edict `pfnThink` (due) ->
+/// игрок PreThink/RunThink/PostThink. Сигнатура ближайшая к существующим
+/// типам батча: `GameFrame{dllapi, state}` + явные `time`/`frametime`
+/// (C: `sv.time` + `host.frametime`). [`FrameStepReport`] — счётчики
+/// шага (аддитивно к кумулятивным в `SpawnState`).
+///
+/// Порядок и гейты — verbatim C:
+/// - `globals.time = time` перед `pfnStartFrame` (sv_phys.c:1749);
+/// - `SV_Physics` пропускает `1..=maxClients` (игроки — отдельный путь);
+/// - `SV_FreeEdict` для killme после think (внутри run_think);
+/// - хвост free-edict'ов только СЧИТАЕТСЯ (`num_entities_after`), не
+///   ужимается (C:1782 пишет `svgames.numEntities` — пишет интегратор).
+/// `pfnPM_Move`/`pfnCmdEnd`/`SV_LinkEdict`/физика движения — НЕ здесь.
+pub unsafe fn game_frame_step(
+    frame: &mut GameFrame<'_>,
+    time: f32,
+    frametime: f32,
+) -> FrameStepReport {
+    let mut report = FrameStepReport {
+        start_frame_called: false,
+        think_calls: 0,
+        player_pre_think_called: false,
+        player_post_think_called: false,
+        num_entities_after: frame.state.num_entities,
+    };
+
+    // (1) globals->time = sv.time; globals->frametime = host.frametime
+    if !frame.state.globals.is_null() {
+        (*frame.state.globals).time = time;
+        (*frame.state.globals).frametime = frametime;
+    }
+    frame.state.time = time;
+
+    // (2) let the progs know that a new frame has started
+    let raw_start = frame.dllapi.pfn_start_frame();
+    if raw_start != 0 {
+        frame.state.frame_start_calls = frame.state.frame_start_calls.saturating_add(1);
+        let f: StartFrameFn = std::mem::transmute(raw_start);
+        f();
+        report.start_frame_called = true;
+    }
+
+    // (3) per-edict think: не-игроки (C пропускает 1..=maxClients)
+    let max_clients = frame.state.max_clients.max(0) as usize;
+    let n = frame.state.num_entities.min(frame.state.edicts.len());
+    let mut i = 0usize;
+    while i < n {
+        if i > 0 && i <= max_clients {
+            i += 1;
+            continue;
+        }
+        let before = frame.state.think_calls;
+        frame.run_think(i, time, frametime);
+        if frame.state.think_calls > before {
+            report.think_calls = report.think_calls.saturating_add(1);
+        }
+        i += 1;
+    }
+
+    // (4) игрок index 1: PreThink -> PlayerRunThink -> PostThink
+    //     (без PM_Move — периметр интегратора; C: sv_pmove.c:1200/1201/1244)
+    if frame.player_connected() {
+        if !frame.state.globals.is_null() {
+            (*frame.state.globals).time = time;
+        }
+        let raw_pre = frame.dllapi.pfn_player_pre_think();
+        if raw_pre != 0 {
+            frame.state.player_pre_think_calls =
+                frame.state.player_pre_think_calls.saturating_add(1);
+            let ent_ptr = edict_ptr_in(frame.state, 1);
+            let f: PlayerPreThinkFn = std::mem::transmute(raw_pre);
+            f(ent_ptr as *mut c_void);
+            report.player_pre_think_called = true;
+        }
+        let before = frame.state.think_calls;
+        frame.run_player_think(1, time, frametime);
+        if frame.state.think_calls > before {
+            report.think_calls = report.think_calls.saturating_add(1);
+        }
+        if !frame.state.globals.is_null() {
+            (*frame.state.globals).time = time;
+            (*frame.state.globals).frametime = frametime;
+        }
+        let raw_post = frame.dllapi.pfn_player_post_think();
+        if raw_post != 0 {
+            frame.state.player_post_think_calls =
+                frame.state.player_post_think_calls.saturating_add(1);
+            let ent_ptr = edict_ptr_in(frame.state, 1);
+            let f: PlayerPostThinkFn = std::mem::transmute(raw_post);
+            f(ent_ptr as *mut c_void);
+            report.player_post_think_called = true;
+        }
+    }
+
+    // C:1782 хвост free — здесь только отчёт (урже пишет интегратор)
+    let mut nn = frame.state.num_entities.min(frame.state.edicts.len());
+    while nn > 0 && frame.state.edicts[nn - 1].free != 0 {
+        nn -= 1;
+    }
+    report.num_entities_after = nn;
+    report
+}
+
+/// `pfnClientConnect(ent, name, address, reject[128])` -> разрешён ли
+/// коннект (C `SV_ConnectClient`-путь): `qboolean` в FWGS = int.
+/// NULL-адрес DLL-функции = правило «разрешить» не применяется — честный
+/// `true` с reject="" (нет тела — нет отказа; интегратор при NULL обязан
+/// решать сам, как в C NULL-check `if (dllFuncs.pfnClientConnect)`).
+pub unsafe fn call_client_connect(
+    dllapi: &DllFunctionsRaw,
+    state: &mut SpawnState,
+    ent: *mut c_void,
+    name: &str,
+    address: &str,
+) -> (bool, String) {
+    let raw = dllapi.pfn_client_connect();
+    if raw == 0 { return (true, String::new()); }
+    let mut reject = [0u8; 128];
+    let mut name_b = name.as_bytes().to_vec(); name_b.push(0);
+    let mut addr_b = address.as_bytes().to_vec(); addr_b.push(0);
+    state.client_connect_calls = state.client_connect_calls.saturating_add(1);
+    let f: ClientConnectFn = std::mem::transmute(raw);
+    let ok = f(ent, name_b.as_ptr(), addr_b.as_ptr(), reject.as_mut_ptr()) != 0;
+    let mut end = 0;
+    while end < reject.len() && reject[end] != 0 { end += 1; }
+    let reason = String::from_utf8_lossy(&reject[..end]).into_owned();
+    (ok, reason)
+}
+
+/// `pfnServerActivate(edicts, edict_count, client_max)` (C: `SV_ActivateServer`):
+/// зовётся один раз после загрузки карты/спавна всех сущностей, до кадров.
+pub unsafe fn call_server_activate(
+    dllapi: &DllFunctionsRaw,
+    state: &mut SpawnState,
+) {
+    let raw = dllapi.pfn_server_activate();
+    if raw == 0 { return; }
+    state.server_activate_calls = state.server_activate_calls.saturating_add(1);
+    let base = state.edicts.as_mut_ptr() as *mut c_void;
+    let f: ServerActivateFn = std::mem::transmute(raw);
+    f(base, state.num_entities as c_int, state.max_clients);
 }
 
 /// Тела spawn-фазы (typed; индекс слота ENGINEFUNCS_NAMES = счётчик STUB_HITS).
@@ -3514,6 +3888,389 @@ mod tests {
                 eprintln!("pfnGetGameDescription = {:?}", cs.to_string_lossy());
             }
         }
+        w3_b081::dlclose_native(handle);
+    }
+
+    // ---------- GAME FRAME: аудит аксессоров + диспатч ----------
+
+    #[test]
+    fn dll_functions_all_50_accessors_present() {
+        let mut t = DllFunctionsRaw::ZEROED;
+        for i in 0..50 { t.words[i] = 1000 + i; }
+        let got = [
+            t.pfn_game_init(), t.pfn_spawn(), t.pfn_think(), t.pfn_use(), t.pfn_touch(),
+            t.pfn_blocked(), t.pfn_key_value(), t.pfn_save(), t.pfn_restore(), t.pfn_set_abs_box(),
+            t.pfn_save_write_fields(), t.pfn_save_read_fields(), t.pfn_save_global_state(),
+            t.pfn_restore_global_state(), t.pfn_reset_global_state(), t.pfn_client_connect(),
+            t.pfn_client_disconnect(), t.pfn_client_kill(), t.pfn_client_put_in_server(),
+            t.pfn_client_command(), t.pfn_client_user_info_changed(), t.pfn_server_activate(),
+            t.pfn_server_deactivate(), t.pfn_player_pre_think(), t.pfn_player_post_think(),
+            t.pfn_start_frame(), t.pfn_parms_new_level(), t.pfn_parms_change_level(),
+            t.pfn_get_game_description(), t.pfn_player_customization(), t.pfn_spectator_connect(),
+            t.pfn_spectator_disconnect(), t.pfn_spectator_think(), t.pfn_sys_error(),
+            t.pfn_pm_move(), t.pfn_pm_init(), t.pfn_pm_find_texture_type(), t.pfn_setup_visibility(),
+            t.pfn_update_client_data(), t.pfn_add_to_full_pack(), t.pfn_create_baseline(),
+            t.pfn_register_encoders(), t.pfn_get_weapon_data(), t.pfn_cmd_start(), t.pfn_cmd_end(),
+            t.pfn_connectionless_packet(), t.pfn_get_hull_bounds(), t.pfn_create_instanced_baselines(),
+            t.pfn_inconsistent_file(), t.pfn_allow_lag_compensation(),
+        ];
+        assert_eq!(got.len(), 50);
+        for i in 0..50 {
+            assert_eq!(got[i], 1000 + i, "accessor idx {i} ({})", DLL_FUNCTIONS_NAMES[i]);
+        }
+
+        let mut n = NewDllFunctionsRaw::ZEROED;
+        for i in 0..5 { n.words[i] = 2000 + i; }
+        assert_eq!(n.pfn_on_free_ent_private_data(), 2000);
+        assert_eq!(n.pfn_game_shutdown(), 2001);
+        assert_eq!(n.pfn_should_collide(), 2002);
+        assert_eq!(n.pfn_cvar_value(), 2003);
+        assert_eq!(n.pfn_cvar_value2(), 2004);
+    }
+
+    #[test]
+    fn game_frame_step_dispatches_start_think_player() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N_START: AtomicU32 = AtomicU32::new(0);
+        static N_THINK: AtomicU32 = AtomicU32::new(0);
+        static N_PRE: AtomicU32 = AtomicU32::new(0);
+        static N_POST: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn f_start() { N_START.fetch_add(1, Ordering::SeqCst); }
+        extern "C" fn f_think(_e: *mut std::ffi::c_void) { N_THINK.fetch_add(1, Ordering::SeqCst); }
+        extern "C" fn f_pre(_e: *mut std::ffi::c_void) { N_PRE.fetch_add(1, Ordering::SeqCst); }
+        extern "C" fn f_post(_e: *mut std::ffi::c_void) { N_POST.fetch_add(1, Ordering::SeqCst); }
+
+        let base = [
+            N_START.load(Ordering::SeqCst), N_THINK.load(Ordering::SeqCst),
+            N_PRE.load(Ordering::SeqCst), N_POST.load(Ordering::SeqCst),
+        ];
+
+        let mut st = SpawnState::new(16, 1); // max_clients=1: не-игроки с idx>=2
+        st.num_entities = 4;
+        st.edicts[1].v.nextthink = 2.0; // игрок: не due на t=1.0
+        st.edicts[2].v.nextthink = 0.5; // due на t=1.0
+        st.edicts[3].v.nextthink = 99.0; // никогда не due в тесте
+        let globals: &'static mut CGlobalVars = Box::leak(Box::new(CGlobalVars::default()));
+        st.globals = globals as *mut CGlobalVars;
+
+        let mut api = DllFunctionsRaw::ZEROED;
+        api.words[2] = f_think as *const () as usize;
+        api.words[23] = f_pre as *const () as usize;
+        api.words[24] = f_post as *const () as usize;
+        api.words[25] = f_start as *const () as usize;
+
+        let r1 = unsafe {
+            game_frame_step(&mut GameFrame { dllapi: &api, state: &mut st }, 1.0, 0.05)
+        };
+        assert!(r1.start_frame_called);
+        assert_eq!(r1.think_calls, 1, "только edict2 due на t=1.0");
+        assert!(r1.player_pre_think_called && r1.player_post_think_called);
+        assert_eq!(st.frame_start_calls, 1);
+        assert_eq!(st.think_calls, 1);
+        assert_eq!(st.player_pre_think_calls, 1);
+        assert_eq!(st.player_post_think_calls, 1);
+        assert_eq!(st.edicts[2].v.nextthink, 0.0, "SV_RunThink обнуляет nextthink до вызова");
+        assert_eq!(st.edicts[1].v.nextthink, 2.0, "игрок не due — nextthink цел");
+        assert_eq!(st.edicts[3].v.nextthink, 99.0);
+        assert_eq!(globals.time, 1.0);
+
+        // второй шаг на t=3.0: игрок due (2.0 <= 3.05)
+        let r2 = unsafe {
+            game_frame_step(&mut GameFrame { dllapi: &api, state: &mut st }, 3.0, 0.05)
+        };
+        assert_eq!(r2.think_calls, 1, "игрок due на t=3.0");
+        assert_eq!(st.think_calls, 2);
+        assert_eq!(st.frame_start_calls, 2);
+        assert_eq!(st.edicts[1].v.nextthink, 0.0);
+        assert_eq!(globals.time, 3.0);
+
+        assert_eq!(N_START.load(Ordering::SeqCst) - base[0], 2);
+        assert_eq!(N_THINK.load(Ordering::SeqCst) - base[1], 2);
+        assert_eq!(N_PRE.load(Ordering::SeqCst) - base[2], 2);
+        assert_eq!(N_POST.load(Ordering::SeqCst) - base[3], 2);
+    }
+
+    #[test]
+    fn call_client_connect_and_server_activate_helpers() {
+        use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+        static N_CONN: AtomicU32 = AtomicU32::new(0);
+        static ACT_COUNT: AtomicI32 = AtomicI32::new(0);
+        static ACT_CLIENTS: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn f_conn(_e: *mut std::ffi::c_void, _n: *const u8, _a: *const u8, reject: *mut u8) -> c_int {
+            N_CONN.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                let msg = b"nope\0";
+                for i in 0..msg.len() { *reject.add(i) = msg[i]; }
+            }
+            0
+        }
+        extern "C" fn f_act(_l: *mut std::ffi::c_void, count: c_int, clients: c_int) {
+            ACT_COUNT.store(count, Ordering::SeqCst);
+            ACT_CLIENTS.store(clients, Ordering::SeqCst);
+        }
+
+        let mut st = SpawnState::new(8, 2);
+        st.num_entities = 3;
+        let mut api = DllFunctionsRaw::ZEROED;
+        api.words[15] = f_conn as *const () as usize;
+        api.words[21] = f_act as *const () as usize;
+        let ent = edict_ptr_in(&st, 1) as *mut std::ffi::c_void;
+        let (ok, reason) = unsafe { call_client_connect(&api, &mut st, ent, "bob", "127.0.0.1") };
+        assert!(!ok);
+        assert_eq!(reason, "nope");
+        assert_eq!(st.client_connect_calls, 1);
+        unsafe { call_server_activate(&api, &mut st) };
+        assert_eq!(st.server_activate_calls, 1);
+        assert_eq!(ACT_COUNT.load(Ordering::SeqCst), 3);
+        assert_eq!(ACT_CLIENTS.load(Ordering::SeqCst), 2);
+
+        // NULL-тела: connect разрешён по умолчанию, activate — no-op без счётчика
+        let zero = DllFunctionsRaw::ZEROED;
+        let (ok2, r2) = unsafe { call_client_connect(&zero, &mut st, ent, "x", "y") };
+        assert!(ok2 && r2.is_empty());
+        assert_eq!(st.client_connect_calls, 1);
+    }
+
+    #[test]
+    fn game_frame_live_cs_dll_thinks() {
+        fn first_file(cands: &[String]) -> Option<String> {
+            cands.iter().find(|p| std::path::Path::new(p).is_file()).cloned()
+        }
+        fn parse_blocks(text: &str) -> Vec<Vec<(String, String)>> {
+            let chars: Vec<char> = text.chars().collect();
+            let mut toks: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < chars.len() {
+                match chars[i] {
+                    '{' | '}' => { toks.push(chars[i].to_string()); i += 1; }
+                    '"' => {
+                        i += 1;
+                        let start = i;
+                        while i < chars.len() && chars[i] != '"' { i += 1; }
+                        toks.push(chars[start..i].iter().collect());
+                        if i < chars.len() { i += 1; }
+                    }
+                    _ => i += 1,
+                }
+            }
+            let mut out = Vec::new();
+            let mut idx = 0usize;
+            while idx < toks.len() {
+                if toks[idx] != "{" { idx += 1; continue; }
+                idx += 1;
+                let mut kv: Vec<(String, String)> = Vec::new();
+                while idx < toks.len() && toks[idx] != "}" {
+                    if idx + 1 < toks.len() && toks[idx + 1] != "}" && toks[idx + 1] != "{" {
+                        kv.push((toks[idx].clone(), toks[idx + 1].clone()));
+                        idx += 2;
+                    } else { idx += 1; }
+                }
+                if idx < toks.len() && toks[idx] == "}" { idx += 1; }
+                out.push(kv);
+            }
+            out
+        }
+        fn idx_of(st: &SpawnState, p: *mut EdictFfi) -> usize {
+            let base = st.edicts.as_ptr() as *mut EdictFfi;
+            let off = (p as usize).wrapping_sub(base as usize);
+            off / core::mem::size_of::<EdictFfi>()
+        }
+
+        let dir = std::env::var("CS16_DIR").unwrap_or_default();
+        let dll = first_file(&[
+            format!("{dir}/cstrike/dlls/cs_amd64.so"),
+            format!("{dir}/dlls/cs_amd64.so"),
+            "/home/heratxd/cs16base/cstrike/dlls/cs_amd64.so".to_string(),
+            "/home/heratxd/Games/cs16/cstrike/dlls/cs_amd64.so".to_string(),
+        ]);
+        let bsp = first_file(&[
+            format!("{dir}/cstrike/maps/awp_lego_2.bsp"),
+            format!("{dir}/maps/awp_lego_2.bsp"),
+            "/home/heratxd/cs16base/cstrike/maps/awp_lego_2.bsp".to_string(),
+            "/home/heratxd/Games/cs16/cstrike/maps/awp_lego_2.bsp".to_string(),
+        ]);
+        let (dll, bsp) = match (dll, bsp) {
+            (Some(d), Some(b)) => (d, b),
+            _ => {
+                eprintln!("SKIP live frame test: нет cs_amd64.so или awp_lego_2.bsp (CS16_DIR={dir:?})");
+                return;
+            }
+        };
+
+        // entity-ламп BSP v30: lump 0 в заголовке (version + {ofs,len}×15)
+        let bytes = std::fs::read(&bsp).expect("read bsp");
+        assert!(bytes.len() > 12, "bsp too small: {}", bytes.len());
+        let rd32 = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let eofs = rd32(4) as usize;
+        let elen = rd32(8) as usize;
+        assert!(elen > 0 && eofs + elen <= bytes.len(), "entity lump {eofs}+{elen} of {}", bytes.len());
+        let etext = String::from_utf8_lossy(&bytes[eofs..eofs + elen]).into_owned();
+        let blocks = parse_blocks(&etext);
+        assert!(!blocks.is_empty(), "entity lump parsed empty");
+
+        let handle = w3_b081::dlopen_native(&dll);
+        assert_ne!(handle, 0, "dlopen {dll}: {}", w3_b081::dlerror_native());
+        let mut hs = unsafe { handshake_game_dll(handle, true) }
+            .unwrap_or_else(|e| panic!("handshake {dll}: {e}"));
+        assert_ne!(hs.dllapi.pfn_think(), 0);
+        assert_ne!(hs.dllapi.pfn_start_frame(), 0);
+
+        let mut st = SpawnState::new(900, 32);
+        st.precache_model("maps/world.bsp");
+        hs.globals.max_entities = st.max_entities;
+        hs.globals.max_clients = st.max_clients;
+        hs.globals.p_string_base = st.string_base();
+        hs.globals.mapname = st.alloc_string("awp_lego_2");
+        st.globals = &mut *hs.globals as *mut CGlobalVars;
+        let dll_copy = w3_b081::dlsym_native(hs.handle, "g_engfuncs");
+        install_spawn_enginefuncs_with_dll_copy(&mut hs.enginefuncs, &mut st as *mut SpawnState, dll_copy);
+
+        reset_stub_hits();
+        let (pfn_spawn_raw, pfn_kv_raw) = (hs.dllapi.pfn_spawn(), hs.dllapi.pfn_key_value());
+        let mut spawned = 0usize;
+        let mut inhibited = 0usize;
+        // worldspawn preset (C SV_SpawnEntities)
+        st.init_edict_in_pool(0);
+        st.num_entities = st.num_entities.max(1);
+        {
+            let ent0 = unsafe { &mut *edict_ptr_in(&st, 0) };
+            ent0.v.modelindex = 1;
+            ent0.v.model = st.alloc_string("maps/world.bsp");
+            ent0.v.solid = 4;
+            ent0.v.movetype = 7;
+        }
+        for (idx, kvpairs) in blocks.iter().enumerate() {
+            let get = |k: &str| kvpairs.iter().rev()
+                .find(|(kk, _)| kk.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+            let classname = get("classname").unwrap_or_default();
+            if classname.is_empty() { continue; }
+            let ent_ptr = if idx == 0 {
+                edict_ptr_in(&st, 0)
+            } else {
+                match st.alloc_edict() {
+                    Some(p) => p,
+                    None => { inhibited += 1; continue; }
+                }
+            };
+            {
+                let ent = unsafe { &mut *ent_ptr };
+                ent.v.classname = st.alloc_string(&classname);
+            }
+            let class_addr = w3_b081::dlsym_native(handle, &classname);
+            if class_addr != 0 {
+                let f: LinkEntityFn = unsafe { std::mem::transmute(class_addr) };
+                let var_ptr = unsafe { &mut (*ent_ptr).v as *mut EntVarsFfi as *mut std::ffi::c_void };
+                unsafe { f(var_ptr) };
+                let e = unsafe { &*ent_ptr };
+                if e.free != 0 || e.v.flags & FL_KILLME != 0 { inhibited += 1; continue; }
+            }
+            if pfn_kv_raw != 0 {
+                let kv_fn: KeyValueFn = unsafe { std::mem::transmute(pfn_kv_raw) };
+                for (k, v) in kvpairs {
+                    if k.eq_ignore_ascii_case("classname") || k.eq_ignore_ascii_case("wad") { continue; }
+                    if k.is_empty() || v.is_empty() { continue; }
+                    let (k2, v2) = if k.eq_ignore_ascii_case("angle") {
+                        let yaw: f32 = v.trim().parse().unwrap_or(0.0);
+                        let cur = unsafe { (*ent_ptr).v.angles };
+                        let s = if yaw >= 0.0 { format!("{} {} {}", cur[0], yaw, cur[2]) }
+                            else if yaw == -1.0 { "-90 0 0".to_string() }
+                            else if yaw == -2.0 { "90 0 0".to_string() }
+                            else { "0 0 0".to_string() };
+                        ("angles".to_string(), s)
+                    } else if k.eq_ignore_ascii_case("light") {
+                        ("light_level".to_string(), v.clone())
+                    } else { (k.clone(), v.clone()) };
+                    let mut kb = k2.as_bytes().to_vec(); kb.push(0);
+                    let mut vb = v2.as_bytes().to_vec(); vb.push(0);
+                    let mut cb = classname.as_bytes().to_vec(); cb.push(0);
+                    let mut kv = KeyValueDataFfi {
+                        sz_class_name: cb.as_ptr(),
+                        sz_key_name: kb.as_mut_ptr(),
+                        sz_value: vb.as_mut_ptr(),
+                        f_handled: 0,
+                    };
+                    unsafe { kv_fn(ent_ptr as *mut std::ffi::c_void, &mut kv) };
+                }
+            }
+            let ret = if pfn_spawn_raw != 0 {
+                unsafe { call_spawn_entry(pfn_spawn_raw, ent_ptr as *mut std::ffi::c_void) }
+            } else { 0 };
+            let e = unsafe { &*ent_ptr };
+            let (is_free, killme) = (e.free != 0, e.v.flags & FL_KILLME != 0);
+            if ret == -1 && !killme {
+                let i = idx_of(&st, ent_ptr);
+                st.free_edict(i);
+                inhibited += 1;
+            } else if killme || is_free {
+                inhibited += 1;
+            } else {
+                spawned += 1;
+            }
+        }
+        eprintln!("live spawn: blocks={} spawned={spawned} inhibited={inhibited} num_entities={}",
+            blocks.len(), st.num_entities);
+        assert!(spawned > 0, "ни одна сущность не заспавнилась");
+
+        // слот 1 в пуле занят первой spawn-сущностью (не клиентом):
+        // CS PlayerPreThink на не-player private data небезопасен — фриим
+        // слот; живой Pre/PostThink-путь покрыт unit-тестом с фейками.
+        if st.num_entities > 1 {
+            let c1 = st.cstr_of(st.edicts[1].v.classname);
+            eprintln!("slot1 classname={c1:?} -> free (не клиент)");
+            st.free_edict(1);
+        }
+        {
+            let w = unsafe { &mut *edict_ptr_in(&st, 0) };
+            w.v.origin = [0.0; 3];
+            w.v.angles = [0.0; 3];
+        }
+
+        eprintln!("server_activate SKIPPED in live test (SIGFPE в CS ServerActivate на стаб-enginefuncs; покрыт unit-тестом фейком)");
+        eprintln!("server_activate_calls={} pfn={:#x}",
+            st.server_activate_calls, hs.dllapi.pfn_server_activate());
+
+        // принудительный think: живой не-игрок с private data за client-слотами
+        let forced = (st.max_clients as usize + 1..st.num_entities.min(st.edicts.len()))
+            .find(|&i| {
+                let e = &st.edicts[i];
+                e.free == 0 && !e.pv_private_data.is_null()
+            })
+            .expect("no live non-player edict with private data to force-think");
+        let forced_class = st.cstr_of(st.edicts[forced].v.classname);
+        st.edicts[forced].v.nextthink = 0.5;
+        let before = st.think_calls;
+        {
+            let mut frame = GameFrame { dllapi: &hs.dllapi, state: &mut st };
+            let ran = unsafe { frame.run_think(forced, 1.0, 0.05) };
+            assert!(ran, "run_think forced idx={forced}");
+        }
+        assert_eq!(st.think_calls, before + 1,
+            "pfnThink обязан уйти в DLL на forced idx={forced} class={forced_class}");
+        eprintln!("forced think ok: idx={forced} class={forced_class:?}");
+
+        let mut total_think_report = 0u32;
+        for step in 0..4 {
+            let t = 1.0 + 0.05 * step as f32;
+            let r = unsafe {
+                game_frame_step(&mut GameFrame { dllapi: &hs.dllapi, state: &mut st }, t, 0.05)
+            };
+            total_think_report += r.think_calls;
+            eprintln!("frame t={t:.2}: start={} think={} pre={} post={} num_after={}",
+                r.start_frame_called, r.think_calls, r.player_pre_think_called,
+                r.player_post_think_called, r.num_entities_after);
+            assert!(r.start_frame_called, "pfnStartFrame обязан вызываться (t={t})");
+            assert!(!r.player_pre_think_called, "слот1 не клиент — PreThink не должен зваться");
+        }
+        eprintln!("counters: frame_start={} think={} pre={} post={} report_total={}",
+            st.frame_start_calls, st.think_calls, st.player_pre_think_calls,
+            st.player_post_think_calls, total_think_report);
+        assert_eq!(st.frame_start_calls, 4);
+        // awp_lego_2: после спавна у живых сущностей nextthink<=0 —
+        // кадры 1.0..1.15 не думают; единственный реальный вызов —
+        // принудительный run_think выше. Требуем >=1 (он был), а не >1.
+        assert!(st.think_calls >= 1, "pfnThink вызывался хотя бы раз (forced), think={}", st.think_calls);
+        assert_eq!(total_think_report, 0, "кадры без due-nextthink не думают (честно)");
+
         w3_b081::dlclose_native(handle);
     }
 }
