@@ -2544,6 +2544,14 @@ pub struct RealClientHost {
     pub test_model: Option<w3_b023::StudioHeader>,
     /// Попытка загрузки тестовой модели уже делалась (guard на кадр).
     test_model_tried: bool,
+    // ---- SOUND (w3_b030 SoundEngine поверх SoundBackendCore) ----
+    /// Звуковой движок клиента; lazy init в render_audio_engine.
+    /// По умолчанию NullSink (тихо); SDL — только XASH_RUST_SDL_SOUND=1.
+    pub sound: Option<w3_b030::SoundEngine<w3_b030::SoundBackendCore<w3_b030::NullSink>>>,
+    /// SDL-вариант (реальный вывод; создаётся только по env-флагу).
+    pub sound_sdl: Option<w3_b030::SoundEngine<w3_b030::RealSoundBackend>>,
+    /// Звук уже инициализировался (init() один раз на хост).
+    sound_init_done: bool,
     /// Диагностика серого кадра: сколько поверхностей зачейнилось обходом
     /// в последнем кадре мира (texture_chained) и сколько листьев посещено.
     pub world_last_chained: usize,
@@ -2691,6 +2699,9 @@ impl RealClientHost {
             studio_gl: w3_b023::RealStudioGl::new(),
             test_model: None,
             test_model_tried: false,
+            sound: None,
+            sound_sdl: None,
+            sound_init_done: false,
             disconnect_engine_calls: 0,
             clear_netchan_calls: 0,
             write_packet_calls: 0,
@@ -4567,6 +4578,37 @@ impl ClientHost for RealClientHost {
     }
     fn render_audio_engine(&mut self) {
         self.audio_render_calls += 1;
+        // SOUND: lazy init один раз. По умолчанию NullSink (тихо, без
+        // устройства) — реальный SDL-аудио только по явному env-флагу
+        // XASH_RUST_SDL_SOUND=1 (иначе сюрпризы в колонках на тестах).
+        if !self.sound_init_done {
+            self.sound_init_done = true;
+            if std::env::var_os("XASH_RUST_SDL_SOUND").is_some() {
+                let mut e: w3_b030::SoundEngine<w3_b030::RealSoundBackend> =
+                    w3_b030::SoundEngine::new(w3_b030::SoundBackendCore::<w3_b030::SdlSink>::with_sdl());
+                let _ = e.init();
+                self.sound_sdl = Some(e);
+            } else {
+                let mut e = w3_b030::SoundEngine::new(w3_b030::SoundBackendCore::<w3_b030::NullSink>::with_null());
+                let _ = e.init();
+                self.sound = Some(e);
+            }
+        }
+        let fd = w3_b030::ViewParams {
+            vieworg: self.view_state.origin,
+            viewangles: self.view_state.angles,
+            simvel: self.view_state.velocity,
+            frametime: self.frametime() as f32,
+            waterlevel: 0,
+            paused: self.menu_active,
+            viewentity: 0,
+        };
+        if let Some(e) = self.sound.as_mut() {
+            e.render_frame(Some(&fd));
+        }
+        if let Some(e) = self.sound_sdl.as_mut() {
+            e.render_frame(Some(&fd));
+        }
     }
     fn decay_lights_engine(&mut self) {
         self.decay_lights_calls += 1;
