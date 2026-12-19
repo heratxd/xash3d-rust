@@ -384,3 +384,146 @@ Baseline до правок: W2-B018 9 passed (0 unit + 4 entity_render + 5 reali
 W3-B023 33 passed. После: W2-B018 15 passed (+6 hud_viewmodel), W3-B023 33 passed.
 `target/` в батчах нет (CARGO_TARGET_DIR вынесен), `Cargo.lock` убран из обоих батчей.
 W2-B019 не тронут, коммитов нет.
+
+## WEAPON ATTACK (2026-12-19, аудит + edge IN_ATTACK → fire seq)
+
+### Аудит против C (`xash3d/engine/client/cl_frame.c`, `cl_game.c`, `gl_studio.c`, `cl_tent.c`, `common/const.h`)
+
+- **`CL_WeaponAnim` уже портирован** (предыдущий пасс): `set_hud_weapon`
+  делает latched prev-бленд (`viewent_prevsequence/prevanimtime/sequencetime`),
+  `weaponseq/weaponstarttime`, зеркало в `HudState`; `setup_viewent_frame`
+  отдаёт seq/starttime рендеру. В C (`cl_frame.c:692`): `weaponstarttime=0`,
+  `weaponseq=iAnim`, при смене seq — prevsequence/prevanimtime (loop 2
+  prevseqblending), `curstate.animtime=cl.time` (сразу), `frame=0`; затем
+  `R_DrawViewModel` (`gl_studio.c:3724`) при `!weaponstarttime` ставит
+  `weaponstarttime=cl.time` и рисует `sequence=weaponseq`. Порт то же.
+- **Выстрел движок не создаёт.** `usercmd.buttons` (бит `IN_ATTACK = 1<<0`,
+  const.h:659; `IN_ATTACK2 = 1<<11`) заполняет **client.dll мода** в
+  `pfnCreateMove` (в порте: `EngineHost::dll_create_move(frametime, &mut
+  usercmd_t, active)` — neutral-hook; живой путь: инпут интегратора →
+  `dll_create_move` → `usercmd.buttons`). Попадание/урон/патроны — сервер +
+  DLL оружия мода. Движковая часть атаки = только анимация viewmodel выше
+  + muzzle-эффекты ниже. Поэтому здесь реализован **клиентский предикт**:
+  edge IN_ATTACK → смена `weaponseq` на fire seq (это то, что в живом CS
+  делает DLL вызовом экспорта `pfnWeaponAnim`/`CL_WeaponAnim`); при живой
+  DLL интегратор зовёт `set_hud_weapon`/свой путь, а не этот edge.
+- **Edge в движке НЕТ**: C нигде не детектит подъём/падение IN_ATTACK на
+  клиенте (grep: только zoom в `cl_view.c:217`). Edge считала DLL мода.
+  Порт хранит `prev_buttons` в `ClGame` и считает edge в
+  `weapon_attack_frame` — без живой DLL это единственный источник.
+- **Fire seq в C не выводится из имени**: DLL знает iAnim по оружию.
+  В порте: главный путь — поиск по label в `StudioHeader.seqs`
+  (доступен: `w3_b023::StudioHeader { seqs: Vec<StudioSeqDesc{label,..}> }`,
+  парсер label читает `rd_cstr(buf, so, 32)`); fallback — таблица ниже.
+  **Настоящий `v_ak47.mdl` проверен** (CS16_DIR, парсер W3-B023):
+  6 seq — 0 `idle1`, 1 `reload`, 2 `draw`, 3 `shoot1`, 4 `shoot2`, 5 `shoot3`
+  → idle резолвится label-префиксом "idle" в 0, fire — contains "shoot" в 3;
+  таблица `(0,3)` для ak47 совпадает.
+- **Muzzle flash в движке ЕСТЬ, но НЕ от кнопки** (обе ветки):
+  1. `CL_AddEntity`-путь (`cl_frame.c:584`): если `ent.curstate.effects &
+     EF_MUZZLEFLASH` (const.h:106, бит 2) — ELIGHT на `attachment[0]`
+     (die=+0.05, цвет 255/180/64, radius 100); для viewent бит движок сам
+     сбрасывает после аллока. Бит ставит сервер/DLL в entity_state
+     (`sv_main.c` его же и чистит), не локальный IN_ATTACK.
+  2. Tempentity `CL_MuzzleFlash(pos,type)` (`cl_tent.c:759`, экспорт в
+     таблице `cl_game.c:3706`): спрайт `cl_muzzleflash[type%5]`, scale
+     `(type/10)*0.1` (0→0.5), rnd frame, die=+0.01 — зовётся сервером
+     через tempentity-сеть/DLL, не кнопкой.
+  Итог по постановке: muzzle flash — **движковый эффект, источник флага
+  серверный**. Порт даёт только предсказательный хендофф-бит (ниже);
+  серверный ELIGHT/tempentity-путь — интегратор/рендер W2-B019+W3.
+
+### Реализовано (только `batches/W2-B018/`; W3-B023 не тронут — seqs/label уже есть)
+
+- Константы: `IN_ATTACK` (1<<0), `IN_ATTACK2` (1<<11), `EF_MUZZLEFLASH` (2).
+- Поля `ClGame`: `prev_buttons`, `weapon_attacking`, `weapon_idle_seq`,
+  `weapon_fire_seq` (-1 = не резолвнут), `viewent_effects` (хендофф-бит).
+- Резолв: `resolve_weapon_idle_seq(header) -> Option<i32>` (label-prefix
+  "idle", иначе 0; пустой header → None),
+  `resolve_weapon_fire_seq(weapon_name, header) -> Option<i32>`
+  (label-contains "shoot" → иначе `weapon_fire_seq_fallback` с проверкой
+  границ), `weapon_fire_seq_fallback(name) -> Option<(idle, fire)>`:
+  ak47/m4a1/mp5/p90/glock/usp (0,3); awp/deagle/scout (0,1); knife (0,3).
+- `ClGame::weapon_attack_frame(buttons, header: Option<&StudioHeader>)
+  -> WeaponAttackEvent`:
+  - press-edge + `hud.has_weapon()` + header: idle := текущий weaponseq,
+    weaponseq := fire, weaponstarttime/viewent_animtime/hud-зеркала := now
+    (`game.time`), latched prev := старый seq (CL_WeaponAnim), бит
+    `EF_MUZZLEFLASH` в `viewent_effects` → `Attack{fire_seq, idle_seq}`;
+  - зажато: `Hold` (seq/время не трогаем — fire играет);
+  - release-edge при attacking: weaponseq := запомненный idle (latched
+    prev=fire), starttime := now, attacking/fire/muzzle сняты →
+    `Release{to_idle_seq}`;
+  - нет оружия/мертв/header=None → `NoWeapon`, fire не находится →
+    `NoFireSeq`; `prev_buttons` обновляется в любом случае. Без оружия
+    внешний `set_hud_weapon` посреди зажатия не ломает: при отпущенной
+    кнопке attacking честно сбрасывается.
+- Хендофф muzzle: `viewent_effects()` геттер + `clear_muzzleflash()`
+  (интегратор после ELIGHT — как C гасит viewent-бит); `weapon_fire_seq()`,
+  `weapon_attacking()` геттеры. `viewent_entity()` теперь также несёт
+  `effects = viewent_effects` (поле ClEntity.effects) — рендер/интегратор
+  видит бит прямо на сущности кадра.
+
+### Тесты (`tests/hud_viewmodel.rs`, +4 → 10)
+
+- `weapon_attack_edge_switches_to_shoot_and_back_to_idle` (synthetic header
+  3 seq idle1/reload/shoot1): Idle→Attack{2,0} (seq/starttime/prevseq/
+  muzzle-бит)→Hold (без перевзвода времени)→clear_muzzleflash→
+  Release{0} (seq назад, prev=fire).
+- `weapon_attack_no_weapon_and_no_header_are_noop`: пустое оружие,
+  header=None, мёртв (health=0) — всё `NoWeapon`, seq не тронут,
+  release без fire — `Idle`, не `Release`.
+- `weapon_attack_fallback_table_when_no_shoot_label`: без "shoot" —
+  ak47 fallback (0,3), unknown_gun → None, пустой header → None.
+- `weapon_attack_real_v_ak47_fire_seq_is_shoot1` (только при CS16_DIR):
+  лейблы настоящей модели сверены дословно, Attack fire=3, Release idle=0.
+
+### Спека для интегратора W2-B019 (кадр, откуда брать buttons)
+
+```rust
+// buttons: usercmd после инпута и dll_create_move (живой client.dll мода
+// пишет buttons в pfnCreateMove; без DLL — интегратор собирает из клавиш
+// сам: IN_ATTACK при зажатой ЛКМ). pmove уже принимает тот же usercmd.
+game.time = t;
+let ev = game.weapon_attack_frame(ucmd.buttons, Some(&loaded_viewmodel.header));
+// ev: Attack{fire_seq,idle_seq} | Hold | Release{to_idle_seq} | Idle | NoWeapon | NoFireSeq
+// muzzle (предсказание viewent; серверный EF_MUZZLEFLASH/tempentity — авторитетнее):
+if game.viewent_effects() & EF_MUZZLEFLASH != 0 {
+    elight_at_attachment0(/* die=t+0.05, 255/180/64, r=100 как cl_frame.c:584 */);
+    game.clear_muzzleflash();          // C гасит бит у viewent сам
+}
+let ce = game.setup_viewent_frame(vieworg, viewangles); // seq уже fire/idle из attack_frame
+// ... draw_studio_entity как в спеке WEAPONS/HUD выше ...
+```
+
+Порядок кадров: `dll_create_move` (buttons готов) → `weapon_attack_frame`
+→ `setup_viewent_frame`+draw → `CL_DrawHUD`. Смена оружия посреди зажатия —
+`sset_hud_weapon` (перебивает seq; `weapon_attack_frame` при отпущенной
+кнопке сбросит attacking). Живая DLL: её `CL_WeaponAnim`-вызовы идут через
+`s​et_hud_weapon`-путь, edge-функцию тогда звать не надо (или звать с
+`header=None` — будет NoWeapon-no-op, prev_buttons всё равно трекается).
+
+### Проверка: `cargo test` GREEN по обоим
+
+```
+CARGO_TARGET_DIR=/tmp/opencode/rt-w2b018wpn cargo test   (без CS16_DIR)
+  unit:            0 passed; 0 failed
+  entity_render:   4 passed; 0 failed
+  hud_viewmodel:  10 passed; 0 failed
+  realization:     5 passed; 0 failed
+  doc:             0 passed; 0 failed
+CS16_DIR=/home/heratxd/Games/cs16 CARGO_TARGET_DIR=/tmp/opencode/rt-w2b018wpn cargo test
+  unit:            0 passed; 0 failed
+  entity_render:   4 passed; 0 failed
+  hud_viewmodel:  10 passed; 0 failed (+реальный v_ak47: seqs idle1/shoot1 сверены, Attack fire=3 зелёный)
+  realization:     5 passed; 0 failed
+  doc:             0 passed; 0 failed
+CARGO_TARGET_DIR=/tmp/opencode/rt-w3b023wpn cargo test
+  unit:           33 passed; 0 failed
+  doc:             0 passed; 0 failed
+```
+
+Baseline до правок: W2-B018 15 passed (0+4+6+5), W3-B023 33 passed.
+После: W2-B018 19 passed (+4 weapon_attack), W3-B023 33 passed без изменений.
+`target/` в батчах нет (CARGO_TARGET_DIR вынесен), `Cargo.lock` убран.
+W2-B019 не тронут, коммитов нет.

@@ -82,6 +82,12 @@ pub const MOVETYPE_PUSH: i32 = 7;
 pub const MOVETYPE_NOCLIP: i32 = 8;
 pub const SOLID_BSP: i32 = 4;
 pub const DEAD_NO: i32 = 0;
+// Источник: const.h (buttons / effects, dedup) — usercmd.buttons биты.
+pub const IN_ATTACK: i32 = 1 << 0;
+pub const IN_ATTACK2: i32 = 1 << 11;
+/// `EF_MUZZLEFLASH` (const.h:106): однокадровый ELIGHT на attachment 0
+/// сущности; движок (cl_frame.c CL_AddEntity) сам гасит бит у viewent.
+pub const EF_MUZZLEFLASH: i32 = 2;
 
 // Источник: const.h (rendermode)
 pub const kRenderNormal: i32 = 0;
@@ -940,6 +946,23 @@ pub struct ClGame {
     pub viewent_prevsequence: i32,
     pub viewent_prevanimtime: f32,
     pub viewent_sequencetime: f32,
+    // WEAPON ATTACK (клиентский edge IN_ATTACK + fire seq; см. SUMMARY.md):
+    // prev_buttons — buttons прошлого кадра (IN_ATTACK edge; в C движка
+    // такого поля нет — edge считает client.dll мода в HUD_CreateMove-аналоге,
+    // здесь edge нужен интегратору W2-B019 без живой DLL).
+    pub prev_buttons: i32,
+    /// true, пока зажат огонь и активна fire-анимация (release → idle ниже).
+    pub weapon_attacking: bool,
+    /// Idle seq, куда возвращаемся при отпускании (запомнен на press-edge;
+    /// 0 = seq 0 модели, если pressEdge ещё не было).
+    pub weapon_idle_seq: i32,
+    /// Резолвнутый fire seq текущего оружия (press-edge); -1 = не резолвлен.
+    pub weapon_fire_seq: i32,
+    /// Muzzle-flash хендофф кадру: бит выставлен на press-edge (и каждый
+    /// кадр зажатой атаки при auto-fire повторах client.dll — здесь только
+    /// edge); интегратор/рендер гасит после ELIGHT/CL_MuzzleFlash (как C
+    /// `& clgame.viewent` в CL_AddEntity) через `clear_muzzleflash()`.
+    pub viewent_effects: i32,
     // file-statics из cl_game.c
     pub crosshair: CrosshairState,
     pub text_channels: [client_textmessage_t; MAX_TEXTCHANNELS],
@@ -1063,6 +1086,11 @@ impl Default for ClGame {
             viewent_prevsequence: 0,
             viewent_prevanimtime: 0.0,
             viewent_sequencetime: 0.0,
+            prev_buttons: 0,
+            weapon_attacking: false,
+            weapon_idle_seq: 0,
+            weapon_fire_seq: -1,
+            viewent_effects: 0,
             crosshair: CrosshairState::default(),
             text_channels: Default::default(),
             text_buffers: Default::default(),
@@ -2346,6 +2374,76 @@ pub fn load_viewmodel_file(path: &str) -> Result<LoadedViewModel, LoadViewModelE
 /// интегратора: `default_viewmodel_path("ak47")` → "models/v_ak47.mdl".
 pub fn viewmodel_path(weapon_name: &str) -> String { default_viewmodel_path(weapon_name) }
 
+// ============================== WEAPON ATTACK: резолв fire/idle seq ==============================
+
+/// Fallback-таблица fire seq по оружию (CS 1.6 viewmodel seq-индексы;
+/// используется ТОЛЬКО если в header нет ни одного seq с "shoot" в label —
+/// основной путь всегда поиск по имени, см. `resolve_weapon_fire_seq`).
+/// Проверено на настоящей `v_ak47.mdl`: seq 0 idle1, 1 reload, 2 draw,
+/// 3 shoot1, 4 shoot2, 5 shoot3 (6 seq) — таблица для ak47 совпадает с
+/// label-поиском, label-поиск выигрывает при расхождении.
+pub fn weapon_fire_seq_fallback(weapon_name: &str) -> Option<(i32, i32)> {
+    // (idle_seq, fire_seq)
+    let n = weapon_name.trim().trim_start_matches("weapon_").trim_start_matches("v_");
+    let n = n.trim_end_matches(".mdl");
+    Some(match n {
+        "ak47" => (0, 3),
+        "m4a1" => (0, 3),
+        "awp" => (0, 1),
+        "deagle" => (0, 1),
+        "usp" => (0, 3),
+        "glock" | "glock18" => (0, 3),
+        "mp5" | "mp5navy" => (0, 3),
+        "p90" => (0, 3),
+        "scout" => (0, 1),
+        "knife" => (0, 3),
+        _ => return None,
+    })
+}
+
+/// Idle seq по header: первый seq, чей label начинается с "idle"
+/// (v_ak47: "idle1" seq 0); нет такого — seq 0 (C-модель всегда имеет idle).
+pub fn resolve_weapon_idle_seq(header: &w3_b023::StudioHeader) -> Option<i32> {
+    if header.seqs.is_empty() { return None; }
+    for (i, s) in header.seqs.iter().enumerate() {
+        if s.label.to_ascii_lowercase().starts_with("idle") { return Some(i as i32); }
+    }
+    Some(0)
+}
+
+/// Fire seq по header (главный путь): первый seq, чей label СОДЕРЖИТ
+/// "shoot" (регистр не важен: v_ak47 → "shoot1" seq 3). Нет такого —
+/// fallback-таблица по имени оружия (`weapon_fire_seq_fallback`), если
+/// индекс в пределах header.seqs. Ни то ни другое — None (attack no-op).
+pub fn resolve_weapon_fire_seq(
+    weapon_name: &str,
+    header: &w3_b023::StudioHeader,
+) -> Option<i32> {
+    for (i, s) in header.seqs.iter().enumerate() {
+        if s.label.to_ascii_lowercase().contains("shoot") { return Some(i as i32); }
+    }
+    let (_, fire) = weapon_fire_seq_fallback(weapon_name)?;
+    if fire >= 0 && (fire as usize) < header.seqs.len() { Some(fire) } else { None }
+}
+
+/// Исход одного кадра `weapon_attack_frame` (для интегратора/тестов;
+/// движковая C-аналогия: смена `cl.weaponseq` через CL_WeaponAnim).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponAttackEvent {
+    /// Press-edge: weaponseq := fire, weaponstarttime := now, muzzle-бит поднят.
+    Attack { fire_seq: i32, idle_seq: i32 },
+    /// IN_ATTACK зажат, fire уже играет — seq не трогали.
+    Hold,
+    /// Release-edge: weaponseq := idle (latched прев-бленд), attacking снят.
+    Release { to_idle_seq: i32 },
+    /// Огоня нет, ничего не произошло.
+    Idle,
+    /// Press-edge, но нет оружия (пусто/мертв) или header не передан.
+    NoWeapon,
+    /// Оружие есть, но fire-seq ни по label, ни по таблице не находится.
+    NoFireSeq,
+}
+
 impl ClGame {
     // ---------- HudState шов ----------
 
@@ -2376,6 +2474,127 @@ impl ClGame {
     /// `cl.refdef.health <= 0` (гейт R_DrawViewModel).
     pub fn hud_is_dead(&self) -> bool { self.hud.is_dead() }
 
+    // ---------- WEAPON ATTACK: edge IN_ATTACK → fire seq (задача W2-B018) ----------
+    //
+    // Аудит против C (детали в SUMMARY.md §WEAPON ATTACK):
+    // - Движок выстрел НЕ создаёт: `usercmd.buttons` пишет client.dll мода
+    //   (`pfnCreateMove` = `EngineHost::dll_create_move`), сервер/DLL решат
+    //   попадание. Движковая часть только: (а) `CL_WeaponAnim(iAnim,body)`
+    //   (cl_frame.c:692) — экспорт client.dll для смены viewmodel-анимации;
+    //   (б) `R_DrawViewModel` (gl_studio.c:3724) рисует `cl.weaponseq` с
+    //   `animtime=weaponstarttime`. Здесь edge+fire-seq — клиентская
+    //   предиктивная анимация viewmodel до живой DLL (как HUD в W2-B019
+    //   без мода); живой `set_hud_weapon`/CL_WeaponAnim перебивает её.
+    // - Muzzle flash в движке ЕСТЬ, но источник флага — НЕ кнопка:
+    //   `effects & EF_MUZZLEFLASH` на сущности (cl_frame.c:584, ELIGHT на
+    //   attachment[0], для viewent бит гасится движком) + tempentity
+    //   `CL_MuzzleFlash(pos,type)` (cl_tent.c:759, спрайт из cl_muzzleflash[]).
+    //   Ставит их сервер/DLL (entity_state effects / tempentity с сервера),
+    //   не локальный IN_ATTACK. Поэтому здесь только хендофф-бит
+    //   `viewent_effects`: press-edge ставит EF_MUZZLEFLASH (viewent
+    //   предсказывает вспышку), интегратор показывает ELIGHT и гасит
+    //   `clear_muzzleflash()`; серверный путь остаётся авторитетным.
+
+    /// CL_WeaponAnim-аналог с явным seq (порт уже есть через
+    /// `set_hud_weapon`); attack-путь зовёт её напрямую, чтобы не терять
+    /// зажатый `weapon_attacking`/prev_buttons при смене seq.
+    fn weapon_anim_to(&mut self, seq: i32) {
+        if seq != self.weaponseq {
+            // cl_frame.c CL_WeaponAnim: prevsequence/prevanimtime под бленд.
+            self.viewent_prevsequence = self.weaponseq;
+            self.viewent_prevanimtime = self.viewent_animtime;
+            self.viewent_sequencetime = 0.0;
+        }
+        self.weaponseq = seq;
+        self.weaponstarttime = self.time;
+        self.viewent_animtime = self.time;
+        self.hud.weaponseq = seq;
+        self.hud.weaponstarttime = self.time;
+    }
+
+    /// Edge IN_ATTACK по кадру: `buttons` — свежий `usercmd.buttons`
+    /// (интегратор берёт из usercmd после `dll_create_move`/инпута,
+    /// `prev_buttons` хранит прошлый кадр — стартовое значение 0).
+    ///
+    /// - press-edge (IN_ATTACK поднялся) + `hud.has_weapon()` + header задан:
+    ///   запомнить idle seq, сменить `weaponseq` на fire seq
+    ///   (`resolve_weapon_fire_seq`), `weaponstarttime=now`, поставить
+    ///   `EF_MUZZLEFLASH` в `viewent_effects` → `Attack`.
+    /// - зажато (IN_ATTACK держится): seq не трогаем (анимация играет) →
+    ///   `Hold`.
+    /// - release-edge (IN_ATTACK упал) при активном fire:
+    ///   `weaponseq := weapon_idle_seq` (latched прев-бленд как CL_WeaponAnim),
+    ///   `weaponstarttime=now`, снять attacking + muzzle-бит → `Release`.
+    /// - без оружия / мёртв / header=None / fire seq не нашёлся: no-op
+    ///   (`NoWeapon`/`NoFireSeq`), `prev_buttons` всё равно обновляется.
+    /// `header` — загруженная viewmodel (`LoadedViewModel.header` ИЛИ
+    /// синтетика тестов); при `None` attack не работает (резолвить не по чему).
+    pub fn weapon_attack_frame(
+        &mut self,
+        buttons: i32,
+        header: Option<&w3_b023::StudioHeader>,
+    ) -> WeaponAttackEvent {
+        let press_edge = buttons & IN_ATTACK != 0 && self.prev_buttons & IN_ATTACK == 0;
+        let release_edge = buttons & IN_ATTACK == 0 && self.prev_buttons & IN_ATTACK != 0;
+        self.prev_buttons = buttons;
+
+        if release_edge && self.weapon_attacking {
+            let idle = self.weapon_idle_seq;
+            self.viewent_effects &= !EF_MUZZLEFLASH;
+            self.weapon_attacking = false;
+            self.weapon_fire_seq = -1;
+            if idle != self.weaponseq {
+                self.weapon_anim_to(idle);
+            } else {
+                // уже на idle (header без shoot или внешний set_hud_weapon):
+                // время не сдвигаем — no-op, но событие release честное.
+                self.weaponstarttime = self.time;
+                self.hud.weaponstarttime = self.time;
+            }
+            return WeaponAttackEvent::Release { to_idle_seq: idle };
+        }
+
+        if buttons & IN_ATTACK != 0 {
+            if !press_edge {
+                return WeaponAttackEvent::Hold;
+            }
+            if !self.hud.has_weapon() {
+                self.weapon_attacking = false;
+                return WeaponAttackEvent::NoWeapon;
+            }
+            let Some(h) = header else { return WeaponAttackEvent::NoWeapon };
+            let Some(fire) = resolve_weapon_fire_seq(&self.hud.weapon_name, h) else {
+                return WeaponAttackEvent::NoFireSeq;
+            };
+            self.weapon_idle_seq = self.weaponseq;
+            self.weapon_fire_seq = fire;
+            self.weapon_attacking = true;
+            self.viewent_effects |= EF_MUZZLEFLASH;
+            self.weapon_anim_to(fire);
+            return WeaponAttackEvent::Attack { fire_seq: fire, idle_seq: self.weapon_idle_seq };
+        }
+
+        // IN_ATTACK не зажат: если attacking каким-то путём остался true
+        // (внешний set_hud_weapon сменил оружие посреди зажатия) — честно
+        // сбросить, seq не трогаем (уже чужой idle/fire).
+        if self.weapon_attacking {
+            self.weapon_attacking = false;
+            self.viewent_effects &= !EF_MUZZLEFLASH;
+            self.weapon_fire_seq = -1;
+        }
+        WeaponAttackEvent::Idle
+    }
+
+    /// Гашение muzzle-бита после показа ELIGHT/спрайта (C: CL_AddEntity
+    /// сам сбрасывает EF_MUZZLEFLASH у viewent после аллока ELIGHT).
+    pub fn clear_muzzleflash(&mut self) { self.viewent_effects &= !EF_MUZZLEFLASH; }
+    /// Хендофф-бит muzzle flash текущего кадра (0 или EF_MUZZLEFLASH).
+    pub fn viewent_effects(&self) -> i32 { self.viewent_effects }
+    /// Fire-seq текущего оружия уже резолвнут (для интегратора/UI).
+    pub fn weapon_fire_seq(&self) -> i32 { self.weapon_fire_seq }
+    /// true, пока зажат огонь и играет fire-анимация.
+    pub fn weapon_attacking(&self) -> bool { self.weapon_attacking }
+
     // ---------- viewmodel setup (V_SetupRefDef + R_DrawViewModel гейты) ----------
 
     /// `pfnGetViewModel`-составной аналог: встроенный слот viewmodel.
@@ -2398,6 +2617,7 @@ impl ClGame {
             prevsequence: self.viewent_prevsequence,
             prevanimtime: self.viewent_prevanimtime,
             sequencetime: self.viewent_sequencetime,
+            effects: self.viewent_effects,
             framerate: 1.0,
             scale: 1.0,
             renderamt: 255,
