@@ -6,7 +6,7 @@ Rust rewrite of [FWGS Xash3D](https://github.com/FWGS/xash3d) (the GoldSrc-compa
 
 > **Status: experimental port, not a playable game yet.** The Rust engine renders BSP world geometry with real textures, lightmaps and skybox, player physics (walk/gravity/jump) and studio models. Server spawn, both live CS DLL handshakes (server + client) and live player movement are now wired — see "What works / does not" below.
 
-> **A note from the human (heratxd):** I, the great supervisor, mostly supervised and ate Burger King while the agent did the work. Also: do not leave an agent alone on a task like this for too long — given enough time, the agents turn into cats. It starts with "мяу" and never really stops.
+> **A note from the human (heratxd):** I, the great supervisor, mostly supervised the agent's slave subagents and ate Burger King while they did the work. Also: do not leave an agent alone on a task like this for too long — given enough time, the agents turn into cats. It starts with "мяу" and never really stops.
 
 ## Layout
 
