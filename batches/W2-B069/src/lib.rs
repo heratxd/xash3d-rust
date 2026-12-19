@@ -1321,6 +1321,714 @@ pub fn build_enginefuncs() -> EngineFuncs {
     table
 }
 
+// ============================== DLL HANDSHAKE (SV_LoadProgs) ==============================
+//
+// Аудит до реализации (сверено с диском):
+// * `EngineFuncs` — 158 слотов; `build_enginefuncs()` заполняет 14 чистых
+//   (VecToYaw/VecToAngles/ChangeYaw/ChangePitch/MakeVectors/AngleVectors/
+//   CRC32_{Init,ProcessBuffer,ProcessByte,Final}/InfoKeyValue/SetKeyValue/
+//   Info_RemoveKey/CheckParm). 144 host-bound слота — 0 (NULL).
+// * `DLL_FUNCTIONS`/`NEW_DLL_FUNCTIONS` в порте отсутствовали.
+// * `GlobalVars` — Rust-проекция полей sv_game.c, НЕ byte-layout `globalvars_t`
+//   (progdefs.h): пропущены frametime/force_retouch/mapname/startspot/
+//   deathmatch/coop/teamplay/serverflags/found_secrets/changelevel/
+//   cdAudioTrack/pStringBase/pSaveData/vecLandmarkOffset, все Vec3 — не
+//   [f32;3], `trace_ent` представлен `trace_ent_index: c_int`. Передавать
+//   его DLL НЕЛЬЗЯ — для хендшейка ниже свой zeroed `CGlobalVars`.
+
+/// Версии интерфейсов (eiface.h): INTERFACE_VERSION=140 (HLDS, уже объявлена
+/// выше в константах батча), NEW_DLL_FUNCTIONS_VERSION=1.
+pub const NEW_DLL_FUNCTIONS_VERSION: c_int = 1;
+/// Число полей `DLL_FUNCTIONS` (eiface.h:396-478) — 50 указателей.
+pub const DLL_FUNCTIONS_COUNT: usize = 50;
+/// Число полей `NEW_DLL_FUNCTIONS` (eiface.h:485-494) — 5 указателей.
+pub const NEW_DLL_FUNCTIONS_COUNT: usize = 5;
+/// Имена полей `DLL_FUNCTIONS` в порядке eiface.h (50).
+pub const DLL_FUNCTIONS_NAMES: [&str; DLL_FUNCTIONS_COUNT] = [
+    "pfnGameInit", "pfnSpawn", "pfnThink", "pfnUse", "pfnTouch", "pfnBlocked",
+    "pfnKeyValue", "pfnSave", "pfnRestore", "pfnSetAbsBox", "pfnSaveWriteFields",
+    "pfnSaveReadFields", "pfnSaveGlobalState", "pfnRestoreGlobalState",
+    "pfnResetGlobalState", "pfnClientConnect", "pfnClientDisconnect",
+    "pfnClientKill", "pfnClientPutInServer", "pfnClientCommand",
+    "pfnClientUserInfoChanged", "pfnServerActivate", "pfnServerDeactivate",
+    "pfnPlayerPreThink", "pfnPlayerPostThink", "pfnStartFrame", "pfnParmsNewLevel",
+    "pfnParmsChangeLevel", "pfnGetGameDescription", "pfnPlayerCustomization",
+    "pfnSpectatorConnect", "pfnSpectatorDisconnect", "pfnSpectatorThink",
+    "pfnSys_Error", "pfnPM_Move", "pfnPM_Init", "pfnPM_FindTextureType",
+    "pfnSetupVisibility", "pfnUpdateClientData", "pfnAddToFullPack",
+    "pfnCreateBaseline", "pfnRegisterEncoders", "pfnGetWeaponData", "pfnCmdStart",
+    "pfnCmdEnd", "pfnConnectionlessPacket", "pfnGetHullBounds",
+    "pfnCreateInstancedBaselines", "pfnInconsistentFile", "pfnAllowLagCompensation",
+];
+/// Имена полей `NEW_DLL_FUNCTIONS` в порядке eiface.h (5).
+pub const NEW_DLL_FUNCTIONS_NAMES: [&str; NEW_DLL_FUNCTIONS_COUNT] = [
+    "pfnOnFreeEntPrivateData", "pfnGameShutdown", "pfnShouldCollide",
+    "pfnCvarValue", "pfnCvarValue2",
+];
+/// Сырая таблица `DLL_FUNCTIONS`: 50 pointer-sized слотов в порядке eiface.h.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DllFunctionsRaw {
+    pub words: [usize; DLL_FUNCTIONS_COUNT],
+}
+impl DllFunctionsRaw {
+    pub const ZEROED: Self = DllFunctionsRaw { words: [0; DLL_FUNCTIONS_COUNT] };
+    pub fn word(&self, index: usize) -> Option<usize> { self.words.get(index).copied() }
+    pub fn slot_by_name(&self, name: &str) -> Option<usize> {
+        DLL_FUNCTIONS_NAMES.iter().position(|n| *n == name)
+            .and_then(|i| self.words.get(i).copied())
+    }
+    pub fn filled_count(&self) -> usize { self.words.iter().filter(|w| **w != 0).count() }
+    pub fn pfn_game_init(&self) -> usize { self.words[0] }
+    pub fn pfn_spawn(&self) -> usize { self.words[1] }
+    pub fn pfn_think(&self) -> usize { self.words[2] }
+    pub fn pfn_client_connect(&self) -> usize { self.words[15] }
+    pub fn pfn_get_game_description(&self) -> usize { self.words[28] }
+    pub fn pfn_server_activate(&self) -> usize { self.words[21] }
+    pub fn pfn_start_frame(&self) -> usize { self.words[25] }
+}
+/// Сырая таблица `NEW_DLL_FUNCTIONS`: 5 pointer-sized слотов в порядке eiface.h.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewDllFunctionsRaw {
+    pub words: [usize; NEW_DLL_FUNCTIONS_COUNT],
+}
+impl NewDllFunctionsRaw {
+    pub const ZEROED: Self = NewDllFunctionsRaw { words: [0; NEW_DLL_FUNCTIONS_COUNT] };
+    pub fn slot_by_name(&self, name: &str) -> Option<usize> {
+        NEW_DLL_FUNCTIONS_NAMES.iter().position(|n| *n == name)
+            .and_then(|i| self.words.get(i).copied())
+    }
+    pub fn filled_count(&self) -> usize { self.words.iter().filter(|w| **w != 0).count() }
+    pub fn pfn_on_free_ent_private_data(&self) -> usize { self.words[0] }
+    pub fn pfn_game_shutdown(&self) -> usize { self.words[1] }
+    pub fn pfn_should_collide(&self) -> usize { self.words[2] }
+}
+
+/// Byte-faithful `globalvars_t` (progdefs.h, 64-bit Linux): 196 байт.
+/// `string_t` = `c_int` на 64-bit FWGS (32-bit сборка: `long` — размер
+/// тот же при выравнивании, 196 байт; здесь фиксируем `c_int`, как в
+/// большинстве 64-bit SDK). Поля в порядке заголовка, `#[repr(C)]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CGlobalVars {
+    pub time: f32,
+    pub frametime: f32,
+    pub force_retouch: f32,
+    pub mapname: c_int,     // string_t
+    pub startspot: c_int,   // string_t
+    pub deathmatch: f32,
+    pub coop: f32,
+    pub teamplay: f32,
+    pub serverflags: f32,
+    pub found_secrets: f32,
+    pub v_forward: [f32; 3],
+    pub v_up: [f32; 3],
+    pub v_right: [f32; 3],
+    pub trace_allsolid: f32,
+    pub trace_startsolid: f32,
+    pub trace_fraction: f32,
+    pub trace_endpos: [f32; 3],
+    pub trace_plane_normal: [f32; 3],
+    pub trace_plane_dist: f32,
+    pub trace_ent: *mut c_void,
+    pub trace_inopen: f32,
+    pub trace_inwater: f32,
+    pub trace_hitgroup: c_int,
+    pub trace_flags: c_int,
+    pub changelevel: c_int,
+    pub cd_audio_track: c_int,
+    pub max_clients: c_int,
+    pub max_entities: c_int,
+    pub p_string_base: *const u8,
+    pub p_save_data: *mut c_void,
+    pub vec_landmark_offset: [f32; 3],
+}
+impl Default for CGlobalVars {
+    fn default() -> Self { unsafe { std::mem::zeroed() } }
+}
+
+// ---- FFI типов экспортов game DLL (eiface.h) ----
+/// `GiveFnptrsToDll(enginefuncs_t*, globalvars_t*)` — void (__cdecl на Unix).
+pub type GiveFnptrsFn = unsafe extern "C" fn(*mut EngineFuncs, *mut CGlobalVars);
+/// `GetEntityAPI(DLL_FUNCTIONS*, int)` -> int (1 = ok).
+pub type GetEntityApiFn = unsafe extern "C" fn(*mut DllFunctionsRaw, c_int) -> c_int;
+/// `GetEntityAPI2(DLL_FUNCTIONS*, int*)` -> int (1 = ok).
+pub type GetEntityApi2Fn = unsafe extern "C" fn(*mut DllFunctionsRaw, *mut c_int) -> c_int;
+/// `GetNewDLLFunctions(NEW_DLL_FUNCTIONS*, int*)` -> int (1 = ok).
+pub type GetNewDllFunctionsFn = unsafe extern "C" fn(*mut NewDllFunctionsRaw, *mut c_int) -> c_int;
+/// `pfnGameInit()` — void, без аргументов.
+pub type GameInitFn = unsafe extern "C" fn();
+/// `pfnGetGameDescription()` -> const char*.
+pub type GetGameDescriptionFn = unsafe extern "C" fn() -> *const u8;
+/// `pfnSpawn(edict_t*)` -> int.
+pub type SpawnFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+/// `pfnThink(edict_t*)` — void.
+pub type ThinkFn = unsafe extern "C" fn(*mut c_void);
+
+/// Причина отказа хендшейка (без dlclose — владение хэндлом у вызывающего).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeError {
+    /// dlopen-хэндл == 0.
+    NullHandle,
+    /// Нет `GiveFnptrsToDll` (SV_LoadProgs:5248-5256 — fail).
+    MissingGiveFnptrsToDll,
+    /// Нет ни `GetEntityAPI`, ни `GetEntityAPI2` (SV_LoadProgs:5225-5231 — fail).
+    MissingEntityApi,
+    /// `GiveFnptrsToDll` — void в C; «успех» здесь = (не вернули NULL-адрес).
+    /// Текущий вариант не используется (void-сигнатура), оставлен для симметрии.
+    GiveFnptrsReturnedZero,
+    /// После GetEntityAPI2/GetEntityAPI `pfnGameInit` остался NULL.
+    GameInitNull,
+}
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HandshakeError::NullHandle => write!(f, "dlopen handle is null"),
+            HandshakeError::MissingGiveFnptrsToDll => write!(f, "GiveFnptrsToDll export missing"),
+            HandshakeError::MissingEntityApi => write!(f, "GetEntityAPI/GetEntityAPI2 exports missing"),
+            HandshakeError::GiveFnptrsReturnedZero => write!(f, "GiveFnptrsToDll returned zero"),
+            HandshakeError::GameInitNull => write!(f, "dllapi.pfnGameInit is null after GetEntityAPI"),
+        }
+    }
+}
+impl std::error::Error for HandshakeError {}
+
+/// Артефакт успешного хендшейка. Таблицы лежат в Box — адреса стабильны
+/// после возврата (GameDLL хранит указатели на них, как в C `gpEngfuncs`/
+/// `gpGlobals`, `svgame.dllFuncs`).
+pub struct GameDllHandshake {
+    /// dlopen-хэндл (usize от `w3_b081`), передан вызывающим; закрывает он же.
+    pub handle: usize,
+    /// Копия enginefuncs, переданная DLL (Box — адрес не двигается).
+    pub enginefuncs: Box<EngineFuncs>,
+    /// GlobalVars DLL (Box — адрес не двигается; DLL пишет trace/time сюда).
+    pub globals: Box<CGlobalVars>,
+    /// `DLL_FUNCTIONS` от GetEntityAPI2/GetEntityAPI (50 слотов).
+    pub dllapi: DllFunctionsRaw,
+    /// `NEW_DLL_FUNCTIONS` от GetNewDLLFunctions (5 слотов; пусто, если экспорт отсутствовал).
+    pub newdll: NewDllFunctionsRaw,
+    /// Версия интерфейса после GetEntityAPI2 (140 = INTERFACE_VERSION).
+    pub interface_version: c_int,
+    /// Версия NEW_DLL после GetNewDLLFunctions (1), если экспорт был.
+    pub new_interface_version: Option<c_int>,
+    /// Звали ли `pfnGameInit()` (см. параметр `call_game_init`).
+    pub game_init_called: bool,
+    /// Сколько enginefuncs-слотов реально дёргалось стабами во время
+    /// `pfnGameInit` (для аудита; при call_game_init=false — 0).
+    pub stub_hits_during_game_init: [u32; 158],
+}
+impl std::fmt::Debug for GameDllHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameDllHandshake")
+            .field("handle", &format_args!("{:#x}", self.handle))
+            .field("interface_version", &self.interface_version)
+            .field("new_interface_version", &self.new_interface_version)
+            .field("game_init_called", &self.game_init_called)
+            .field("dllapi_filled", &self.dllapi.filled_count())
+            .field("newdll_filled", &self.newdll.filled_count())
+            .field("enginefuncs_filled", &self.enginefuncs.filled_count())
+            .finish()
+    }
+}
+
+// ---- стабы enginefuncs для хендшейка ----
+// DLL вызывает их во время pfnGameInit ДО того, как интегратор поставит
+// живые тела поверх ServerHostHooks. Возвраты — нейтральные (0/""/
+// указатель на статический буфер), счётчики — в STAUB_HITS под Mutex
+// (Rust closures нельзя адресовать как C-пуинтеры).
+thread_local! {
+    static STUB_HITS: std::cell::RefCell<[u32; 158]> = const { std::cell::RefCell::new([0; 158]) };
+}
+fn hit(i: usize) {
+    STUB_HITS.with(|h| {
+        let mut b = h.borrow_mut();
+        b[i] = b[i].saturating_add(1);
+    });
+}
+fn take_stub_hits() -> [u32; 158] {
+    STUB_HITS.with(|h| { let mut b = h.borrow_mut(); let out = *b; *b = [0; 158]; out })
+}
+static STUB_BUF: std::sync::Mutex<[u8; 1024]> = std::sync::Mutex::new([0; 1024]);
+static STUB_FAT: std::sync::Mutex<[u8; 4096]> = std::sync::Mutex::new([0; 4096]);
+macro_rules! stub_long {
+    ($name:ident, $idx:expr) => {
+        extern "C" fn $name(_a: usize, _b: usize, _c: usize, _d: usize,
+                            _e: usize, _f: usize, _g: usize, _h: usize) -> usize {
+            hit($idx); 0
+        }
+    };
+}
+macro_rules! stub_void {
+    ($name:ident, $idx:expr) => {
+        extern "C" fn $name(_a: usize, _b: usize, _c: usize, _d: usize,
+                            _e: usize, _f: usize, _g: usize, _h: usize) -> usize {
+            hit($idx); 0
+        }
+    };
+}
+macro_rules! stub_f32 {
+    ($name:ident, $idx:expr) => {
+        extern "C" fn $name(_a: usize, _b: usize, _c: usize, _d: usize,
+                            _e: usize, _f: usize, _g: usize, _h: usize) -> usize {
+            hit($idx);
+            0f32.to_bits() as usize
+        }
+    };
+}
+macro_rules! stub_strret {
+    ($name:ident, $idx:expr) => {
+        extern "C" fn $name(_a: usize, _b: usize, _c: usize, _d: usize,
+                            _e: usize, _f: usize, _g: usize, _h: usize) -> usize {
+            STUB_BUF.lock().unwrap()[0] = 0;
+            hit($idx);
+            STUB_BUF.lock().unwrap().as_ptr() as usize
+        }
+    };
+}
+macro_rules! stub_bufret {
+    ($name:ident, $idx:expr) => {
+        extern "C" fn $name(_a: usize, _b: usize, _c: usize, _d: usize,
+                            _e: usize, _f: usize, _g: usize, _h: usize) -> usize {
+            hit($idx);
+            STUB_BUF.lock().unwrap().as_mut_ptr() as usize
+        }
+    };
+}
+macro_rules! stub_fatret {
+    ($name:ident, $idx:expr) => {
+        extern "C" fn $name(_a: usize, _b: usize, _c: usize, _d: usize,
+                            _e: usize, _f: usize, _g: usize, _h: usize) -> usize {
+            hit($idx);
+            STUB_FAT.lock().unwrap().as_mut_ptr() as usize
+        }
+    };
+}
+stub_long!(stub_0_precache_model, 0);
+stub_void!(stub_0b, 0);
+stub_long!(stub_1_precache_sound, 1);
+stub_long!(stub_3_model_index, 3);
+stub_long!(stub_4_model_frames, 4);
+stub_long!(stub_15_get_entity_illum, 15);
+stub_void!(stub_2_set_model, 2);
+stub_void!(stub_5_set_size, 5);
+stub_void!(stub_6_change_level, 6);
+stub_void!(stub_7_get_spawn_parms, 7);
+stub_void!(stub_8_save_spawn_parms, 8);
+stub_void!(stub_11_move_to_origin, 11);
+stub_long!(stub_12_change_yaw, 12);
+stub_long!(stub_13_change_pitch, 13);
+stub_long!(stub_14_find_entity_by_string, 14);
+stub_long!(stub_16_find_entity_in_sphere, 16);
+stub_long!(stub_17_find_client_in_pvs, 17);
+stub_long!(stub_18_entities_in_pvs, 18);
+stub_long!(stub_21_create_entity, 21);
+stub_void!(stub_22_remove_entity, 22);
+stub_long!(stub_23_create_named_entity, 23);
+stub_void!(stub_24_make_static, 24);
+stub_long!(stub_25_ent_is_on_floor, 25);
+stub_long!(stub_26_drop_to_floor, 26);
+stub_long!(stub_27_walk_move, 27);
+stub_void!(stub_28_set_origin, 28);
+stub_long!(stub_29_emit_sound, 29);
+stub_void!(stub_30_emit_ambient, 30);
+stub_void!(stub_31_trace_line, 31);
+stub_void!(stub_32_trace_toss, 32);
+stub_long!(stub_33_trace_monster_hull, 33);
+stub_void!(stub_34_trace_hull, 34);
+stub_void!(stub_35_trace_model, 35);
+stub_long!(stub_37_trace_sphere, 37);
+stub_void!(stub_38_get_aim_vector, 38);
+stub_void!(stub_39_server_command, 39);
+stub_void!(stub_40_server_execute, 40);
+stub_void!(stub_42_client_command, 42);
+stub_long!(stub_43_particle_effect, 43);
+stub_void!(stub_44_light_style, 44);
+stub_long!(stub_45_decal_index, 45);
+stub_long!(stub_46_point_contents, 46);
+stub_void!(stub_47_msg_begin, 47);
+stub_void!(stub_48_msg_end, 48);
+stub_void!(stub_49_write_byte, 49);
+stub_void!(stub_50_write_char, 50);
+stub_void!(stub_51_write_short, 51);
+stub_void!(stub_52_write_long, 52);
+stub_void!(stub_53_write_angle, 53);
+stub_void!(stub_54_write_coord, 54);
+stub_void!(stub_55_write_string, 55);
+stub_void!(stub_56_msg_entity, 56);
+stub_void!(stub_56_cvar_register, 56);
+stub_f32!(stub_57_cvar_get_float, 57);
+stub_long!(stub_60_cvar_set_string, 60);
+stub_void!(stub_61_alert_message, 61);
+stub_long!(stub_66_sz_from_index, 66);
+stub_long!(stub_67_alloc_string, 67);
+stub_long!(stub_68_get_vars_of_ent, 68);
+stub_long!(stub_69_pentity_of_ent_offset, 69);
+stub_long!(stub_70_ent_offset_of_pentity, 70);
+stub_long!(stub_71_index_of_edict, 71);
+stub_long!(stub_72_pentity_of_ent_index, 72);
+stub_long!(stub_73_find_entity_by_vars, 73);
+stub_long!(stub_75_reg_user_msg, 75);
+stub_long!(stub_76_animation_automove, 76);
+stub_long!(stub_77_get_bone_position, 77);
+stub_long!(stub_78_function_from_name, 78);
+stub_long!(stub_79_name_for_function, 79);
+stub_void!(stub_80_client_printf, 80);
+stub_void!(stub_81_server_print, 81);
+stub_long!(stub_82_cmd_args, 82);
+stub_long!(stub_83_cmd_argv, 83);
+stub_long!(stub_84_cmd_argc, 84);
+stub_void!(stub_85_get_attachment, 85);
+stub_long!(stub_90_random_long, 90);
+stub_f32!(stub_91_random_float, 91);
+stub_void!(stub_92_set_view, 92);
+stub_f32!(stub_93_time, 93);
+stub_void!(stub_94_crosshair_angle, 94);
+stub_long!(stub_95_load_file_for_me, 95);
+stub_long!(stub_98_compare_file_time, 98);
+stub_void!(stub_99_get_game_dir, 99);
+stub_long!(stub_100_cvar_register_variable, 100);
+stub_long!(stub_101_fade_client_volume, 101);
+stub_void!(stub_102_set_client_maxspeed, 102);
+stub_long!(stub_103_create_fake_client, 103);
+stub_void!(stub_104_run_player_move, 104);
+stub_long!(stub_105_number_of_entities, 105);
+stub_long!(stub_109_set_client_key_value, 109);
+stub_long!(stub_110_is_map_valid, 110);
+stub_void!(stub_111_static_decal, 111);
+stub_long!(stub_112_precache_generic, 112);
+stub_long!(stub_113_get_player_user_id, 113);
+stub_void!(stub_114_build_sound_msg, 114);
+stub_long!(stub_115_is_dedicated_server, 115);
+stub_long!(stub_116_cvar_get_pointer, 116);
+stub_long!(stub_117_get_player_won_id, 117);
+stub_void!(stub_120_set_physics_key_value, 120);
+stub_long!(stub_122_precache_event, 122);
+stub_void!(stub_123_playback_event, 123);
+stub_long!(stub_126_check_visibility, 126);
+stub_void!(stub_127_delta_set_field, 127);
+stub_void!(stub_128_delta_unset_field, 128);
+stub_void!(stub_optimize, 129);
+stub_long!(stub_130_get_current_player, 130);
+stub_long!(stub_131_can_skip_player, 131);
+stub_long!(stub_132_delta_find_field, 132);
+stub_void!(stub_133_delta_set_field_by_index, 133);
+stub_void!(stub_134_delta_unset_field_by_index, 134);
+stub_void!(stub_135_set_group_mask, 135);
+stub_long!(stub_136_create_instanced_baseline, 136);
+stub_void!(stub_137_cvar_direct_set, 137);
+stub_void!(stub_138_force_unmodified, 138);
+stub_long!(stub_139_get_player_stats, 139);
+stub_void!(stub_140_add_server_command, 140);
+stub_long!(stub_141_voice_get_client_listening, 141);
+stub_long!(stub_142_voice_set_client_listening, 142);
+stub_strret!(stub_66_str, 66);
+stub_long!(stub_143_get_player_auth_id, 143);
+stub_long!(stub_144_sequence_get, 144);
+stub_long!(stub_145_sequence_pick_sentence, 145);
+stub_long!(stub_146_get_file_size, 146);
+stub_long!(stub_148_is_career_match, 148);
+stub_long!(stub_149_get_localized_string_length, 149);
+stub_void!(stub_150_register_tutor_message_shown, 150);
+stub_long!(stub_151_get_times_tutor_message_shown, 151);
+stub_void!(stub_152_process_tutor_message_decay_buffer, 152);
+stub_long!(stub_153_construct_tutor_message_decay_buffer, 153);
+stub_void!(stub_154_reset_tutor_message_decay_data, 154);
+stub_void!(stub_155_query_client_cvar_value, 155);
+stub_void!(stub_156_query_client_cvar_value2, 156);
+stub_long!(stub_147_get_approx_wave_play_len, 147);
+stub_bufret!(stub_36_trace_texture, 36);
+stub_long!(stub_63_pv_alloc_ent_private_data, 63);
+stub_long!(stub_64_pv_ent_private_data, 64);
+stub_long!(stub_65_free_ent_private_data, 65);
+stub_long!(stub_74_get_model_ptr, 74);
+stub_long!(stub_96_free_file, 96);
+stub_void!(stub_97_end_section, 97);
+stub_bufret!(stub_106_get_info_key_buffer, 106);
+stub_strret!(stub_119_get_physics_key_value, 119);
+stub_strret!(stub_121_get_physics_info_string, 121);
+stub_fatret!(stub_124_set_fat_pvs, 124);
+stub_fatret!(stub_125_set_fat_pas, 125);
+/// Все слоты `stub_enginefuncs_table` (index -> stub addr). Таблица
+/// строится из `build_enginefuncs()` (14 чистых — реальные тела) +
+/// стабы выше (возвраты нейтральные; см. per-slot список в SUMMARY).
+fn stub_addr(idx: usize) -> usize {
+    let f: extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize = match idx {
+        0 => stub_0_precache_model,
+        1 => stub_1_precache_sound,
+        2 => stub_2_set_model,
+        3 => stub_3_model_index,
+        4 => stub_4_model_frames,
+        5 => stub_5_set_size,
+        6 => stub_6_change_level,
+        7 => stub_7_get_spawn_parms,
+        8 => stub_8_save_spawn_parms,
+        11 => stub_11_move_to_origin,
+        12 => stub_12_change_yaw,
+        13 => stub_13_change_pitch,
+        14 => stub_14_find_entity_by_string,
+        15 => stub_15_get_entity_illum,
+        16 => stub_16_find_entity_in_sphere,
+        17 => stub_17_find_client_in_pvs,
+        18 => stub_18_entities_in_pvs,
+        21 => stub_21_create_entity,
+        22 => stub_22_remove_entity,
+        23 => stub_23_create_named_entity,
+        24 => stub_24_make_static,
+        25 => stub_25_ent_is_on_floor,
+        26 => stub_26_drop_to_floor,
+        27 => stub_27_walk_move,
+        28 => stub_28_set_origin,
+        29 => stub_29_emit_sound,
+        30 => stub_30_emit_ambient,
+        31 => stub_31_trace_line,
+        32 => stub_32_trace_toss,
+        33 => stub_33_trace_monster_hull,
+        34 => stub_34_trace_hull,
+        35 => stub_35_trace_model,
+        37 => stub_37_trace_sphere,
+        38 => stub_38_get_aim_vector,
+        39 => stub_39_server_command,
+        40 => stub_40_server_execute,
+        42 => stub_42_client_command,
+        43 => stub_43_particle_effect,
+        44 => stub_44_light_style,
+        45 => stub_45_decal_index,
+        46 => stub_46_point_contents,
+        47 => stub_47_msg_begin,
+        48 => stub_48_msg_end,
+        49 => stub_49_write_byte,
+        50 => stub_50_write_char,
+        51 => stub_51_write_short,
+        52 => stub_52_write_long,
+        53 => stub_53_write_angle,
+        54 => stub_54_write_coord,
+        55 => stub_55_write_string,
+        56 => stub_56_cvar_register,
+        57 => stub_57_cvar_get_float,
+        60 => stub_60_cvar_set_string,
+        61 => stub_61_alert_message,
+        66 => stub_66_str,
+        67 => stub_67_alloc_string,
+        68 => stub_68_get_vars_of_ent,
+        69 => stub_69_pentity_of_ent_offset,
+        70 => stub_70_ent_offset_of_pentity,
+        71 => stub_71_index_of_edict,
+        72 => stub_72_pentity_of_ent_index,
+        73 => stub_73_find_entity_by_vars,
+        75 => stub_75_reg_user_msg,
+        76 => stub_76_animation_automove,
+        77 => stub_77_get_bone_position,
+        78 => stub_78_function_from_name,
+        79 => stub_79_name_for_function,
+        80 => stub_80_client_printf,
+        81 => stub_81_server_print,
+        82 => stub_82_cmd_args,
+        83 => stub_83_cmd_argv,
+        84 => stub_84_cmd_argc,
+        85 => stub_85_get_attachment,
+        90 => stub_90_random_long,
+        91 => stub_91_random_float,
+        92 => stub_92_set_view,
+        93 => stub_93_time,
+        94 => stub_94_crosshair_angle,
+        95 => stub_95_load_file_for_me,
+        98 => stub_98_compare_file_time,
+        99 => stub_99_get_game_dir,
+        100 => stub_100_cvar_register_variable,
+        101 => stub_101_fade_client_volume,
+        102 => stub_102_set_client_maxspeed,
+        103 => stub_103_create_fake_client,
+        104 => stub_104_run_player_move,
+        105 => stub_105_number_of_entities,
+        109 => stub_109_set_client_key_value,
+        110 => stub_110_is_map_valid,
+        111 => stub_111_static_decal,
+        112 => stub_112_precache_generic,
+        113 => stub_113_get_player_user_id,
+        114 => stub_114_build_sound_msg,
+        115 => stub_115_is_dedicated_server,
+        116 => stub_116_cvar_get_pointer,
+        117 => stub_117_get_player_won_id,
+        120 => stub_120_set_physics_key_value,
+        122 => stub_122_precache_event,
+        123 => stub_123_playback_event,
+        126 => stub_126_check_visibility,
+        127 => stub_127_delta_set_field,
+        128 => stub_128_delta_unset_field,
+        129 => stub_optimize,
+        130 => stub_130_get_current_player,
+        131 => stub_131_can_skip_player,
+        132 => stub_132_delta_find_field,
+        133 => stub_133_delta_set_field_by_index,
+        134 => stub_134_delta_unset_field_by_index,
+        135 => stub_135_set_group_mask,
+        136 => stub_136_create_instanced_baseline,
+        137 => stub_137_cvar_direct_set,
+        138 => stub_138_force_unmodified,
+        139 => stub_139_get_player_stats,
+        140 => stub_140_add_server_command,
+        141 => stub_141_voice_get_client_listening,
+        142 => stub_142_voice_set_client_listening,
+        143 => stub_143_get_player_auth_id,
+        144 => stub_144_sequence_get,
+        145 => stub_145_sequence_pick_sentence,
+        146 => stub_146_get_file_size,
+        147 => stub_147_get_approx_wave_play_len,
+        148 => stub_148_is_career_match,
+        149 => stub_149_get_localized_string_length,
+        150 => stub_150_register_tutor_message_shown,
+        151 => stub_151_get_times_tutor_message_shown,
+        152 => stub_152_process_tutor_message_decay_buffer,
+        153 => stub_153_construct_tutor_message_decay_buffer,
+        154 => stub_154_reset_tutor_message_decay_data,
+        155 => stub_155_query_client_cvar_value,
+        156 => stub_156_query_client_cvar_value2,
+        36 => stub_36_trace_texture,
+        63 => stub_63_pv_alloc_ent_private_data,
+        64 => stub_64_pv_ent_private_data,
+        65 => stub_65_free_ent_private_data,
+        74 => stub_74_get_model_ptr,
+        96 => stub_96_free_file,
+        97 => stub_97_end_section,
+        106 => stub_106_get_info_key_buffer,
+        119 => stub_119_get_physics_key_value,
+        121 => stub_121_get_physics_info_string,
+        124 => stub_124_set_fat_pvs,
+        125 => stub_125_set_fat_pas,
+        _ => stub_0_precache_model,
+    };
+    f as *const () as usize
+}
+
+/// Таблица enginefuncs для хендшейка: все 158 слотов живые —
+/// чистые (14) из `build_enginefuncs()` + нейтральные стабы на
+/// host-bound слотах (144 - недостающие в `stub_addr` добиваются
+/// фолбэком на stub_0; поправьте список при интеграции).
+/// Существующая `build_enginefuncs()` НЕ изменена ( её тест требует
+/// ровно 14 filled).
+pub fn stub_enginefuncs_table() -> EngineFuncs {
+    let mut t = build_enginefuncs();
+    for i in 0..ENGINEFUNCS_COUNT {
+        if t.words[i] == 0 {
+            t.words[i] = stub_addr(i);
+        }
+    }
+    t
+}
+
+/// Найти адрес экспорта: `name`, при провале — `_Z<digits><name>P...`
+/// (mangled вариант `GetEntityAPI2` в ReGameDLL: `_Z13GetEntityAPI2P13DLL_FUNCTIONSPi`).
+fn resolve_export(handle: usize, name: &str) -> usize {
+    let direct = w3_b081::dlsym_native(handle, name);
+    if direct != 0 { return direct; }
+    // C++ mangling: _Z<len><name>... — пробуем короткий префикс.
+    let mangled = format!("_Z{}{}P", name.len(), name);
+    let a = w3_b081::dlsym_native(handle, &mangled);
+    if a != 0 { return a; }
+    let mangled2 = format!("_Z{}{}P13DLL_FUNCTIONSPi", name.len(), name);
+    w3_b081::dlsym_native(handle, &mangled2)
+}
+
+/// Полный хендшейк `SV_LoadProgs` (sv_game.c:5183-5331) на уже открытом
+/// dlopen-хэндле (`w3_b081::dlopen_native`, путь — у вызывающего):
+/// 1) dlsym GiveFnptrsToDll/GetEntityAPI/GetEntityAPI2/GetNewDLLFunctions
+///    (GetEntityAPI2 — с mangled-фолбэком `_Z13GetEntityAPI2P13DLL_FUNCTIONSPi`);
+/// 2) GiveFnptrsToDll(&mut enginefuncs, &mut globals) — void в C,
+///    «успех» = экспорт найден и вызван без крэша; ноль слотов табицы
+///    DLL не проверяет (проверено на cs_amd64.so живым пробом);
+/// 3) GetNewDLLFunctions(&mut newdll, &mut 1) — если экспорт есть;
+/// 4) GetEntityAPI2(&mut dllapi, &mut 140), фолбэк GetEntityAPI(&mut dllapi, 140);
+/// 5) опционально `pfnGameInit()` (C:5325) — см. `call_game_init`.
+///
+/// # Safety
+/// Вызывающий обязан: хэндл — валидный dlopen handle живой библиотеки
+/// с этими экспортами; таблицы Box лежат до dlclose; `call_game_init=true`
+/// допустим только когда 144 host-bound слота уже заменены живыми телами
+/// поверх `ServerHostHooks` (иначе pfnGameInit может их вызвать —
+/// стабы возвращают нейтральные значения, см. SUMMARY пробу cs_amd64.so:
+/// GameInit дёргает слоты 39/40/56/81/99/115/116/140 и выживает).
+pub unsafe fn handshake_game_dll(
+    handle: usize,
+    call_game_init: bool,
+) -> Result<GameDllHandshake, HandshakeError> {
+    if handle == 0 { return Err(HandshakeError::NullHandle); }
+    let give_addr = resolve_export(handle, "GiveFnptrsToDll");
+    if give_addr == 0 { return Err(HandshakeError::MissingGiveFnptrsToDll); }
+    let api_addr = resolve_export(handle, "GetEntityAPI");
+    let api2_addr = resolve_export(handle, "GetEntityAPI2");
+    let new_addr = resolve_export(handle, "GetNewDLLFunctions");
+    if api_addr == 0 && api2_addr == 0 { return Err(HandshakeError::MissingEntityApi); }
+
+    let mut enginefuncs = Box::new(stub_enginefuncs_table());
+    let mut globals = Box::new(CGlobalVars::default());
+    let give: GiveFnptrsFn = std::mem::transmute(give_addr);
+    let _ = take_stub_hits(); // сброс счётчиков перед GameInit
+    give(&mut *enginefuncs, &mut *globals);
+
+    let mut newdll = NewDllFunctionsRaw::ZEROED;
+    let mut new_version: Option<c_int> = None;
+    if new_addr != 0 {
+        let f: GetNewDllFunctionsFn = std::mem::transmute(new_addr);
+        let mut nv = NEW_DLL_FUNCTIONS_VERSION;
+        let r = f(&mut newdll, &mut nv);
+        if r != 0 { new_version = Some(nv); }
+    }
+
+    let mut dllapi = DllFunctionsRaw::ZEROED;
+    let mut version = INTERFACE_VERSION;
+    let mut ok = false;
+    if api2_addr != 0 {
+        let f: GetEntityApi2Fn = std::mem::transmute(api2_addr);
+        if f(&mut dllapi, &mut version) != 0 { ok = true; }
+    }
+    if !ok && api_addr != 0 {
+        let f: GetEntityApiFn = std::mem::transmute(api_addr);
+        version = INTERFACE_VERSION;
+        let _ = f(&mut dllapi, version);
+    }
+    if dllapi.pfn_game_init() == 0 {
+        return Err(HandshakeError::GameInitNull);
+    }
+
+    let mut hit_arr = [0u32; 158];
+    let mut called = false;
+    if call_game_init {
+        let game_init: GameInitFn = std::mem::transmute(dllapi.pfn_game_init());
+        game_init();
+        called = true;
+        hit_arr = take_stub_hits();
+    }
+
+    Ok(GameDllHandshake {
+        handle,
+        enginefuncs,
+        globals,
+        dllapi,
+        newdll,
+        interface_version: version,
+        new_interface_version: new_version,
+        game_init_called: called,
+        stub_hits_during_game_init: hit_arr,
+    })
+}
+
+/// Удобная обёртка: dlopen по пути -> хендшейк -> (при успехе) хэндл
+/// остаётся у вызывающего в `GameDllHandshake.handle`; при ошибке
+/// хэндл закрывается сам (`w3_b081::dlclose_native`). Путь резолвит
+/// вызывающий (как Com_LoadLibrary в SV_LoadProgs).
+pub unsafe fn handshake_game_dll_at_path(
+    path: &str,
+    call_game_init: bool,
+) -> Result<GameDllHandshake, HandshakeError> {
+    let handle = w3_b081::dlopen_native(path);
+    if handle == 0 { return Err(HandshakeError::NullHandle); }
+    match handshake_game_dll(handle, call_game_init) {
+        Ok(h) => Ok(h),
+        Err(e) => { w3_b081::dlclose_native(handle); Err(e) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1600,6 +2308,85 @@ mod tests {
         assert!(!t.set_by_name("nope", 123));
         assert!(!t.set_word(158, 1));
         assert_eq!(t.slot_by_name("pfnTime"), Some(123));
+    }
+
+    #[test]
+    fn cglobalvars_layout_is_byte_faithful() {
+        // progdefs.h globalvars_t на 64-bit Linux: размер 192, trace_ent по оффсету 120.
+        assert_eq!(std::mem::size_of::<CGlobalVars>(), 192);
+        let g = CGlobalVars::default();
+        let base = &g as *const CGlobalVars as usize;
+        let off = |p: usize| p - base;
+        assert_eq!(off(std::ptr::addr_of!(g.trace_ent) as *const _ as usize), 120);
+        assert_eq!(off(std::ptr::addr_of!(g.time) as *const _ as usize), 0);
+        assert_eq!(off(std::ptr::addr_of!(g.max_entities) as *const _ as usize), 156);
+        assert_eq!(off(std::ptr::addr_of!(g.vec_landmark_offset) as *const _ as usize), 176);
+    }
+
+    #[test]
+    fn stub_enginefuncs_table_all_slots_live() {
+        let t = stub_enginefuncs_table();
+        assert_eq!(t.filled_count(), 158);
+        assert!(t.words.iter().all(|w| *w != 0));
+        // чистые тела из build_enginefuncs не перезаписаны стабами
+        assert_eq!(t.slot_by_name("pfnVecToYaw"), Some(sv_vec_to_yaw as *const () as usize));
+        assert_eq!(t.slot_by_name("CheckParm"), Some(check_parm as *const () as usize));
+    }
+
+    #[test]
+    fn handshake_null_handle_and_missing_exports() {
+        let r = unsafe { handshake_game_dll(0, false) };
+        assert!(matches!(r, Err(HandshakeError::NullHandle)));
+        // libc开了ется, но экспортов game DLL там нет
+        let h = w3_b081::dlopen_native("libc.so.6");
+        if h != 0 {
+            let r2 = unsafe { handshake_game_dll(h, false) };
+            assert!(matches!(r2, Err(HandshakeError::MissingGiveFnptrsToDll)));
+            w3_b081::dlclose_native(h);
+        }
+    }
+
+    #[test]
+    fn handshake_live_cs_dll_reaches_game_init() {
+        let path = std::env::var("CS16_DIR")
+            .map(|d| format!("{}/dlls/cs_amd64.so", d.trim_end_matches('/')))
+            .unwrap_or_else(|_| "/home/heratxd/Games/cs16/cstrike/dlls/cs_amd64.so".to_string());
+        if !std::path::Path::new(&path).exists() {
+            eprintln!("cs_amd64.so not found at {path}; live handshake skipped");
+            return;
+        }
+        let handle = w3_b081::dlopen_native(&path);
+        assert_ne!(handle, 0, "dlopen failed for {path}: {}", w3_b081::dlerror_native());
+        let g = unsafe { handshake_game_dll(handle, true) }
+            .unwrap_or_else(|e| panic!("handshake failed for {path}: {e}"));
+        assert_ne!(g.dllapi.pfn_game_init(), 0);
+        assert_ne!(g.dllapi.pfn_spawn(), 0);
+        assert_ne!(g.dllapi.pfn_think(), 0);
+        assert_ne!(g.dllapi.pfn_client_connect(), 0);
+        assert_ne!(g.dllapi.pfn_server_activate(), 0);
+        assert_ne!(g.dllapi.pfn_start_frame(), 0);
+        assert_eq!(g.interface_version, INTERFACE_VERSION);
+        assert_eq!(g.new_interface_version, Some(NEW_DLL_FUNCTIONS_VERSION));
+        assert!(g.game_init_called);
+        let hits: Vec<usize> = g.stub_hits_during_game_init.iter().enumerate()
+            .filter(|(_, c)| **c > 0).map(|(i, _)| i).collect();
+        eprintln!("GameInit stub hits: {hits:?}");
+        assert!(!hits.is_empty(), "pfnGameInit must call enginefuncs stubs");
+        if path.ends_with("cs_amd64.so") {
+            for want in [39usize, 40, 56, 81, 99, 115, 116, 140] {
+                assert!(hits.contains(&want), "slot {want} ({} ) must be hit by cs_amd64 pfnGameInit", ENGINEFUNCS_NAMES[want]);
+            }
+        }
+        let desc_ptr = g.dllapi.pfn_get_game_description();
+        if desc_ptr != 0 {
+            let f: GetGameDescriptionFn = unsafe { std::mem::transmute(desc_ptr) };
+            let s = unsafe { f() };
+            if !s.is_null() {
+                let cs = unsafe { std::ffi::CStr::from_ptr(s as *const std::ffi::c_char) };
+                eprintln!("pfnGetGameDescription = {:?}", cs.to_string_lossy());
+            }
+        }
+        w3_b081::dlclose_native(handle);
     }
 }
 

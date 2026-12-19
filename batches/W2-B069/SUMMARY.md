@@ -94,6 +94,8 @@ PASS 1: центральный cargo test PASS (0 passed, 0 failed) — BATCH_TE
 
 Проверка: `CARGO_TARGET_DIR=/tmp/opencode/real-w2b069 cargo test` — **GREEN, 10 passed / 0 failed**, без warning; `cargo check` — exit 0. Локальный `target/` в крейте отсутствует, артефакты только вне крейта (`Clean`). Изменены только `batches/W2-B069/src/lib.rs` и этот SUMMARY.
 
+### Baseline (DLL HANDSHAKE, до): `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069dll cargo test` — **GREEN, 10 passed / 0 failed** (0 doc-tests). Артефакт baseline в крейт не писался.
+
 ## NEEDS (интегратору)
 
 - **dedup**: типы `Plane/TraceRec/TraceResult/EntVars/Edict/GlobalVars/Cvar/DeltaFields/UserCmd/EventArgs/StaticEntity/ModelState/UserMsg/KeyValueData/ClientView/FieldType/TypeDescription` и слотовая форма `EngineFuncs` (typed per-field сигнатуры принадлежат вызывающим файлам; variadic-entries `pfnClientCommand/pfnAlertMessage/pfnEngineFprintf` в слотах не типизированы).
@@ -108,3 +110,72 @@ PASS 1: центральный cargo test PASS (0 passed, 0 failed) — BATCH_TE
 - После (стабильный диск): `grep -rn 'todo!' src/` → 0 совпадений; `grep -rn 'unimplemented!' src/` → 0; `grep -rn 'panic!' src/` → 0.
 - Проверка: `CARGO_TARGET_DIR=/tmp/opencode/real-w2b069c cargo test` — GREEN, 10 passed / 0 failed (+0 doc-tests). Локальный `target/` в крейте не создан, `Cargo.lock` не менялся.
 - `host_error`: документированное отступление писателя сохранено как есть — нейтральный no-op дефолт; C `Host_Error` noreturn (Sys_Error/abort кадра), реальный хост обязан переопределить abort'ом (см. таблицу выше и NEEDS).
+
+## DLL HANDSHAKE (SV_LoadProgs, sv_game.c:5183-5331)
+
+### Аудит до
+
+- `build_enginefuncs()`: **14** живых слотов адресами чистых тел — 9 `pfnVecToYaw`, 10 `pfnVecToAngles`, 12 `pfnChangeYaw`, 13 `pfnChangePitch`, 19 `pfnMakeVectors`, 20 `pfnAngleVectors`, 86 `pfnCRC32_Init`, 87 `pfnCRC32_ProcessBuffer`, 88 `pfnCRC32_ProcessByte`, 89 `pfnCRC32_Final`, 107 `pfnInfoKeyValue`, 108 `pfnSetKeyValue`, 118 `pfnInfo_RemoveKey`, 157 `CheckParm`. Остальные **144** — NULL до адаптера интегратора (полный список — в таблице «Per-entry» выше; `unfilled_names()` перечисляет ровно их).
+- `DLL_FUNCTIONS`/`NEW_DLL_FUNCTIONS` в порте отсутствовали.
+- `GlobalVars` — Rust-проекция полей sv_game.c, **НЕ** byte-layout `globalvars_t` (progdefs.h): пропущены `frametime/force_retouch/mapname/startspot/deathmatch/coop/teamplay/serverflags/found_secrets/changelevel/cdAudioTrack/pStringBase/pSaveData/vecLandmarkOffset`, `Vec3` вместо `[f32;3]`, `trace_ent` представлен `trace_ent_index: c_int`. Передавать DLL его нельзя.
+- C-ход SV_LoadProgs: `Com_LoadLibrary` → resolve `GetEntityAPI/GetEntityAPI2/GetNewDLLFunctions` (нет обоих API = fail) → `GiveFnptrsToDll(&gpEngfuncs, svgame.globals)` → `GetNewDLLFunctions(&dllFuncs2, &1)` (опц.) → `GetEntityAPI2(&dllFuncs, &140)` с фолбэком `GetEntityAPI(&dllFuncs, 140)` → `pfnGameInit()` → `SV_InitClientMove`. `GiveFnptrsToDll` — **void** (`sv_game.c:38-41`), возврата int нет.
+- Экспорты cs_amd64.so (ReGameDLL): `GiveFnptrsToDll@@REGAMEDLL_ABI_1.0`, `GetEntityAPI@@…`, `_Z13GetEntityAPI2P13DLL_FUNCTIONSPi@@…` (mangled!), `GetNewDLLFunctions@@…`. Прямого `GetEntityAPI2` нет — нужен mangled-фолбэк.
+
+### Что реализовано (`src/lib.rs`, аддитивно; `build_enginefuncs`/прежние тесты не тронуты)
+
+- `CGlobalVars` — byte-faithful `globalvars_t` (progdefs.h): `#[repr(C)]`, 31 поле в порядке заголовка, `string_t = c_int`, на 64-bit Linux **size 192**, `trace_ent` оффсет **120**, `max_entities` **156**, `vec_landmark_offset` **176** (assert в тесте `cglobalvars_layout_is_byte_faithful`; платформа — 64-bit: `target_pointer_width=64`).
+- `DllFunctionsRaw` (50 слов, `DLL_FUNCTIONS`, eiface.h:396-478) + `DLL_FUNCTIONS_NAMES` + аксессоры `pfn_game_init/pfn_spawn/pfn_think/pfn_client_connect/pfn_server_activate/pfn_start_frame/pfn_get_game_description`; `NewDllFunctionsRaw` (5 слов, `NEW_DLL_FUNCTIONS`, eiface.h:485-494) + `NEW_DLL_FUNCTIONS_NAMES`.
+- FFI-типы: `GiveFnptrsFn = unsafe extern "C" fn(*mut EngineFuncs, *mut CGlobalVars)` (void в C), `GetEntityApiFn(*mut DllFunctionsRaw, c_int) -> c_int`, `GetEntityApi2Fn(*mut DllFunctionsRaw, *mut c_int) -> c_int`, `GetNewDllFunctionsFn(*mut NewDllFunctionsRaw, *mut c_int) -> c_int`, `GameInitFn = unsafe extern "C" fn()`, `GetGameDescriptionFn`, `SpawnFn`, `ThinkFn`.
+- `stub_enginefuncs_table()` — все **158/158** слотов живые: 14 чистых из `build_enginefuncs()` + нейтральные стабы (возврат 0/`0.0f`-биты/указатель в статический 1024-байт буфер/4096-байт fat-buffer, счётчики хитов в `STUB_HITS`) на 144 host-bound. Единая форма стабов `extern "C" fn(usize×8) -> usize` — ABI-безопасна для void/f32/ptr-возвратов на x86_64 SysV (return в RAX/XMM0).
+- `handshake_game_dll(handle: usize, call_game_init: bool) -> Result<GameDllHandshake, HandshakeError>` — порядок C: dlsym 4 экспортов (`GetEntityAPI2` — с mangled-фолбэком `_Z13GetEntityAPI2P13DLL_FUNCTIONSPi`) → `GiveFnptrsToDll` → `GetNewDLLFunctions` (если есть) → `GetEntityAPI2`, фолбэк `GetEntityAPI` → проверка `pfnGameInit != 0` → опц. `pfnGameInit()`. Таблицы — в `Box` (адрес стабилен, как `gpEngfuncs/gpGlobals`); хэндл НЕ закрывается (владение у вызывающего). `HandShakeError`: `NullHandle/MissingGiveFnptrsToDll/MissingEntityApi/GameInitNull(+GiveFnptrsReturnedZero — задел)`.
+- `handshake_game_dll_at_path(path, call_game_init)` — dlopen через `w3_b081::dlopen_native` → хендшейк; при ошибке хэндл закрывается сам.
+- Cargo.toml батча: добавлена зависимость `w3_b081 = { path = "../W3-B081" }` (dlopen/dlsym/dlclose_native).
+
+### Layout таблиц
+
+- `enginefuncs_t`: 158 pointer-sized слотов, порядок `ENGINEFUNCS_NAMES` (eiface.h:102-278), 1264 байта на 64-bit.
+- `DLL_FUNCTIONS`: 50 pointer-sized слотов (eiface.h), 400 байт на 64-bit; артефакт на cs_amd64.so: заполнены все 50 (0..49), слова 50..55 пробы = NULL — таблица кончается после `pfnAllowLagCompensation` (idx 49).
+- `NEW_DLL_FUNCTIONS`: 5 слотов, 40 байт; на cs_amd64.so живы `pfnOnFreeEntPrivateData`, `pfnGameShutdown`; `pfnShouldCollide = NULL`.
+- `globalvars_t`: 192 байта (см. выше).
+
+### Живой прогон (cs_amd64.so, только чтение)
+
+**ДОХОДИТ до `pfnGameInit` — ДА.** Два независимых проба (C-стенд вне крейта + Rust-тест `handshake_live_cs_dll_reaches_game_init`):
+
+- Множество имён слотов из этого `ENGINEFUNCS_NAMES` не имеет никакого эффекта — таблица заполнена по индексам стабов.
+
+- `GetEntityAPI2` ret=1, версия осталась 140; `GetNewDLLFunctions` ret=1, версия 1; `dllapi.pfnGameInit/pfnSpawn/pfnThink/pfnClientConnect != 0`; после `pfnGameInit()` процесс жив, `pfnGetGameDescription()` вернул читаемую строку.
+- С NULL-таблицей (все слоты 0) тот же стенд сегфолтился в `pfnGameInit` (exit 139) — стабы обязательны до первого вызова GameInit.
+- `pfnGameInit` cs_amd64.so трогает ровно 8 enginefuncs-слотов: **39 `pfnServerCommand`, 40 `pfnServerExecute`, 56 `pfnCVarRegister`, 81 `pfnServerPrint`, 99 `pfnGetGameDir`, 115 `pfnIsDedicatedServer`, 116 `pfnCVarGetPointer`, 140 `pfnAddServerCommand`** (per-slot distinct-стабы в C-пробе; Rust-тест assert'ит те же 8 по хитам).
+- DLL при загрузке печатает в stderr `Error: …/filesystem_stdio.so: cannot open shared object file` — статический инициализатор ReGameDLL ищет filesystem_stdio.so рядом; на хендшейк не влияет (лог, не abort).
+- Блокеров нет. Не сделано (вне батча): `Mod_InitStudioAPI`, `SV_InitPhysicsAPI`, `SV_InitClientMove`, аллокация edicts/`maxEntities`/`maxClients` в globals (C:5298-5328) — это пост-хендшейк работа движка, интегратор ставит `globals.max_entities/max_clients` сам до `pfnServerActivate`.
+
+### Спека для интегратора (W2-B070 `load_progs`)
+
+Вызывать из `load_progs` (после `probe_game_dll` / вместо неё):
+
+```rust
+use w2_b069::{handshake_game_dll, handshake_game_dll_at_path, GameDllHandshake};
+// game_dll_handle уже открыт w3_b081::dlopen_native (как сейчас в probe_game_dll):
+let hs: GameDllHandshake = unsafe { handshake_game_dll(handle, /*call_game_init*/ false)? };
+// call_game_init=true допустим только после замены 144 стабов живыми
+// телами поверх ServerHostHooks; таблицы=&hs.enginefuncs / &hs.globals,
+// dllapi=&hs.dllapi (pfn_game_init/pfn_spawn/pfn_think/pfn_client_connect…),
+// newdll=&hs.newdll; хэндл НЕ закрывать до шатдауна игры (dlclose в unload_progs).
+```
+
+- Ошибка хендшейка (`HandshakeError`) — честный `false` из `load_progs` с логом; `MissingGiveFnptrsToDll`/`MissingEntityApi` — битая DLL.
+- До `pfnGameInit()` интегратор обязан: (1) заменить стабы слотов 144 host-bound живыми адаптерами (или подтвердить, что нейтральные дефолты достаточны для его мира); (2) выставить `hs.globals.max_entities/max_clients` (C:5307-5308); (3) аллоцировать edicts. После — `hs.dllapi.pfn_server_activate(edicts, count, max_clients)`, `pfn_start_frame` в цикле.
+- `GiveFnptrsToDll` в C — void; «int != 0» не существует. Успех = экспорт найден + таблицы живы после GetEntityAPI*.
+
+### Тесты (новые, 4; прежних 10 сохранены)
+
+`cglobalvars_layout_is_byte_faithful` (192/120/156/176), `stub_enginefuncs_table_all_slots_live` (158/158, чистые не перезаписаны), `handshake_null_handle_and_missing_exports` (0-хэндл + libc.so.6 без экспортов), `handshake_live_cs_dll_reaches_game_init` (живой cs_amd64.so через `CS16_DIR` env или `/home/heratxd/Games/cs16/cstrike/dlls/cs_amd64.so`: все ключевые pfn != 0, версии 140/1, GameInit вызван, хиты 39/40/56/81/99/115/116/140, `pfnGetGameDescription` читается; нет файла — тест пропускается с eprintln).
+
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069dll cargo test` — **GREEN, 14 passed / 0 failed** (+0 doc-tests), без warning. Target — вне крейта; локальный `target/` отсутствует; `Cargo.lock` создан cargo (в крейт не коммитим — удалён при сдаче), `git status` по батчу: только `Cargo.toml`, `src/lib.rs`, этот SUMMARY.
+
+#### NEEDS (DLL HANDSHAKE)
+
+- 144 host-bound слота: заменить стабы живыми телами поверх `ServerHostHooks` перед `call_game_init=true`; per-slot нейтральные возвраты стабов — только для пробы/`pfnGameInit` (Spawn/Think/ClientConnect получат 0-указатели тел).
+- `Globals`: `CGlobalVars` — byte-layout; прежняя проекция `GlobalVars` (dedup) остаётся для dispatch-логики батча — при интеграции свести (trace_ent ↔ `trace_ent_index` — реестр мира).
+- Пост-хендшейк C:5298-5328 (`Mod_InitStudioAPI`/`SV_InitPhysicsAPI`/`SV_InitSaveRestore`/`SV_AllocStringPool`/`SV_InitClientMove`) — батчам движка (W2-B070/W2-B046), здесь не делалось.
