@@ -58,3 +58,17 @@ Pure-хелперы (REAL, вынесены из тел функций): `pack_r
 - **Реальный UTF-бэкенд**: `ConUtfFuncs` — stateful-декодер `Utils.cpp` (`Con_UtfProcessChar`/`Con_UtfMoveLeft`/`Con_UtfMoveRight`, FWGS-ветка: ASCII как есть, 2/3/4-байтные последовательности, срыв на `>=0xF8`, stray continuation → 0, сброс по 0, C-кверки reset/early-return в move-хелперах сохранены), адаптированный к байтам Rust `&str` вместо `char*`: позиции за концом слайса ведут себя как C-NUL (0, не граница символа), а не UB-чтение. Seam для dedup с батчем `Utils.cpp`.
 - **Тесты**: прежние 10 поведенческих сохранены (масштаб альфы, подавление логотипа, геометрия/цвет/`QM_TOPLEFT`, форвард UTF — теперь через публичные `Recording*`); 3 panic-теста `Todo*` заменены на `null_backends_are_safe_noops_not_panics` + `trait_defaults_are_noop_zero` + 3 теста `ConUtfFuncs` (декодирование `б`/`€`, границы символов слева/справа по байтам, форвард через `EngineCallbacks`). Итого 15.
 - **Проверка**: `CARGO_TARGET_DIR=/tmp/opencode/real-w3b134 cargo test` → `test result: ok. 15 passed; 0 failed` (+ doctest `0 passed`); предупреждений от самого крейта нет (только прежние из `xtypes`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `EngineCallback.cpp`: REAL вся клей-логика (alpha-scale с
+trunc, DrawLogo-подавление, color-static PackRGBA, геометрия
+DrawConsoleString, ConUtfFuncs-декодер Utils.cpp) за трейтами
+`EngineRenderer`/`ConsoleFontBackend`/`UtfFuncs` (дефолты no-op/0 +
+`Null*`/`Recording*` реализации). Заглушек-todo нет (были 10 методов за
+трейтами — закрыты Null/Recording). Интегратор линкует:
+`pfnPIC_Set/pfnFillRGBA/pfnDrawLogo/pfnDrawCharacter` (W3-B135 `engfuncs`),
+`g_FontMgr`+`UI_DrawString` (W2-B046/W3-B127), `Con_Utf*` (W3-B144, dedup —
+здесь свой `ConUtfFuncs`).
+Тесты: `15 passed; 0 failed; 0 ignored` (baseline, без изменений кода).
+

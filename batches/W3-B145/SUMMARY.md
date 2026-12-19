@@ -147,3 +147,14 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - **Оставлено локально (0 типов, 1 хелпер)**: `pub fn rect_contains(outer: &Rect, inner: &Rect) -> bool` — бывший `Rect::is_inside(&Rect)` (`Primitive.h:201-212`, wrapping-арифметика и включительные границы сохранены дословно); у канона `Rect::is_inside` принимает `Point`.
 - **Смаплено на канон**: `Rect::new(pt, sz)` -> `Rect::from_point_size(pt, sz)` (6 мест: 2 внутренних + 4 в тесте `rect_is_inside_contains_inclusive`); `x.is_inside(&y)` -> `rect_contains(&x, &y)` (1 внутренний вызов + 4 assert'а теста).
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B145 cargo test`): `test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `WindowSystem.cpp/.h`: REAL логика стека CWindowStack
+(Add/Remove/Update/VidInit с квирками анимаций). Заглушки: тела окон —
+трейт `MenuWindow` (в тестах MockWindow), `NoopEnv` без движка.
+Интегратор: реализовать `MenuWindow` для настоящего `CMenuBaseWindow`
+(ItemsHolder B156 — вне scope; фасад B127 использует свой SimpleWindowStack
+до неё, свести к этому при интеграции).
+Тесты: `21 passed; 0 failed; 0 ignored` (baseline).
+

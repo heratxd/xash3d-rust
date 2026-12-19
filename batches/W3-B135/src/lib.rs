@@ -381,6 +381,269 @@ pub static mut engfuncs: ui_enginefuncs_t = unsafe { core::mem::zeroed() };
 /// Zero-init: все поля `None`.
 pub static mut textfuncs: ui_textfuncs_t = unsafe { core::mem::zeroed() };
 
+// =====================================================================
+// Шов EngineCallback.cpp (тела 11 decl-only методов, строки 20-94):
+// зеркало uiStatic + g_FontMgr + UI_DrawString + Con_Utf*.
+// Интегратор держит это в синхроне с каноническим BaseMenu/uiStatic
+// (W3-B127 UiStatic.enable_alpha_factor/alpha_factor/h_console_font)
+// и W2-B046 (шрифт conchars, g_FontMgr).
+// =====================================================================
+
+/// C: `uiStatic.enableAlphaFactor` / `alphaFactor` / `hConsoleFont`
+/// (`BaseMenu.h:86,96-97`) — то, что читают тела EngineCallback.cpp.
+/// Дефолт zero-init как статика C++.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngCallbackUiState {
+    pub enable_alpha_factor: bool,
+    pub alpha_factor: f32,
+    pub h_console_font: c_int,
+    pub screen_width: f32,
+    pub screen_height: f32,
+}
+
+impl Default for EngCallbackUiState {
+    fn default() -> Self {
+        Self {
+            enable_alpha_factor: false,
+            alpha_factor: 0.0,
+            h_console_font: 0,
+            screen_width: 0.0,
+            screen_height: 0.0,
+        }
+    }
+}
+
+/// Глобалка-зеркало `uiStatic` для тел EngFuncs (EngineCallback.cpp).
+/// Интегратор обновляет из канонического UiStatic (W3-B127) на init/vid_init.
+pub static mut ENG_CALLBACK_UI: EngCallbackUiState = EngCallbackUiState {
+    enable_alpha_factor: false,
+    alpha_factor: 0.0,
+    h_console_font: 0,
+    screen_width: 0.0,
+    screen_height: 0.0,
+};
+
+/// C: file-static `color` (EngineCallback.cpp:50), zero-init.
+/// Ставится `DrawSetTextColor`, читается `DrawConsoleString`.
+pub static mut ENG_TEXT_COLOR: u32 = 0;
+
+/// Шов `g_FontMgr` (font/FontManager.h:41,47) + `UI_DrawString`
+/// (BaseMenu.h:184). Реальная реализация — W2-B046/W3-B127 у интегратора;
+/// здесь только контракт с C-сигнатурами. `None`-бекенд = no-op/ноль
+/// (безопасный дефолт, не паника).
+pub trait EngFontManager {
+    /// C: `g_FontMgr.GetFontTall(font)`.
+    fn get_font_tall(&mut self, font: c_int) -> c_int {
+        0
+    }
+    /// C: `g_FontMgr.GetTextSize(font, text, wide, tall)`.
+    fn get_text_size(&mut self, font: c_int, _text: *const c_char, wide: *mut c_int, tall: *mut c_int) {
+        unsafe {
+            if !wide.is_null() {
+                *wide = 0;
+            }
+            if !tall.is_null() {
+                *tall = 0;
+            }
+        }
+    }
+    /// C: `UI_DrawString(font, x, y, w, h, str, col, charH, justify, flags=0)`.
+    #[allow(clippy::too_many_arguments)]
+    fn ui_draw_string(
+        &mut self,
+        _font: c_int,
+        _x: c_int,
+        _y: c_int,
+        _w: c_int,
+        _h: c_int,
+        _text: *const c_char,
+        _col: u32,
+        _char_h: c_int,
+        _justify: u32,
+        _flags: u32,
+    ) -> c_int {
+        0
+    }
+}
+
+/// No-op [`EngFontManager`]: tall 0, size (0,0), ничего не рисует.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullEngFontManager;
+impl EngFontManager for NullEngFontManager {}
+
+/// Точка установки бекенда шрифтов (интегратор ставит свой адаптер
+/// поверх W2-B046 `g_FontMgr` + W3-B127 `UiStatic::draw_string`).
+/// Не установлен (`None`) → no-op/ноль, как у Null-бекенда.
+pub static mut ENG_FONT_MGR: Option<*mut dyn EngFontManager> = None;
+
+/// Установить бекенд шрифтов на время жизни указателя.
+/// SAFETY: указатель должен оставаться валидным, пока установлен.
+pub unsafe fn set_eng_font_manager(mgr: *mut dyn EngFontManager) {
+    unsafe {
+        *core::ptr::addr_of_mut!(ENG_FONT_MGR) = Some(mgr);
+    }
+}
+
+/// Снять бекенд шрифтов (вернуться к no-op).
+pub unsafe fn clear_eng_font_manager() {
+    unsafe {
+        *core::ptr::addr_of_mut!(ENG_FONT_MGR) = None;
+    }
+}
+
+/// Вызвать замыкание с бекендом шрифтов, если установлен.
+/// SAFETY: вызывающий гарантирует, что установленный указатель валиден.
+unsafe fn with_font_mgr<R>(f: impl FnOnce(&mut dyn EngFontManager) -> R) -> Option<R> {
+    unsafe {
+        match *core::ptr::addr_of!(ENG_FONT_MGR) {
+            Some(p) if !p.is_null() => Some(f(&mut *p)),
+            _ => None,
+        }
+    }
+}
+
+/// C: `PackRGBA(r,g,b,a)` (Utils.h:79): `((a)<<24|(r)<<16|(g)<<8|(b))`
+/// over `unsigned int` (конверсия int→unsigned — wrap).
+pub const fn pack_rgba_cb(r: c_int, g: c_int, b: c_int, a: c_int) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+/// Чистое ядро `PIC_Set`/`FillRGBA` (EngineCallback.cpp:22-23,30-31):
+/// `a *= alphaFactor` (float, усечение к int), только при включённом факторе.
+pub fn scale_alpha_cb(alpha: c_int, enable: bool, factor: f32) -> c_int {
+    if enable {
+        (alpha as f32 * factor) as c_int
+    } else {
+        alpha
+    }
+}
+
+// Состояние Con_UtfProcessChar (Utils.cpp:435-501, ветка FWGS):
+// function-static m/k/uc → три статика. Потокобезопасность не обещается
+// (как в C++ — process-global); интегратор при нужде сериализует.
+pub static mut CON_UTF_M: c_int = -1;
+pub static mut CON_UTF_K: c_int = 0;
+pub static mut CON_UTF_UC: c_int = 0;
+
+/// Сбросить/вернуть состояние декодера (для тестов/интегратора).
+pub fn con_utf_reset() {
+    unsafe {
+        *core::ptr::addr_of_mut!(CON_UTF_M) = -1;
+        *core::ptr::addr_of_mut!(CON_UTF_K) = 0;
+        *core::ptr::addr_of_mut!(CON_UTF_UC) = 0;
+    }
+}
+
+/// C: `Con_UtfProcessChar(in)` (Utils.cpp:435, FWGS-ветка) — дословный порт.
+pub fn con_utf_process_char(input: c_int) -> c_int {
+    unsafe {
+        let m_ptr = core::ptr::addr_of_mut!(CON_UTF_M);
+        let k_ptr = core::ptr::addr_of_mut!(CON_UTF_K);
+        let uc_ptr = core::ptr::addr_of_mut!(CON_UTF_UC);
+        if input == 0 {
+            *m_ptr = -1;
+            *k_ptr = 0;
+            *uc_ptr = 0;
+            return 0;
+        }
+        if *m_ptr == -1 {
+            *uc_ptr = 0;
+            if input >= 0xF8 {
+                return 0;
+            } else if input >= 0xF0 {
+                *uc_ptr = input & 0x07;
+                *m_ptr = 3;
+            } else if input >= 0xE0 {
+                *uc_ptr = input & 0x0F;
+                *m_ptr = 2;
+            } else if input >= 0xC0 {
+                *uc_ptr = input & 0x1F;
+                *m_ptr = 1;
+            } else if input <= 0x7F {
+                return input;
+            }
+            *k_ptr = 0;
+            return 0;
+        }
+        if *k_ptr <= *m_ptr {
+            *uc_ptr <<= 6;
+            *uc_ptr += input & 0x3F;
+            *k_ptr += 1;
+        }
+        if input > 0xBF || *m_ptr < 0 {
+            *m_ptr = -1;
+            return 0;
+        }
+        if *k_ptr == *m_ptr {
+            *k_ptr = -1;
+            *m_ptr = -1;
+            return *uc_ptr;
+        }
+        0
+    }
+}
+
+unsafe fn cstr_bytes(p: *const c_char) -> &'static [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        core::slice::from_raw_parts(p as *const u8, len)
+    }
+}
+
+/// C: `Con_UtfMoveLeft(str, pos)` (Utils.cpp:523-534).
+/// В C читает `str[i]` без проверки длины; здесь конец строки = NUL
+/// (декодируется в 0, границу не двигает) вместо UB.
+pub fn con_utf_move_left(s: *const c_char, pos: c_int) -> c_int {
+    let _ = con_utf_process_char(0);
+    if pos == 1 {
+        return 0;
+    }
+    let bytes = unsafe { cstr_bytes(s) };
+    let limit = (pos - 1).min(bytes.len() as c_int).max(0);
+    let mut k = 0;
+    let mut i = 0;
+    while i < limit {
+        if con_utf_process_char(bytes[i as usize] as c_int) != 0 {
+            k = i + 1;
+        }
+        i += 1;
+    }
+    let _ = con_utf_process_char(0);
+    k
+}
+
+/// C: `Con_UtfMoveRight(str, pos, length)` (Utils.cpp:543-555).
+pub fn con_utf_move_right(s: *const c_char, pos: c_int, length: c_int) -> c_int {
+    let _ = con_utf_process_char(0);
+    let bytes = unsafe { cstr_bytes(s) };
+    let mut i = pos.max(0);
+    loop {
+        if i > length {
+            break;
+        }
+        let c = if (i as usize) < bytes.len() {
+            bytes[i as usize] as c_int
+        } else {
+            0
+        };
+        if con_utf_process_char(c) != 0 {
+            return i + 1;
+        }
+        if (i as usize) >= bytes.len() {
+            break;
+        }
+        i += 1;
+    }
+    let _ = con_utf_process_char(0);
+    pos + 1
+}
+
 /// Достать поле таблицы `engfuncs` с panic при NULL (в C — вызов NULL).
 macro_rules! eng_fn {
     ($field:ident) => {{
@@ -433,13 +696,14 @@ impl EngFuncs {
         Size::new(unsafe { Self::PIC_Width(hPic) }, unsafe { Self::PIC_Height(hPic) })
     }
 
-    /// C (строка 51): `PIC_Set(hPic, r, g, b, a = 255)` — только
-    /// объявление в хедере; тело — `mainui/EngineCallback.cpp:20`
-    /// (умножает `a` на `uiStatic.alphaFactor` при
-    /// `uiStatic.enableAlphaFactor`). Стаб до порта BaseMenu/Utils.
+    /// C (строка 51): `PIC_Set(hPic, r, g, b, a = 255)`.
+    /// Тело — `mainui/EngineCallback.cpp:20-26`: при
+    /// `uiStatic.enableAlphaFactor` `a *= alphaFactor`, затем
+    /// `pfnPIC_Set`. Фактор — [`ENG_CALLBACK_UI`].
     pub unsafe fn PIC_Set(hPic: HIMAGE, r: c_int, g: c_int, b: c_int, a: c_int) {
-        let _ = (hPic, r, g, b, a);
-        todo!("EngFuncs::PIC_Set: body in mainui/EngineCallback.cpp (uiStatic.alphaFactor)")
+        let st = unsafe { *core::ptr::addr_of!(ENG_CALLBACK_UI) };
+        let a = scale_alpha_cb(a, st.enable_alpha_factor, st.alpha_factor);
+        unsafe { (eng_fn!(pfnPIC_Set))(hPic, r, g, b, a) }
     }
 
     /// C (строка 53): `PIC_Draw(x, y, width, height, prc = NULL)`.
@@ -534,12 +798,13 @@ impl EngFuncs {
 
     // --- screen handlers (строка 94) ---
 
-    /// C (строка 94): `FillRGBA(x, y, width, height, r, g, b, a)` —
-    /// только объявление; тело — `mainui/EngineCallback.cpp:29`
-    /// (`uiStatic.alphaFactor`, как у `PIC_Set`). Стаб.
+    /// C (строка 94): `FillRGBA(x, y, width, height, r, g, b, a)`.
+    /// Тело — `mainui/EngineCallback.cpp:28-34`: тот же alpha-factor,
+    /// затем `pfnFillRGBA`.
     pub unsafe fn FillRGBA(x: c_int, y: c_int, width: c_int, height: c_int, r: c_int, g: c_int, b: c_int, a: c_int) {
-        let _ = (x, y, width, height, r, g, b, a);
-        todo!("EngFuncs::FillRGBA: body in mainui/EngineCallback.cpp (uiStatic.alphaFactor)")
+        let st = unsafe { *core::ptr::addr_of!(ENG_CALLBACK_UI) };
+        let a = scale_alpha_cb(a, st.enable_alpha_factor, st.alpha_factor);
+        unsafe { (eng_fn!(pfnFillRGBA))(x, y, width, height, r, g, b, a) }
     }
 
     // --- cvar handlers (строки 97–107) ---
@@ -612,12 +877,15 @@ impl EngFuncs {
 
     // --- cinematic handlers (строки 128–136) ---
 
-    /// C (строка 128): `DrawLogo(filename, x, y, width, height)` —
-    /// только объявление; тело — `mainui/EngineCallback.cpp:38`
-    /// (ранний выход при `uiStatic.enableAlphaFactor`). Стаб.
+    /// C (строка 128): `DrawLogo(filename, x, y, width, height)`.
+    /// Тело — `mainui/EngineCallback.cpp:36-42`: при включённом
+    /// alpha-factor — ранний выход, иначе `pfnDrawLogo`.
     pub unsafe fn DrawLogo(filename: *const c_char, x: f32, y: f32, width: f32, height: f32) {
-        let _ = (filename, x, y, width, height);
-        todo!("EngFuncs::DrawLogo: body in mainui/EngineCallback.cpp (uiStatic.enableAlphaFactor)")
+        let st = unsafe { *core::ptr::addr_of!(ENG_CALLBACK_UI) };
+        if st.enable_alpha_factor {
+            return;
+        }
+        unsafe { (eng_fn!(pfnDrawLogo))(filename, x, y, width, height) }
     }
 
     /// C (строка 129): `PrecacheLogo(filename)` = `pfnDrawLogo(filename, 0, 0, 0, 0)`.
@@ -642,42 +910,74 @@ impl EngFuncs {
 
     // --- text message system (строки 139–151) ---
 
-    /// C (строка 139): `DrawCharacter(x, y, width, height, ch, ulRGBA, hFont)` —
-    /// только объявление; тело — `mainui/EngineCallback.cpp:46`
-    /// (прямой вызов `pfnDrawCharacter`). Стаб.
+    /// C (строка 139): `DrawCharacter(x, y, width, height, ch, ulRGBA, hFont)`.
+    /// Тело — `mainui/EngineCallback.cpp:45-48`: прямой форвард в
+    /// `pfnDrawCharacter` (alpha-factor НЕ применяется).
     pub unsafe fn DrawCharacter(x: c_int, y: c_int, width: c_int, height: c_int, ch: c_int, ulRGBA: c_int, hFont: HIMAGE) {
-        let _ = (x, y, width, height, ch, ulRGBA, hFont);
-        todo!("EngFuncs::DrawCharacter: body in mainui/EngineCallback.cpp (pfnDrawCharacter)")
+        unsafe { (eng_fn!(pfnDrawCharacter))(x, y, width, height, ch, ulRGBA, hFont) }
     }
 
-    /// C (строка 140): `DrawConsoleString(x, y, string)` — только
-    /// объявление; тело — `mainui/EngineCallback.cpp:58`
-    /// (`g_FontMgr` + `UI_DrawString`). Стаб.
+    /// C (строка 140): `DrawConsoleString(x, y, string)`.
+    /// Тело — `mainui/EngineCallback.cpp:57-69`: бокс до правого/нижнего
+    /// края экрана, `charSz = g_FontMgr.GetFontTall(hConsoleFont)`,
+    /// цвет — file-static `color`, `UI_DrawString(..., QM_TOPLEFT)`.
+    /// Шрифт — [`ENG_FONT_MGR`]; не установлен → 0 (ничего не нарисовано).
     pub unsafe fn DrawConsoleString(x: c_int, y: c_int, string: *const c_char) -> c_int {
-        let _ = (x, y, string);
-        todo!("EngFuncs::DrawConsoleString: body in mainui/EngineCallback.cpp (g_FontMgr/UI_DrawString)")
+        let st = unsafe { *core::ptr::addr_of!(ENG_CALLBACK_UI) };
+        let w = (st.screen_width - x as f32) as c_int;
+        let h = (st.screen_height - y as f32) as c_int;
+        let color = unsafe { *core::ptr::addr_of!(ENG_TEXT_COLOR) };
+        let font = st.h_console_font;
+        unsafe {
+            match with_font_mgr(|m| {
+                let char_sz = m.get_font_tall(font);
+                m.ui_draw_string(font, x, y, w, h, string, color, char_sz, 5, 0)
+            }) {
+                Some(v) => v,
+                None => 0,
+            }
+        }
     }
 
-    /// C (строка 141): `DrawSetTextColor(r, g, b, alpha = 255)` —
-    /// только объявление; тело — `mainui/EngineCallback.cpp:53`
-    /// (запоминает `PackRGBA(...)` в статике модуля). Стаб.
+    /// C (строка 141): `DrawSetTextColor(r, g, b, alpha = 255)`.
+    /// Тело — `mainui/EngineCallback.cpp:52-55`: `color = PackRGBA(...)`.
     pub unsafe fn DrawSetTextColor(r: c_int, g: c_int, b: c_int, alpha: c_int) {
-        let _ = (r, g, b, alpha);
-        todo!("EngFuncs::DrawSetTextColor: body in mainui/EngineCallback.cpp (PackRGBA color state)")
+        unsafe {
+            *core::ptr::addr_of_mut!(ENG_TEXT_COLOR) = pack_rgba_cb(r, g, b, alpha);
+        }
     }
 
-    /// C (строка 142): `ConsoleStringLen(string, length, height)` —
-    /// только объявление; тело — `mainui/EngineCallback.cpp:70`
-    /// (`g_FontMgr.GetTextSize`). Стаб.
+    /// C (строка 142): `ConsoleStringLen(string, length, height)`.
+    /// Тело — `mainui/EngineCallback.cpp:71-74`: `GetTextSize`. Без
+    /// бекенда — `(0, 0)` в out-параметрах (не crash).
     pub unsafe fn ConsoleStringLen(string: *const c_char, length: *mut c_int, height: *mut c_int) {
-        let _ = (string, length, height);
-        todo!("EngFuncs::ConsoleStringLen: body in mainui/EngineCallback.cpp (g_FontMgr.GetTextSize)")
+        let font = unsafe { (*core::ptr::addr_of!(ENG_CALLBACK_UI)).h_console_font };
+        unsafe {
+            match with_font_mgr(|m| m.get_text_size(font, string, length, height)) {
+                Some(()) => {}
+                None => {
+                    if !length.is_null() {
+                        *length = 0;
+                    }
+                    if !height.is_null() {
+                        *height = 0;
+                    }
+                }
+            }
+        }
     }
 
-    /// C (строка 143): `ConsoleCharacterHeight()` — только объявление;
-    /// тело — `mainui/EngineCallback.cpp:75`. Стаб.
+    /// C (строка 143): `ConsoleCharacterHeight()`.
+    /// Тело — `mainui/EngineCallback.cpp:76-79`: `GetFontTall`. Без
+    /// бекенда — 0.
     pub unsafe fn ConsoleCharacterHeight() -> c_int {
-        todo!("EngFuncs::ConsoleCharacterHeight: body in mainui/EngineCallback.cpp (g_FontMgr.GetFontTall)")
+        let font = unsafe { (*core::ptr::addr_of!(ENG_CALLBACK_UI)).h_console_font };
+        unsafe {
+            match with_font_mgr(|m| m.get_font_tall(font)) {
+                Some(v) => v,
+                None => 0,
+            }
+        }
     }
 
     /// C (строка 145): перегрузка `DrawConsoleString(Point coord, string)`.
@@ -966,29 +1266,27 @@ impl EngFuncs {
         }
     }
 
-    /// C (строка 290): `UtfProcessChar(ch)` — только объявление;
-    /// тело — `mainui/EngineCallback.cpp:81` (`Con_UtfProcessChar`).
-    /// Стаб; табличное поле `textfuncs.pfnUtfProcessChar` не задействовано.
+    /// C (строка 290): `UtfProcessChar(ch)`.
+    /// Тело — `mainui/EngineCallback.cpp:81-85`: `Con_UtfProcessChar`
+    /// (реализован здесь же — [`con_utf_process_char`], Utils.cpp:435).
+    /// Табличное поле `textfuncs.pfnUtfProcessChar` не задействовано,
+    /// как в оригинале.
     pub unsafe fn UtfProcessChar(ch: c_int) -> c_int {
-        let _ = ch;
-        todo!("EngFuncs::UtfProcessChar: body in mainui/EngineCallback.cpp (Con_UtfProcessChar)")
+        con_utf_process_char(ch)
     }
 
-    /// C (строка 291): `UtfMoveLeft(str, pos)` — только объявление;
-    /// тело — `mainui/EngineCallback.cpp:86` (`Con_UtfMoveLeft`). Стаб.
+    /// C (строка 291): `UtfMoveLeft(str, pos)`.
+    /// Тело — `mainui/EngineCallback.cpp:87-90`: `Con_UtfMoveLeft`.
     /// NB: в хедере параметр `const char *`, табличное поле —
     /// `char *` (`menu_int.h:171`).
     pub unsafe fn UtfMoveLeft(str_: *const c_char, pos: c_int) -> c_int {
-        let _ = (str_, pos);
-        todo!("EngFuncs::UtfMoveLeft: body in mainui/EngineCallback.cpp (Con_UtfMoveLeft)")
+        con_utf_move_left(str_, pos)
     }
 
-    /// C (строка 292): `UtfMoveRight(str, pos, length)` — только
-    /// объявление; тело — `mainui/EngineCallback.cpp:91`
-    /// (`Con_UtfMoveRight`). Стаб.
+    /// C (строка 292): `UtfMoveRight(str, pos, length)`.
+    /// Тело — `mainui/EngineCallback.cpp:92-95`: `Con_UtfMoveRight`.
     pub unsafe fn UtfMoveRight(str_: *const c_char, pos: c_int, length: c_int) -> c_int {
-        let _ = (str_, pos, length);
-        todo!("EngFuncs::UtfMoveRight: body in mainui/EngineCallback.cpp (Con_UtfMoveRight)")
+        con_utf_move_right(str_, pos, length)
     }
 
     // --- макросы-аксессоры строк 303–307: #define X (*EngFuncs::engfuncs.FIELD) ---
@@ -1122,6 +1420,41 @@ mod tests {
         unsafe { CAP_MEM_CB = cb }
         0x1234usize as *mut c_void
     }
+    // EngineCallback-тесты: recording-бекенд EngFontManager.
+    static mut CAP_LOG: u32 = 0;
+    #[derive(Debug, Default)]
+    struct RecFont {
+        tall: c_int,
+        size: (c_int, c_int),
+        draw_ret: c_int,
+        last_draw: Option<(c_int, c_int, c_int, c_int, c_int, u32, c_int, u32)>,
+        tall_calls: u32,
+    }
+    impl EngFontManager for RecFont {
+        fn get_font_tall(&mut self, _font: c_int) -> c_int {
+            unsafe { CAP_LOG += 1 };
+            self.tall_calls += 1;
+            self.tall
+        }
+        fn get_text_size(&mut self, _font: c_int, _t: *const c_char, wide: *mut c_int, tall: *mut c_int) {
+            unsafe {
+                if !wide.is_null() { *wide = self.size.0 };
+                if !tall.is_null() { *tall = self.size.1 };
+            }
+        }
+        fn ui_draw_string(&mut self, font: c_int, x: c_int, y: c_int, w: c_int, h: c_int, _t: *const c_char, col: u32, char_h: c_int, justify: u32, _flags: u32) -> c_int {
+            self.last_draw = Some((font, x, y, w, h, col, char_h, justify));
+            self.draw_ret
+        }
+    }
+    static mut CAP_PIC_SET: (c_int, c_int, c_int, c_int, c_int) = (0, 0, 0, 0, 0);
+    static mut CAP_FILL: (c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int) = (0, 0, 0, 0, 0, 0, 0, 0);
+    static mut CAP_LOGO_CALLS: u32 = 0;
+    static mut CAP_CHAR: (c_int, c_int, c_int, c_int, c_int, c_int, c_int) = (0, 0, 0, 0, 0, 0, 0);
+    unsafe extern "C" fn fake_pic_set(h: HIMAGE, r: c_int, g: c_int, b: c_int, a: c_int) { unsafe { CAP_PIC_SET = (h, r, g, b, a) } }
+    unsafe extern "C" fn fake_fill(x: c_int, y: c_int, w: c_int, h: c_int, r: c_int, g: c_int, b: c_int, a: c_int) { unsafe { CAP_FILL = (x, y, w, h, r, g, b, a) } }
+    unsafe extern "C" fn fake_draw_logo(_f: *const c_char, _x: f32, _y: f32, _w: f32, _h: f32) { unsafe { CAP_LOGO_CALLS += 1 } }
+    unsafe extern "C" fn fake_draw_character(x: c_int, y: c_int, w: c_int, h: c_int, ch: c_int, col: c_int, hf: HIMAGE) { unsafe { CAP_CHAR = (x, y, w, h, ch, col, hf) } }
 
     #[test]
     fn table_layout_matches_menu_int() {
@@ -1208,6 +1541,89 @@ mod tests {
             *core::ptr::addr_of_mut!(engfuncs.pfnGetCvarFloat) = None;
             *core::ptr::addr_of_mut!(engfuncs.pfnRandomFloat) = None;
             *core::ptr::addr_of_mut!(engfuncs.pfnMemAlloc) = None;
+        }
+    }
+
+    #[test]
+    fn engine_callback_bodies_alpha_color_font_utf() {
+        // Один тест: все мутации ENG_*-глобалок (параллельные тесты их не трогают).
+        unsafe {
+            // Чистые хелперы.
+            assert_eq!(pack_rgba_cb(255, 128, 0, 255), 0xFFFF_8000);
+            assert_eq!(scale_alpha_cb(200, false, 0.5), 200);
+            assert_eq!(scale_alpha_cb(201, true, 0.5), 100); // trunc, C++ int*=float
+
+            // Таблица + состояние.
+            *core::ptr::addr_of_mut!(engfuncs.pfnPIC_Set) = Some(fake_pic_set);
+            *core::ptr::addr_of_mut!(engfuncs.pfnFillRGBA) = Some(fake_fill);
+            *core::ptr::addr_of_mut!(engfuncs.pfnDrawLogo) = Some(fake_draw_logo);
+            *core::ptr::addr_of_mut!(engfuncs.pfnDrawCharacter) = Some(fake_draw_character);
+            *core::ptr::addr_of_mut!(ENG_CALLBACK_UI) = EngCallbackUiState {
+                enable_alpha_factor: false, alpha_factor: 0.5,
+                h_console_font: 7, screen_width: 800.0, screen_height: 600.0,
+            };
+            *core::ptr::addr_of_mut!(ENG_TEXT_COLOR) = 0;
+
+            // PIC_Set/FillRGBA: без фактора — альфа как есть.
+            EngFuncs::PIC_Set(3, 10, 20, 30, 200);
+            assert_eq!(CAP_PIC_SET, (3, 10, 20, 30, 200));
+            EngFuncs::FillRGBA(1, 2, 3, 4, 10, 20, 30, 200);
+            assert_eq!(CAP_FILL, (1, 2, 3, 4, 10, 20, 30, 200));
+            // С фактором 0.5.
+            (*core::ptr::addr_of_mut!(ENG_CALLBACK_UI)).enable_alpha_factor = true;
+            EngFuncs::PIC_Set(3, 10, 20, 30, 201);
+            assert_eq!(CAP_PIC_SET.4, 100);
+            EngFuncs::FillRGBA(1, 2, 3, 4, 10, 20, 30, 200);
+            assert_eq!(CAP_FILL.7, 100);
+            // DrawLogo подавлен при включённом факторе.
+            EngFuncs::DrawLogo(c"logo.avi".as_ptr(), 0.0, 0.0, 1.0, 1.0);
+            assert_eq!(CAP_LOGO_CALLS, 0);
+            (*core::ptr::addr_of_mut!(ENG_CALLBACK_UI)).enable_alpha_factor = false;
+            EngFuncs::DrawLogo(c"logo.avi".as_ptr(), 0.0, 0.0, 1.0, 1.0);
+            assert_eq!(CAP_LOGO_CALLS, 1);
+            // DrawCharacter: прямой форвард, альфа не трогается.
+            EngFuncs::DrawCharacter(1, 2, 3, 4, 65, 0x11223344, 9);
+            assert_eq!(CAP_CHAR, (1, 2, 3, 4, 65, 0x11223344, 9));
+
+            // Без бекенда шрифтов: 0 и (0,0), без panic.
+            assert_eq!(EngFuncs::DrawConsoleString(10, 20, c"hi".as_ptr()), 0);
+            assert_eq!(EngFuncs::ConsoleCharacterHeight(), 0);
+            let (mut len, mut hgt) = (-9, -9);
+            EngFuncs::ConsoleStringLen(c"abc".as_ptr(), &mut len, &mut hgt);
+            assert_eq!((len, hgt), (0, 0));
+
+            // С recording-бекендом.
+            let mut rec = RecFont { tall: 13, size: (123, 13), draw_ret: 42, ..Default::default() };
+            set_eng_font_manager(&mut rec as *mut RecFont as *mut dyn EngFontManager);
+            EngFuncs::DrawSetTextColor(10, 20, 30, 40);
+            assert_eq!(*core::ptr::addr_of!(ENG_TEXT_COLOR), pack_rgba_cb(10, 20, 30, 40));
+            let n = EngFuncs::DrawConsoleString(10, 20, c"hello".as_ptr());
+            assert_eq!(n, 42);
+            assert_eq!(rec.last_draw, Some((7, 10, 20, 790, 580, pack_rgba_cb(10, 20, 30, 40), 13, 5)));
+            EngFuncs::ConsoleStringLen(c"abc".as_ptr(), &mut len, &mut hgt);
+            assert_eq!((len, hgt), (123, 13));
+            assert_eq!(EngFuncs::ConsoleCharacterHeight(), 13);
+            clear_eng_font_manager();
+
+            // UTF: Con_UtfProcessChar/MoveLeft/MoveRight (Utils.cpp).
+            con_utf_reset();
+            assert_eq!(EngFuncs::UtfProcessChar(0xD0), 0);
+            assert_eq!(EngFuncs::UtfProcessChar(0xB1), 0x0431);
+            assert_eq!(EngFuncs::UtfProcessChar(65), 65);
+            assert_eq!(EngFuncs::UtfProcessChar(0), 0);
+            let s = c"a\u{431}\u{432}";
+            assert_eq!(EngFuncs::UtfMoveLeft(s.as_ptr(), 3), 1);
+            assert_eq!(EngFuncs::UtfMoveRight(s.as_ptr(), 1, 5), 3);
+            assert_eq!(EngFuncs::UtfMoveRight(s.as_ptr(), 5, 5), 6); // хвост pos+1
+
+            // Откат.
+            *core::ptr::addr_of_mut!(engfuncs.pfnPIC_Set) = None;
+            *core::ptr::addr_of_mut!(engfuncs.pfnFillRGBA) = None;
+            *core::ptr::addr_of_mut!(engfuncs.pfnDrawLogo) = None;
+            *core::ptr::addr_of_mut!(engfuncs.pfnDrawCharacter) = None;
+            *core::ptr::addr_of_mut!(ENG_CALLBACK_UI) = EngCallbackUiState::default();
+            *core::ptr::addr_of_mut!(ENG_TEXT_COLOR) = 0;
+            con_utf_reset();
         }
     }
 }

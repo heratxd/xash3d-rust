@@ -99,3 +99,12 @@
   <54 байт / не-`BM` / zero width / zero height → `None`.
 - Проверка: `cargo test` — GREEN, 11 passed / 0 failed / 0 ignored
   (+ 0 doc-tests), лог `/tmp/opencode/real-w3b128`, без warning'ов.
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `BMPUtils.h`: REAL всё (packed BMP header, increase/remap,
+load_file поверх std::fs). Заглушек нет (бывший todo! в LoadFile закрыт).
+Интегратор: заменить `std::fs::read` на движковый `COM_LoadFile` (W3-B135)
+при нужде в VFS; dedup `word/u32/u8` с каноном.
+Тесты: `11 passed; 0 failed; 0 ignored` (baseline).
+

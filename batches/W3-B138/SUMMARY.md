@@ -74,3 +74,13 @@ Derived-хелперы (в C их нет; честно помечены в до�
   считает `BitmapFont.cpp` (row от верха листа) — ориентация при загрузке через
   `PIC_Load` должна совпасть с движковой.
 - `biSizeImage = 32770` при ожидаемых 32768 — как в оригинале, verbatim.
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `menufont.h`: REAL — один символ `menufont_bmp` (встроенный
+BMP листа меню-шрифта) + глиф-хелперы. Заглушек нет; CP1251-ремап НЕ
+здесь (BitmapFont.cpp — шрифт-батчи вне scope).
+Интегратор: `PIC_Load("#XASH_SYSTEMFONT_001.bmp", &MENU_FONT_BMP, LEN)`
+через W3-B135 `EngFuncs::PIC_Load`, глиф-ректы — BitmapFont (W2-B046 конchars).
+Тесты: `4 passed; 0 failed; 0 ignored` (baseline).
+

@@ -102,3 +102,16 @@
 - Проверка: `cargo test` — 9 passed / 0 failed; с
   `--features disable-fwgs-extensions` — тоже 9 passed / 0 failed.
   Doc-tests 0. Остались только pre-existing warnings про `static mut`.
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `udll_int.cpp`: REAL DLL-вход (`GetMenuAPI` собирает
+16-слотовую таблицу `UI_*` из `MenuCallbacks`, `GiveTextAPI` только при
+FWGS-ext). Заглушки: `CMenuStub` (gMenu), таблицы до регистрации — null
+(в C++ всегда полные).
+Интегратор: зарегистрировать трамплины `extern "C"` на настоящие
+`UiStatic` методы (B127: init/vid_init/update_menu/key_event/char_event/
+mouse_move/precache/shutdown) ДО вызова движка; cdylib с именами
+`GetMenuAPI`/`GiveTextAPI`.
+Тесты: `9 passed; 0 failed; 0 ignored` (baseline).
+

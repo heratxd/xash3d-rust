@@ -80,3 +80,13 @@ highlight, pulse (OR-альфа, усечение), notify-статус (коо�
 - **Заменено (2)**: `Point`, `Size` — локальные `pub struct` + impl с единственным методом `new()` (идентичен каноническому) удалены, заменены на `pub use xtypes::{Point, Size};`.
 - **Оставлено локально (0)**: нет; `Rect` в файле не определён.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B146 cargo test`): `test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `controls/Action.cpp/.h`: REAL `CMenuAction` (vid_init,
+draw-математика, key/mouse) за `ActionEngine` трейтом. Заглушек в логике
+нет; движок no-op дефолтами трейта.
+Интегратор: `ActionEngine` поверх B135 EngFuncs + B127 UiStatic draw;
+`is_item_at_cursor` считать из ItemsHolder (B156).
+Тесты: `19 passed; 0 failed; 0 ignored` (baseline).
+

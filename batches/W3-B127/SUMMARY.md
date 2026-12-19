@@ -105,3 +105,68 @@ file-dialog капы, UTF-декодер, монотонность времен�
 - **Смаплено на канон (поведение сохранено)**: `scaled_by(&UiStatic)` -> `scale(st.scale_x, st.scale_y)` (вызовы в `scale_point`/`scale_size` + 1 тест); `Size::add_vertical(Size)`/`add_horizontal(Size)` — канон `add_vertical(i32)`/`add_horizontal(i32)`, вызовов в батче не было.
 - **Удалено как impl сверх канона (orphan rule, вызовов в файле не было)**: `impl Add<Size>/Sub<Size> for Point`, `impl Mul<f32>/Div<f32> for Point/Size`.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B127 cargo test`): `test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит+фасад главного меню)
+
+Аудит против C (`xash3d/mainui/BaseMenu.cpp/.h`): ядро REAL (скейл, cursor,
+draw_string с wrap/ellipsis/^N-цветами, key/char/mouse routing, vid_init,
+update_menu, bgmaplist, colors.lst) за трейтами `UiBackend`/`FontBackend`
+(дефолты no-op) + `SimpleWindowStack`. Заглушки: `NullBackend` (все дефолты),
+`UiBackend::main_menu/load_background/load_bmp_buttons/clear_button_stack`
+— no-op; 32 `UI_*_Menu` из заголовка не портированы (только реестр +
+`MENU_SHOW_NAMES`). `draw_mouse_cursor` — только fast-path (Win32-цикл в C
+багнутый, на не-Win32 TODO no-op).
+
+Реализовано для меню: модуль `main_menu` — фасад `CMenuMain`
+(`menus/Main.cpp:177-364`, сам Main.cpp — батч W3-B190, вне scope):
+пункты Console/Resume/Disconnect/NewGame/HazardCourse/SaveRestore/
+Configuration/MultiPlayer/CustomGame/Previews/Quit/Minimize/QuitButton,
+grayed-правила gamemode+CheckGameDll, `_VidInit` координаты x=72,
+`KeyDown` Escape (в игре close, вне игры QuitDialog), диалоги
+quit/disconnect/hazard (тексты команд дословно), `HazardCourseCb`
+cvar-окружение. Draw идёт через `UiBackend::pic_draw`, ввод — `key_down`/
+`mouse_move`/`mouse_up`/`item_at`.
+
+Интегратор-спека (W2-B019):
+```rust
+pub mod main_menu {
+  pub const K_ESCAPE: i32 = 27; pub const GAME_NORMAL/SINGLEPLAYER_ONLY/MULTIPLAYER_ONLY: i32;
+  pub enum MainMenuItem { Console, ResumeGame, Disconnect, NewGame, HazardCourse,
+      SaveRestore, Configuration, MultiPlayer, CustomGame, Previews, Quit, MinimizeBtn, QuitButton }
+  pub enum MainMenuAction { Console, ResumeGame, DisconnectDialog, NewGameMenu,
+      HazardCourse, HazardCourseDialog, SaveLoadMenu, LoadGameMenu, OptionsMenu,
+      MultiPlayerMenu, CustomGameMenu, Previews, QuitDialog, Minimize }
+  pub trait MainMenuBackend: UiBackend {
+      fn cl_active_live(&self) -> bool;            // CL_IsActive()
+      fn localize(&self, &str) -> String;          // L()
+      fn get_cvar_float_named(&self, &str) -> f32; // EngFuncs::GetCvarFloat
+      fn cvar_set_value(&mut self, &str, f32);
+      fn host_end_game(&mut self, &str);
+      fn play_background_track_stop(&mut self);
+      fn check_game_dll(&self) -> bool;
+      fn shell_execute_url(&mut self, &str);
+      fn preview_url(&self) -> String;             // MenuStrings[IDS_MEDIA_PREVIEWURL]
+      fn close_menu(&mut self); fn set_active_menu(&mut self, bool);
+      fn key_set_dest_menu(&mut self, i32); fn show_menu(&mut self, &str);
+  }
+  pub struct MainMenu { /* items, b_train_map, b_custom_game, dialog_* */ }
+  impl MainMenu {
+      pub fn new<B: MainMenuBackend>(gi: &GameInfo, eng: &mut B) -> Self; // _Init
+      pub fn vid_init<B: MainMenuBackend>(&mut self, eng: &mut B, cl_active: bool,
+          screen_w: f32, screen_h: f32, scale_x: f32, scale_y: f32); // _VidInit
+      pub fn draw<B: MainMenuBackend>(&self, eng: &mut B);           // PIC по видимым пунктам
+      pub fn key_down<B: MainMenuBackend>(&mut self, eng: &mut B, key: i32) -> bool;
+      pub fn mouse_move(&self, x: i32, y: i32) -> Option<MainMenuItem>;
+      pub fn mouse_up<B: MainMenuBackend>(&mut self, eng: &mut B, x: i32, y: i32) -> Option<MainMenuAction>;
+      pub fn quit_dialog/disconnect_dialog/hazard_course_cb/confirm_yes_no<B: MainMenuBackend>(...);
+  }
+  pub struct RecordingMainMenuBackend { /* cvars/cmds/commands/draw_pics/shows, host_allow_changegame, game_dll, active */ }
+}
+```
+_DRAW_NOTES:_ `draw` зовёт только `UiBackend::pic_draw` по видимым пунктам
+(240x40, grayed не отсекается — PicButton рисует интегратор); имя/статус
+пункта — `UiStatic::draw_string` интегратора. Banner (`DrawLogo logo.avi`)
+и background — не здесь (BackgroundBitmap B147 + B135 DrawLogo).
+Тесты: `34 passed; 0 failed; 0 ignored` (baseline 31 + 3 новых main_menu:
+draw/key recording MP-grayed, hazard/quit/disconnect, in-game Escape).
+

@@ -79,3 +79,15 @@
 - **Смаплено на канон (поведение сохранено)**: `Scale(&dyn UiGlobals)` -> `scale(ctx.scale_x(), ctx.scale_y())` (внутренние вызовы в `calc_position_impl`/`calc_sizes_impl` + 2 assert'а теста); `AddVertical(&Size)` -> `add_vertical(a.h)` и `AddHorizontal(&Size)` -> `add_horizontal(a.w)` (2 assert'а теста); `p += Size::new(10, 20)`/`p -= Size::new(4, 6)` -> `p += Point::new(10, 20)`/`p -= Point::new(4, 6)` (канонические `AddAssign<Point>`/`SubAssign<Point>`, тест); `p * 0.5` -> `p.scale(0.5, 0.5)`, `p / 2.0` -> явное `(coord as f32 / 2.0) as i32` (тест).
 - **Удалено как impl сверх канона (orphan rule, внутренних вызовов не было)**: `impl Add<Size>/Sub<Size>`, `impl Mul<f32>/Div<f32> for Point/Size`.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B149 cargo test`): `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `controls/BaseItem.cpp/.h`: REAL `CMenuBaseItem` (ctor квирк
+font=1/charSize=26, все виртуальные через трейт `MenuItem` с default-
+делегированием). Заглушки: `EventCallback` схлопнут в
+`Box<dyn FnMut(&mut CMenuBaseItem)>` (dedup с B136 при интеграции),
+`Parent` fat-pointer transmute.
+Интегратор: при dedup вернуть pExtra/IH-варианты EventSystem (B136);
+CMenuPicButton (B158) наследует этот базовый API.
+Тесты: `22 passed; 0 failed; 0 ignored` (baseline).
+

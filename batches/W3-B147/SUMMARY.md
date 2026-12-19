@@ -45,3 +45,14 @@ Crate: `batches/W3-B147/` (`w3_b147`, edition 2021, zero deps, `src/lib.rs`).
 - **Заменено (2)**: `Point`, `Size` — локальные определения удалены, `pub use xtypes::{Point, Size};`. Локальные `ZERO`/`new`/`scale` идентичны каноническим (receiver `scale(self,...)` у канона, тип `Copy` — единственный call-site `parent.size.scale(...)` без изменений).
 - **Оставлено локально (0)**: нет.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B147 cargo test`): `test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `controls/BackgroundBitmap.cpp/.h`: REAL Draw целиком
+(cover-масштабы, layout-парсер, splash-check) за `BackgroundBackend`.
+Заглушки: backend no-op дефолтами; `VidInit` в конце НЕ зовёт
+`BaseItem::VidInit` (нужен B149 — интегратор допишет вызов).
+Интегратор: `BackgroundBackend` поверх B135 (`PIC_Load/Set/Draw`,
+`COM_LoadFile`, `ClientInGame`, cvars, uiStatic alpha/scale).
+Тесты: `31 passed; 0 failed; 0 ignored` (baseline).
+

@@ -59,3 +59,13 @@ PASS 1: файлы только записаны, `cargo test` не запуск
 - Типов `Point`/`Size`/`Rect` в батче нет (ни определений, ни использований) — мигрировать нечего, только добавлена зависимость `xtypes`.
 - В `Cargo.toml` добавлена зависимость `xtypes = { path = "../../xash3d-rs/xtypes" }`.
 - Проверка: `CARGO_TARGET_DIR=/tmp/opencode/dedup2b-W3-B148 cargo test` — `9 passed; 0 failed` (+ doc-tests 0).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `BaseClientWindow.cpp/.h`: REAL ctor + KeyDown-override
+(Escape при своём стеке → KEY_GAME). Заглушки: `MenuBaseWindow` dedup-стаб
+(только name/stack), `NoopClientWindowBackend::base_key_down=false`
+(реальная база возвращает true на части ключей — подключить при интеграции).
+Интегратор: заменить стаб полным BaseWindow (B150 — вне scope).
+Тесты: `9 passed; 0 failed; 0 ignored` (baseline).
+

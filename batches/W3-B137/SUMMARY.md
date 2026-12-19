@@ -25,3 +25,11 @@ FIX PASS (2026-12-12): центральный прогон 2 passed / 1 failed (
 - Платформенные алиасы `stricmp`/`strnicmp`/`snprintf` (строки 68-73: `strcasecmp`/`strncasecmp` вне Win32, `_stricmp`/`_strnicmp`/`_snprintf` на Win32) не портируются при нуле зависимостей (нет libc) — интегратор маппит на свой libc-биндинг.
 - MSVC-шимы не портируются: `#pragma warning(disable: …)` (строки 28-34), `MY_COMPILER_SUCKS` → пустые `final`/`constexpr`/`override` (строки 36-53), `#undef bound` (55-57), include'ы C-runtime `assert.h`/`string.h`/`stdio.h`/`stdlib.h`/`math.h`/`ctype.h` (41-46).
 - `cmpfunc`: вызов только `unsafe`, указатели `a`/`b` валидны на время вызова (контракт `qsort` в C).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `extdll_menu.h`: REAL базовые typedef'ы (byte/BOOL/uint/
+cmpfunc). Заглушек нет; `#include menu_int.h` не портируется повторно
+(канон W2-B005). Интегратор: libc-адаптер для stricmp/snprintf по месту.
+Тесты: `3 passed; 0 failed; 0 ignored` (baseline).
+

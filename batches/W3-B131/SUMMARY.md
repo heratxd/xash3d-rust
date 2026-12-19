@@ -67,3 +67,14 @@ PASS 1: только запись файлов, `cargo test` не запуска
 
 - Фикс: `src/lib.rs:179` `let c: u8;` → `let mut c: u8;` (присваивание в skipwhite-цикле, строка 185). Других изменений нет.
 - Верификация: `cargo test` в `batches/W3-B131` — GREEN: 10 passed; 0 failed; 0 ignored (doc-tests: 0).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `CFGScript.cpp/.h`: REAL парсер (типы cvar, tokenize,
+load/parse) за `CfgScriptEngine` трейтом. Заглушки/отклонения:
+`localize()` по умолчанию тождественная (настоящая `L()` — движок),
+`CStringArrayModel::Update` no-op, `pLast` не хранится (append обходом).
+Интегратор: `CfgScriptEngine` → канонический `EngFuncs` (W3-B135:
+`COM_LoadFile/COM_ParseFile/COM_FreeFile/Con_DPrintf`) + `L()` из B139.
+Тесты: `10 passed; 0 failed; 0 ignored` (baseline).
+

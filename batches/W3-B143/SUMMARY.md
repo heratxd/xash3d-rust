@@ -145,3 +145,12 @@ Engine deps (dedup):
   `uchar16`, определение — `uchar32`: портировано определение.
 - Тесты (PASS 1): локально проверено `cargo test` (target в /tmp) —
   17 passed; центральный перезапуск — на стороне оркестратора.
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `unicode_strtools.cpp/.h`: REAL всё (декодеры/энкодеры
+UTF-8/16/32, tokenizer, классификатор). Заглушек нет; null-ветка
+`Q_UnicodeConvertT` намеренно не портирована (багнута в C, вызывающих нет).
+Интегратор: `WideCharClassifier` при нужде — обёртка над libc iswspace.
+Тесты: `17 passed; 0 failed; 0 ignored` (baseline).
+

@@ -80,3 +80,12 @@ GPL-баннер, логики нет (класс целиком inline в хе�
 - **Заменено (1)**: `Byte` — локальный алиас `u8` заменён на `pub use xtypes::byte as Byte;` (исходное публичное имя `Byte` сохранено, тип тождествен каноническому `byte=u8`).
 - **Оставлено локально (0)**: других дублей канонических типов в файле нет (`BYTE_B/G/R/A` — channel-номера `u8`, а не типы; `CColor`/`ColorWrap` — собственные типы, в каноне отсутствуют).
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B132 cargo test`): `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `Color.h/.cpp`: REAL всё (CColor rgba+init квирк, прокси
+`ColorWrap`→методы get/set). Заглушек нет; `Color.cpp` — только баннер.
+Интегратор: dedup `byte` с каноном; вызывающие места переписать на
+`get_*`/`set_*`.
+Тесты: `9 passed; 0 failed; 0 ignored` (baseline).
+

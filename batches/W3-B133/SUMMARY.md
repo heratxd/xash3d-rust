@@ -71,3 +71,11 @@
 - **Оставлено локально (0)**: нет. `Rect` в файле нет.
 - **Смаплено на канон**: тест `point_mul_div_float_truncates_toward_zero` переписан без операторов `Mul<f32>`/`Div<f32>` (канон их не покрывает, orphan rule): `* 0.5`/`* 2.0` -> `scale(s, s)`, `/ 3.0` -> явное `(coord as f32 / 3.0) as i32`; численные ожидания те же.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B133 cargo test`): `test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `Coord.h`: REAL Point/Size + scale с явными факторами.
+Заглушек нет; `Scale()` без глобалки (факторы параметрами). Dedup: канон
+Primitive.h (B140/xash3d-rs xtypes) — здесь kept-local impls.
+Тесты: `6 passed; 0 failed; 0 ignored` (baseline).
+

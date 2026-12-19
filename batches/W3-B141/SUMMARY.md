@@ -67,3 +67,13 @@ overload `Point/Size`, лимит 16 (17-й — только лог), pop на �
 - **Заменено (2)**: `Point`, `Size` — локальные определения удалены, `pub use xtypes::{Point, Size};`. Локальные impl содержали только `ZERO`/`new`, идентичные каноническим, — API вызовов не изменился.
 - **Оставлено локально (0)**: нет.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B141 cargo test`): `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `Scissor.cpp/.h`: REAL clip-математика (MAX_SCISSORS=16,
+crop с disjoint-quirk → отрицательный размер). Заглушка: `ScissorBackend`
+no-op (`NoopScissorBackend`) — GL за трейтом.
+Интегратор: один `ScissorState` на UI-поток + бекенд поверх
+`EngFuncs::PIC_EnableScissor/PIC_DisableScissor` (W3-B135).
+Тесты: `9 passed; 0 failed; 0 ignored` (baseline).
+

@@ -78,3 +78,15 @@
 - **Заменено (0)**: нет — определений и использований `Point`/`Size`/`Rect` в файле нет (grep по `Point` — 0 совпадений).
 - **Оставлено локально (0)**: нет таких типов.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B144 cargo test`): `test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `Utils.cpp/.h`: REAL чистые хелперы (цвета, строки, UTF-декодер
+`UtfProcessor`, con_utf_* свободные функции). Заглушек-todo нет (один
+`unreachable!()` в закрытой ветке). Движок за трейтами `UtfCharEngine` и др.
+Примечание: `con_utf_process_char` здесь thread-local, а тело B135 —
+process-global CON_UTF_* (как C++ static): интегратору один вариант.
+Интегратор: `UtfCharEngine` = B135 `EngFuncs::UtfProcessChar`; `ColorStrlen`
+баг оригинала (len-1 на ASCII) сохранён.
+Тесты: `16 passed; 0 failed; 0 ignored` (baseline).
+

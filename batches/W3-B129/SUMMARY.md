@@ -64,3 +64,15 @@ checked-арифметики/обрезок; загрузчик: успех, not
   к глобальному `uiStatic` (dedup-типы `Himage`, `PC_BUTTONCOUNT` заменить
   общими при склейке с `BtnsBMPTable.h`/`menu_int.h`).
 - Больше ничего: файл самодостаточен, зависимостей вне трейта нет.
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `Btns.cpp`: REAL всё — `UI_LoadBmpButtons` режет атлас
+`gfx/shell/btns_main.bmp` (высота кратна 78) на `#btns_N.bmp` через
+`BtnsEngine` трейт. Заглушек нет.
+Интегратор: `BtnsEngine` поверх `EngFuncs::COM_LoadFile/PIC_Load/Con_Printf`
+(W3-B135), `ButtonsStatic` привязать к `uiStatic.buttons_pics` (W3-B127);
+пикчи кнопок нужны `CMenuPicButton` (B158 — не этот scope, фасад B127
+рисует через `UiBackend::pic_draw` до неё).
+Тесты: `12 passed; 0 failed; 0 ignored` (baseline).
+

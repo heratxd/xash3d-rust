@@ -69,3 +69,14 @@
 (ASCII/backslash/кириллица/CP1252/table/len/maxout), CP1251-decode,
 COM_ParseFile, UTF16→UTF8, Localize_AddToDictionary (ok/нет файла/битый заголовок),
 полный load flow на mock-движке, fallback языка, CP1251-режим.
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `MenuStrings.h/.cpp`: REAL — 596 IDS констант, дефолтный
+словарь (14 непустых), хеш/L()/sprintf/UTF16→UTF8/CP1251. Заглушек нет;
+движок за `MenuStringsEngine` трейтом (дефолты no-op по контракту).
+Интегратор: `MenuStringsEngine` → `EngFuncs` W3-B135,
+`GameInfo{title,gamefolder}` свести с каноном; фасад главного меню (B127)
+зовёт `localize` = этой сборке `L()`.
+Тесты: `18 passed; 0 failed; 0 ignored` (baseline).
+

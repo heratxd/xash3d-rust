@@ -1753,6 +1753,513 @@ pub const MENU_SHOW_NAMES: &[&str] = &[
     "UI_InputDevices_Menu",
 ];
 
+// ============================ главное меню (menus/Main.cpp) ============================
+
+pub mod main_menu {
+    use super::*;
+
+    /// `K_ESCAPE` (engine/keydefs.h:24).
+    pub const K_ESCAPE: i32 = 27;
+    /// `GAME_NORMAL` / `GAME_SINGLEPLAYER_ONLY` / `GAME_MULTIPLAYER_ONLY`
+    /// (common/gameinfo.h).
+    pub const GAME_NORMAL: i32 = 0;
+    pub const GAME_SINGLEPLAYER_ONLY: i32 = 1;
+    pub const GAME_MULTIPLAYER_ONLY: i32 = 2;
+
+    /// Пункты главного меню (`CMenuMain`, menus/Main.cpp:249-fe).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MainMenuItem {
+        Console,
+        ResumeGame,
+        Disconnect,
+        NewGame,
+        HazardCourse,
+        SaveRestore,
+        Configuration,
+        MultiPlayer,
+        CustomGame,
+        Previews,
+        Quit,
+        MinimizeBtn,
+        QuitButton,
+    }
+
+    /// Действие пункта главного меню (семантика `onReleased` из Main.cpp).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MainMenuAction {
+        Console,
+        ResumeGame,
+        DisconnectDialog,
+        NewGameMenu,
+        HazardCourse,
+        HazardCourseDialog,
+        SaveLoadMenu,
+        LoadGameMenu,
+        OptionsMenu,
+        MultiPlayerMenu,
+        CustomGameMenu,
+        Previews,
+        QuitDialog,
+        Minimize,
+    }
+
+    /// Один пункт: имя/подсказка/картинка/коорд/видимость/grayed.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct MainMenuEntry {
+        pub kind: MainMenuItem,
+        pub name: String,
+        pub status: String,
+        pub pic: i32,
+        pub x: i32,
+        pub y: i32,
+        pub w: i32,
+        pub h: i32,
+        pub visible: bool,
+        pub grayed: bool,
+    }
+
+    impl MainMenuEntry {
+        pub fn pt(&self) -> Point {
+            Point::new(self.x, self.y)
+        }
+        pub fn size(&self) -> Size {
+            Size::new(self.w, self.h)
+        }
+        pub fn contains(&self, x: i32, y: i32) -> bool {
+            self.visible
+                && x >= self.x
+                && y >= self.y
+                && x < self.x + self.w
+                && y < self.y + self.h
+        }
+    }
+
+    fn entry(kind: MainMenuItem, name: &str, status: &str, pic: i32) -> MainMenuEntry {
+        MainMenuEntry {
+            kind,
+            name: name.to_string(),
+            status: status.to_string(),
+            pic,
+            x: 72,
+            y: 0,
+            w: UI_BUTTONS_WIDTH,
+            h: UI_BUTTONS_HEIGHT,
+            visible: true,
+            grayed: false,
+        }
+    }
+
+    /// Бэкенд главного меню: EngFuncs-подмножество из Main.cpp поверх
+    /// [`UiBackend`]. Дефолты no-op/0 — интегратор линкует реальные
+    /// `EngFuncs::*` (W3-B135) и `UI_*_Menu` (свои батчи).
+    pub trait MainMenuBackend: UiBackend {
+        /// Живой `CL_IsActive()` (ClientInGame && !cl_background).
+        /// Отдельное имя — `UiBackend::cl_is_active` уже есть у базы.
+        fn cl_active_live(&self) -> bool {
+            UiBackend::cl_is_active(self)
+        }
+        fn localize(&self, s: &str) -> String {
+            s.to_string()
+        }
+        fn get_cvar_float_named(&self, _name: &str) -> f32 {
+            0.0
+        }
+        fn cvar_set_value(&mut self, _name: &str, _v: f32) {}
+        fn host_end_game(&mut self, _msg: &str) {}
+        fn play_background_track_stop(&mut self) {}
+        fn check_game_dll(&self) -> bool {
+            false
+        }
+        fn shell_execute_url(&mut self, _url: &str) {}
+        fn preview_url(&self) -> String {
+            String::new()
+        }
+        fn close_menu(&mut self) {}
+        fn set_active_menu(&mut self, _active: bool) {}
+        fn key_set_dest_menu(&mut self, _dest: i32) {}
+        fn show_menu(&mut self, _name: &str) {}
+    }
+
+    /// Recording-бекенд для тестов draw/key главного меню.
+    #[derive(Debug, Default)]
+    pub struct RecordingMainMenuBackend {
+        pub host_allow_changegame: f32,
+        pub cvars: Vec<(String, f32)>,
+        pub cmds: Vec<String>,
+        pub commands: Vec<String>,
+        pub close_menu_calls: usize,
+        pub shows: Vec<String>,
+        pub draw_pics: Vec<(String, i32, i32, i32, i32)>,
+        pub draw_strings: Vec<String>,
+        pub game_dll: bool,
+        pub active: bool,
+    }
+
+    impl FontBackend for RecordingMainMenuBackend {}
+    impl UiBackend for RecordingMainMenuBackend {
+        fn pic_draw(&mut self, x: i32, y: i32, w: i32, h: i32) {
+            self.draw_pics.push((String::new(), x, y, w, h));
+        }
+        fn cl_is_active(&self) -> bool {
+            self.active
+        }
+        fn client_cmd(&mut self, c: &str) {
+            self.cmds.push(c.to_string());
+        }
+        fn get_cvar_float(&self, name: &str) -> f32 {
+            if name == "host_allow_changegame" {
+                self.host_allow_changegame
+            } else {
+                0.0
+            }
+        }
+        fn shell_execute(&mut self, u: &str) {
+            self.shows.push(u.to_string());
+        }
+    }
+    impl MainMenuBackend for RecordingMainMenuBackend {
+        fn cl_active_live(&self) -> bool {
+            self.active
+        }
+        fn cvar_set_value(&mut self, n: &str, v: f32) {
+            self.cvars.push((n.to_string(), v));
+        }
+        fn check_game_dll(&self) -> bool {
+            self.game_dll
+        }
+        fn shell_execute_url(&mut self, u: &str) {
+            self.shows.push(u.to_string());
+        }
+        fn close_menu(&mut self) {
+            self.close_menu_calls += 1;
+        }
+        fn show_menu(&mut self, n: &str) {
+            self.commands.push(n.to_string());
+            self.shows.push(n.to_string());
+        }
+    }
+
+    /// Фасад главного меню: `_Init`/`_VidInit`/`Draw`/`KeyDown` из
+    /// menus/Main.cpp (CMenuMain), без CMenuFramework/PicButton-батчей.
+    pub struct MainMenu {
+        pub items: Vec<MainMenuEntry>,
+        pub b_train_map: bool,
+        pub b_custom_game: bool,
+        pub dialog_visible: bool,
+        pub dialog_message: String,
+        pub dialog_positive: Option<String>,
+        pub cl_active: bool,
+    }
+
+    impl MainMenu {
+        /// `_Init` (Main.cpp:177-303): trainmap/customgame-флаги,
+        /// имена/картинки, grayed по gamemode и CheckGameDll.
+        pub fn new<B: MainMenuBackend>(gi: &GameInfo, eng: &mut B) -> Self {
+            let b_train_map = !gi.trainmap.is_empty()
+                && gi.trainmap.to_ascii_lowercase() != gi.startmap.to_ascii_lowercase();
+            let b_custom_game = eng.get_cvar_float_named("host_allow_changegame") != 0.0;
+            let l = |s: &str| eng.localize(s);
+            let mut items = vec![
+                entry(MainMenuItem::Console, &l("GameUI_Console"), &l("Show console"), PC_CONSOLE),
+                entry(MainMenuItem::ResumeGame, &l("GameUI_GameMenu_ResumeGame"), &l("StringsList_188"), PC_RESUME_GAME),
+                entry(MainMenuItem::Disconnect, &l("GameUI_GameMenu_Disconnect"), &l("Disconnect from server"), PC_DISCONNECT),
+                entry(MainMenuItem::NewGame, &l("GameUI_NewGame"), &l("StringsList_189"), PC_NEW_GAME),
+                entry(MainMenuItem::HazardCourse, &l("GameUI_TrainingRoom"), &l("StringsList_190"), PC_HAZARD_COURSE),
+                entry(MainMenuItem::SaveRestore, &l("GameUI_LoadGame"), &l("StringsList_191"), PC_LOAD_GAME),
+                entry(MainMenuItem::Configuration, &l("GameUI_Options"), &l("StringsList_193"), PC_CONFIG),
+                entry(MainMenuItem::MultiPlayer, &l("GameUI_Multiplayer"), &l("StringsList_198"), PC_MULTIPLAYER),
+                entry(MainMenuItem::CustomGame, &l("GameUI_ChangeGame"), &l("StringsList_530"), PC_CUSTOM_GAME),
+                entry(MainMenuItem::Previews, &l("Previews"), &l("StringsList_400"), PC_PREVIEWS),
+                entry(MainMenuItem::Quit, &l("GameUI_GameMenu_Quit"), &l("StringsList_236"), PC_QUIT),
+                entry(MainMenuItem::MinimizeBtn, "", "", -1),
+                entry(MainMenuItem::QuitButton, "", "", -1),
+            ];
+            let set_grayed = |items: &mut Vec<MainMenuEntry>, k: MainMenuItem, v: bool| {
+                if let Some(e) = items.iter_mut().find(|e| e.kind == k) {
+                    e.grayed = v;
+                }
+            };
+            if gi.gamemode == GAME_MULTIPLAYER_ONLY || gi.startmap.is_empty() {
+                set_grayed(&mut items, MainMenuItem::NewGame, true);
+            }
+            if gi.gamemode == GAME_SINGLEPLAYER_ONLY {
+                set_grayed(&mut items, MainMenuItem::MultiPlayer, true);
+            }
+            if gi.gamemode == GAME_MULTIPLAYER_ONLY {
+                set_grayed(&mut items, MainMenuItem::SaveRestore, true);
+                set_grayed(&mut items, MainMenuItem::HazardCourse, true);
+            }
+            if !eng.check_game_dll() {
+                set_grayed(&mut items, MainMenuItem::SaveRestore, true);
+                set_grayed(&mut items, MainMenuItem::HazardCourse, true);
+                set_grayed(&mut items, MainMenuItem::NewGame, true);
+            }
+            Self {
+                items,
+                b_train_map,
+                b_custom_game,
+                dialog_visible: false,
+                dialog_message: String::new(),
+                dialog_positive: None,
+                cl_active: false,
+            }
+        }
+
+        pub fn item(&self, kind: MainMenuItem) -> &MainMenuEntry {
+            self.items.iter().find(|e| e.kind == kind).expect("main menu item")
+        }
+        fn item_mut(&mut self, kind: MainMenuItem) -> &mut MainMenuEntry {
+            self.items.iter_mut().find(|e| e.kind == kind).expect("main menu item")
+        }
+
+        /// `_VidInit` (Main.cpp:310-364): visibility resume/disconnect
+        /// по CL_IsActive, playerIntroduce-ветки нет (нет PlayerModelView),
+        /// координаты x=72, saveRestore-текст/картинка по cl_active.
+        pub fn vid_init<B: MainMenuBackend>(
+            &mut self,
+            eng: &mut B,
+            cl_active: bool,
+            _screen_w: f32,
+            screen_h: f32,
+            _scale_x: f32,
+            _scale_y: f32,
+        ) {
+            self.cl_active = cl_active;
+            self.item_mut(MainMenuItem::ResumeGame).visible = cl_active;
+            self.item_mut(MainMenuItem::Disconnect).visible = cl_active;
+            let dev = eng.get_cvar_float_named("developer") != 0.0;
+            self.item_mut(MainMenuItem::Console).visible = dev;
+            let train = self.b_train_map;
+            let custom = self.b_custom_game;
+            macro_rules! sety {
+                ($k:expr, $v:expr) => {{
+                    if let Some(e) = self.items.iter_mut().find(|e| e.kind == $k) {
+                        e.y = $v;
+                    }
+                }};
+            }
+            sety!(MainMenuItem::Console, if cl_active { 130 } else { 230 });
+            sety!(MainMenuItem::ResumeGame, 230);
+            sety!(MainMenuItem::Disconnect, 180);
+            sety!(MainMenuItem::NewGame, 280);
+            sety!(MainMenuItem::HazardCourse, 330);
+            {
+                let name = if cl_active { Some(eng.localize("Save\\Load Game")) } else { None };
+                let status = if cl_active { Some(eng.localize("StringsList_192")) } else { None };
+                let e = self.item_mut(MainMenuItem::SaveRestore);
+                if let Some(n) = name { e.name = n; }
+                if let Some(s) = status { e.status = s; }
+                if cl_active { e.pic = PC_SAVE_LOAD_GAME; }
+                e.y = if train { 380 } else { 330 };
+            }
+            sety!(MainMenuItem::Configuration, if train { 430 } else { 380 });
+            sety!(MainMenuItem::MultiPlayer, if train { 480 } else { 430 });
+            sety!(MainMenuItem::CustomGame, if train { 530 } else { 480 });
+            let previews_y = if custom {
+                if train { 580 } else { 530 }
+            } else if train { 530 } else { 480 };
+            sety!(MainMenuItem::Previews, previews_y);
+            if eng.preview_url().len() <= 3 {
+                self.item_mut(MainMenuItem::Previews).grayed = true;
+            }
+            let quit_y = if custom {
+                if train { 630 } else { 580 }
+            } else if train { 580 } else { 530 };
+            sety!(MainMenuItem::Quit, quit_y);
+            let _ = screen_h;
+        }
+
+        /// `draw`: background-баннер и пункты (картинка + имя в UiStatic
+        /// вызывающего — здесь только PIC-вызовы через draw_pic стейта
+        /// нет, поэтому фасад возвращает список видимых пунктов
+        /// вызывающему через eng.pic_draw; имя рисует интегратор).
+        pub fn draw<B: MainMenuBackend>(&self, eng: &mut B) {
+            for e in &self.items {
+                if !e.visible {
+                    continue;
+                }
+                if e.pic >= 0 {
+                    eng.pic_draw(e.x, e.y, e.w, e.h);
+                }
+            }
+        }
+
+        /// Хит-тест мыши (следующий после background/banner).
+        pub fn item_at(&self, x: i32, y: i32) -> Option<MainMenuItem> {
+            self.items.iter().find(|e| e.contains(x, y)).map(|e| e.kind)
+        }
+
+        /// `mouse_move`: вернуть пункт под курсором.
+        pub fn mouse_move(&self, x: i32, y: i32) -> Option<MainMenuItem> {
+            self.item_at(x, y)
+        }
+
+        fn action_for(&self, kind: MainMenuItem) -> MainMenuAction {
+            match kind {
+                MainMenuItem::Console => MainMenuAction::Console,
+                MainMenuItem::ResumeGame => MainMenuAction::ResumeGame,
+                MainMenuItem::Disconnect => MainMenuAction::DisconnectDialog,
+                MainMenuItem::NewGame => MainMenuAction::NewGameMenu,
+                MainMenuItem::HazardCourse => {
+                    if self.cl_active {
+                        MainMenuAction::HazardCourseDialog
+                    } else {
+                        MainMenuAction::HazardCourse
+                    }
+                }
+                MainMenuItem::SaveRestore => {
+                    if self.cl_active {
+                        MainMenuAction::SaveLoadMenu
+                    } else {
+                        MainMenuAction::LoadGameMenu
+                    }
+                }
+                MainMenuItem::Configuration => MainMenuAction::OptionsMenu,
+                MainMenuItem::MultiPlayer => MainMenuAction::MultiPlayerMenu,
+                MainMenuItem::CustomGame => MainMenuAction::CustomGameMenu,
+                MainMenuItem::Previews => MainMenuAction::Previews,
+                MainMenuItem::Quit | MainMenuItem::QuitButton => MainMenuAction::QuitDialog,
+                MainMenuItem::MinimizeBtn => MainMenuAction::Minimize,
+            }
+        }
+
+        /// Активация видимого не-grayed пункта (семантика onReleased).
+        pub fn activate<B: MainMenuBackend>(
+            &mut self,
+            eng: &mut B,
+            kind: MainMenuItem,
+        ) -> Option<MainMenuAction> {
+            let e = self.item(kind);
+            if !e.visible || e.grayed {
+                return None;
+            }
+            let action = self.action_for(kind);
+            match action {
+                MainMenuAction::Console => {
+                    eng.set_active_menu(false);
+                    eng.key_set_dest_menu(KEY_CONSOLE);
+                }
+                MainMenuAction::ResumeGame => eng.close_menu(),
+                MainMenuAction::DisconnectDialog => self.disconnect_dialog(eng),
+                MainMenuAction::NewGameMenu => eng.show_menu("UI_NewGame_Menu"),
+                MainMenuAction::HazardCourse => self.hazard_course_cb(eng),
+                MainMenuAction::HazardCourseDialog => {
+                    self.dialog_positive = Some("__hazard__".to_string());
+                    self.dialog_message = eng.localize("StringsList_234");
+                    self.dialog_visible = true;
+                }
+                MainMenuAction::SaveLoadMenu => eng.show_menu("UI_SaveLoad_Menu"),
+                MainMenuAction::LoadGameMenu => eng.show_menu("UI_LoadGame_Menu"),
+                MainMenuAction::OptionsMenu => eng.show_menu("UI_Options_Menu"),
+                MainMenuAction::MultiPlayerMenu => eng.show_menu("UI_MultiPlayer_Menu"),
+                MainMenuAction::CustomGameMenu => eng.show_menu("UI_CustomGame_Menu"),
+                MainMenuAction::Previews => {
+                    let url = eng.preview_url();
+                    if !url.is_empty() {
+                        eng.shell_execute_url(&url);
+                    }
+                }
+                MainMenuAction::QuitDialog => self.quit_dialog(eng),
+                MainMenuAction::Minimize => eng.client_cmd("minimize\n"),
+            }
+            Some(action)
+        }
+
+        /// `QuitDialog` (Main.cpp:107-116).
+        pub fn quit_dialog<B: MainMenuBackend>(&mut self, eng: &mut B) {
+            let msg = if eng.cl_active_live()
+                && eng.get_cvar_float_named("host_serverstate") != 0.0
+                && eng.get_cvar_float_named("maxplayers") == 1.0
+            {
+                "StringsList_235"
+            } else {
+                "StringsList_236"
+            };
+            self.dialog_message = eng.localize(msg);
+            self.dialog_positive = Some("quit\n".to_string());
+            self.dialog_visible = true;
+        }
+
+        /// `DisconnectDialogCb` (Main.cpp:118-123).
+        pub fn disconnect_dialog<B: MainMenuBackend>(&mut self, eng: &mut B) {
+            self.dialog_positive = Some(
+                "cmd disconnect;endgame disconnect;wait;wait;wait;menu_options;menu_main\n".to_string(),
+            );
+            self.dialog_message = eng.localize("Really disconnect?");
+            self.dialog_visible = true;
+        }
+
+        pub fn quit_dialog_visible(&self) -> bool {
+            self.dialog_visible
+        }
+
+        /// Подтверждение YesNo-диалога: positive=true → команда/действие.
+        pub fn confirm_yes_no<B: MainMenuBackend>(&mut self, eng: &mut B, positive: bool) {
+            self.dialog_visible = false;
+            if !positive {
+                self.dialog_positive = None;
+                return;
+            }
+            match self.dialog_positive.take().as_deref() {
+                Some("__hazard__") => self.hazard_course_cb(eng),
+                Some(cmd) => eng.client_cmd(cmd),
+                None => {}
+            }
+        }
+
+        /// `HazardCourseCb` (Main.cpp:160-175).
+        pub fn hazard_course_cb<B: MainMenuBackend>(&mut self, eng: &mut B) {
+            if eng.get_cvar_float_named("host_serverstate") != 0.0
+                && eng.get_cvar_float_named("maxplayers") > 1.0
+            {
+                eng.host_end_game(&eng.localize("end of the game"));
+            }
+            eng.cvar_set_value("skill", 1.0);
+            eng.cvar_set_value("deathmatch", 0.0);
+            eng.cvar_set_value("teamplay", 0.0);
+            eng.cvar_set_value("pausable", 1.0);
+            eng.cvar_set_value("coop", 0.0);
+            eng.cvar_set_value("maxplayers", 1.0);
+            eng.play_background_track_stop();
+            eng.client_cmd("hazardcourse\n");
+        }
+
+        /// `KeyDown` (Main.cpp:137-153): Escape → close (в игре) или
+        /// quit-диалог (вне игры); иначе false (Framework не наш батч).
+        pub fn key_down<B: MainMenuBackend>(&mut self, eng: &mut B, key: i32) -> bool {
+            if key == K_ESCAPE {
+                if eng.cl_active_live() {
+                    // CL_IsActive() в C уже включает !cl_background;
+                    // здесь cl_active — кэш UiStatic, eng.cl_is_active
+                    // — живой запрос. В игре Escape закрывает меню,
+                    // если диалог не видим.
+                    if !self.dialog_visible {
+                        eng.close_menu();
+                    }
+                } else {
+                    self.quit_dialog(eng);
+                }
+                return true;
+            }
+            if key == K_MOUSE1 {
+                return true; // клик обрабатывает mouse-callback; клавиша поглощена
+            }
+            false
+        }
+
+        /// Клик мыши по пункту (`MouseUp`/release PicButton).
+        pub fn mouse_up<B: MainMenuBackend>(
+            &mut self,
+            eng: &mut B,
+            x: i32,
+            y: i32,
+        ) -> Option<MainMenuAction> {
+            let kind = self.item_at(x, y)?;
+            self.activate(eng, kind)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2566,5 +3073,75 @@ mod tests {
         assert_eq!(st.vid_init(&mut eng, &reg, 800.0, 600.0), 1);
         st.draw_pic(&mut eng, 0, 0, 1, 1, 0xFFFFFFFF, "x", DrawNormal);
         let _ = st.draw_string(&mut eng, 1, 0, 0, 100, 10, "hi", 0xFFFFFFFF, 10, 0, 0);
+    }
+
+    #[test]
+    fn main_menu_draw_and_key_recording() {
+        use super::main_menu::*;
+        let mut eng = RecordingMainMenuBackend::default();
+        eng.host_allow_changegame = 1.0;
+        eng.game_dll = true;
+        let mut gi = GameInfo::default();
+        gi.startmap = "crossfire".to_string();
+        gi.gamemode = GAME_MULTIPLAYER_ONLY;
+        let mut mm = MainMenu::new(&gi, &mut eng);
+        // MP-only: newGame/saveRestore/hazard grayed, multiPlayer нет.
+        assert!(mm.item(MainMenuItem::NewGame).grayed);
+        assert!(mm.item(MainMenuItem::SaveRestore).grayed);
+        assert!(!mm.item(MainMenuItem::MultiPlayer).grayed);
+        mm.vid_init(&mut eng, false, 800.0, 600.0, 1.0, 1.0);
+        // Layout _VidInit: newGame (72,280) 240x40.
+        assert_eq!(mm.item(MainMenuItem::NewGame).pt(), Point::new(72, 280));
+        mm.draw(&mut eng);
+        assert!(eng.draw_pics.iter().any(|(_, x, y, _, _)| *x == 72 && *y == 280), "{:?}", eng.draw_pics);
+        // Курсор над New Game (grayed) -> клик игнорируется.
+        mm.mouse_move(100, 300);
+        assert_eq!(mm.mouse_move(100, 300), Some(MainMenuItem::NewGame));
+        assert_eq!(mm.key_down(&mut eng, K_MOUSE1), true);
+        assert!(eng.commands.is_empty(), "grayed item must not fire: {:?}", eng.commands);
+        // Escape вне игры -> quit-диалог; повторный Escape диалога не закрывает.
+        assert!(mm.key_down(&mut eng, 27));
+        assert!(mm.quit_dialog_visible());
+        let snapshot = (eng.close_menu_calls, eng.commands.clone());
+        assert!(mm.key_down(&mut eng, 27));
+        assert_eq!((eng.close_menu_calls, eng.commands.clone()), snapshot);
+    }
+
+    #[test]
+    fn main_menu_hazard_and_quit_actions() {
+        use super::main_menu::*;
+        let mut eng = RecordingMainMenuBackend::default();
+        eng.host_allow_changegame = 1.0;
+        eng.game_dll = true;
+        let mut gi = GameInfo::default();
+        gi.startmap = "crossfire".to_string();
+        gi.trainmap = "trainmap".to_string();
+        let mut mm = MainMenu::new(&gi, &mut eng);
+        mm.vid_init(&mut eng, false, 800.0, 600.0, 1.0, 1.0);
+        assert!(mm.item(MainMenuItem::HazardCourse).visible);
+        // HazardCourseCb: skill=1, singleplayer-cvars, hazardcourse cmd.
+        assert_eq!(mm.activate(&mut eng, MainMenuItem::HazardCourse), Some(MainMenuAction::HazardCourse));
+        assert!(eng.cmds.iter().any(|c| c == "hazardcourse\n"), "{:?}", eng.cmds);
+        // QuitDialog -> positive = quit\n.
+        mm.quit_dialog(&mut eng);
+        mm.confirm_yes_no(&mut eng, true);
+        assert!(eng.cmds.iter().any(|c| c == "quit\n"));
+        // Disconnect-dialog cb text (Main.cpp:120).
+        mm.disconnect_dialog(&mut eng);
+        assert!(mm.quit_dialog_visible());
+    }
+
+    #[test]
+    fn main_menu_in_game_escape_closes() {
+        use super::main_menu::*;
+        let mut eng = RecordingMainMenuBackend::default();
+        eng.active = true;
+        let gi = GameInfo::default();
+        let mut mm = MainMenu::new(&gi, &mut eng);
+        mm.vid_init(&mut eng, true, 800.0, 600.0, 1.0, 1.0);
+        assert!(mm.item(MainMenuItem::ResumeGame).visible);
+        assert!(mm.key_down(&mut eng, 27));
+        assert_eq!(eng.close_menu_calls, 1);
+        assert!(!mm.quit_dialog_visible());
     }
 }

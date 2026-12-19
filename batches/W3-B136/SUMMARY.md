@@ -36,3 +36,15 @@ Standalone-крейт `w3_b136`, edition 2021, ноль зависимостей
 - `p_extra: *mut c_void` публичен, как в C: жизненный цикл extra-объектов и командных строк — на интеграторе (в C это `const char*` из RES/статик).
 - Имя события (`szName`): в C его пишет `CMenuItemsHolder::RegisterNamedEvent` (другой батч); здесь только `set_name_ptr`/`name_matches` (null != null).
 - Счётчики C++ методов: 6 конструкторов + `operator bool` + `operator()` + 6 `operator=` (2 null-перегрузки слиты в 1) + `Reset` + `SetCommand` + `NoopCb` + 2 командных статика = 19; в Rust покрыты все (null-пара — одна функция).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `EventSystem.h/.cpp`: REAL диспатч 4 видов колбэков
+(old/void/IH/void-IH + command). Заглушки: без зарегистрированного
+handler'а командный `call()` no-op (движка в крейте нет); null-parent/
+null-self — no-op вместо UB; `CMenuItemsHolder` непрозрачный dedup.
+Интегратор: `register_client_cmd_handler` → `EngFuncs::ClientCmd` (W3-B135);
+parent-*mut на настоящий ItemsHolder (B156 — вне scope, фасад B127 не
+зависит).
+Тесты: `10 passed; 0 failed; 1 ignored` (baseline).
+

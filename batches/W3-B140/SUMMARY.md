@@ -38,3 +38,13 @@ Standalone-крейт `w3_b140`, edition 2021, ноль зависимостей
   - `Size` — kept-local: has inherent impls `add_vertical/AddVertical`, `add_horizontal/AddHorizontal`, `scale_with/Scale` + trait-impls `Add/Sub/Mul<f32>/Div<f32>` и ручные `PartialEq/Eq/Hash`. Про баг `Size::eq` (`self.w == other.w && self.w == other.w`, `h` игнорируется, `Primitive.h:171`): в этой волне он сохранён verbatim именно потому, что `Size` оставлен локальным; при будущей дедупликации переход на derived `Eq/Hash` канона осознанно отклоняется от C++ (исправляет баг) — как задокументировано в `DEDUP_SURVEY.md`.
   - `Rect { pt, sz }` — kept-local: has inherent impls `is_inside`/`IsInside` (канонические `new(x,y,w,h)`/`from_point_size` совпадают) + `impl From<(Point, Size)>`.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B140 cargo test`): `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Тест `size_eq_bug_verbatim` по-прежнему проходит (баг сохранён локально).
+
+## MAINUI MENU (2026-12-19, аудит)
+
+Аудит против `Primitive.h`: REAL — Point/Size/Rect, операторы, QMF/QM
+флаги, bound/Q_min/Q_max. Заглушек нет; баги оригинала сохранены
+(`Size PartialEq` игнорирует h; `Point-Size` прибавляет). `Scale()`
+требует факторы параметрами (глобалка uiStatic — B127).
+Интегратор: dedup Point/Size/Rect в один канон (xtypes).
+Тесты: `9 passed; 0 failed; 0 ignored` (baseline).
+

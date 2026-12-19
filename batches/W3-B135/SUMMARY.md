@@ -111,3 +111,53 @@ NULL/0, `PIC_Size`, `PIC_Draw_point` → (-1,-1), `RandomFloat`,
   принимают `const char*` при табличном `char*`; закомментированный
   `HostError` (строка 168) не портирован (есть акцессор поля).
 - PASS 1: `cargo test` не запускался — проверка на оркестраторе.
+
+## MAINUI MENU (2026-12-19, закрыты 11 todo! EngineCallback тел)
+
+Было: 11 `todo!` decl-only стабов. Стало: тела по
+`xash3d/mainui/EngineCallback.cpp:20-94`.
+- `PIC_Set`/`FillRGBA`: `a *= alphaFactor` при `enableAlphaFactor` → `pfn*`.
+- `DrawLogo`: подавлен при включённом факторе, иначе `pfnDrawLogo`.
+- `DrawCharacter`: прямой форвард (фактор не трогает ulRGBA).
+- `DrawSetTextColor`: `color = PackRGBA` в static `ENG_TEXT_COLOR`.
+- `DrawConsoleString`: бокс до края экрана, `GetFontTall`, `QM_TOPLEFT`,
+  через `ENG_FONT_MGR`; без бекенда — 0.
+- `ConsoleStringLen`/`ConsoleCharacterHeight`: `GetTextSize`/`GetFontTall`;
+  без бекенда — (0,0)/0.
+- `UtfProcessChar/MoveLeft/MoveRight`: порт `Con_Utf*` из Utils.cpp:435-555
+  (состояние в статиках `CON_UTF_M/K/UC`).
+
+Интегратор-спека (новые pub, сигнатуры дословно):
+```rust
+pub struct EngCallbackUiState { pub enable_alpha_factor: bool, pub alpha_factor: f32,
+    pub h_console_font: c_int, pub screen_width: f32, pub screen_height: f32 }
+pub static mut ENG_CALLBACK_UI: EngCallbackUiState;   // зеркало uiStatic (W3-B127)
+pub static mut ENG_TEXT_COLOR: u32;                    // file-static color, :50
+pub trait EngFontManager {
+    fn get_font_tall(&mut self, font: c_int) -> c_int;
+    fn get_text_size(&mut self, font: c_int, text: *const c_char, wide: *mut c_int, tall: *mut c_int);
+    fn ui_draw_string(&mut self, font: c_int, x: c_int, y: c_int, w: c_int, h: c_int,
+        text: *const c_char, col: u32, char_h: c_int, justify: u32, flags: u32) -> c_int;
+}
+pub struct NullEngFontManager;                         // tall 0, size (0,0), draw 0
+pub static mut ENG_FONT_MGR: Option<*mut dyn EngFontManager>;
+pub unsafe fn set_eng_font_manager(mgr: *mut dyn EngFontManager);
+pub unsafe fn clear_eng_font_manager();
+pub const fn pack_rgba_cb(r: c_int, g: c_int, b: c_int, a: c_int) -> u32;
+pub fn scale_alpha_cb(alpha: c_int, enable: bool, factor: f32) -> c_int;
+pub fn con_utf_process_char(input: c_int) -> c_int;
+pub fn con_utf_move_left(s: *const c_char, pos: c_int) -> c_int;
+pub fn con_utf_move_right(s: *const c_char, pos: c_int, length: c_int) -> c_int;
+pub fn con_utf_reset();
+// EngFuncs::PIC_Set(HIMAGE,c_int,c_int,c_int,c_int) / FillRGBA(..) /
+// DrawLogo(*const c_char,f32,f32,f32,f32) / DrawCharacter(..) /
+// DrawConsoleString(c_int,c_int,*const c_char)->c_int /
+// DrawSetTextColor(c_int,c_int,c_int,c_int) /
+// ConsoleStringLen(*const c_char,*mut c_int,*mut c_int) /
+// ConsoleCharacterHeight()->c_int / UtfProcessChar/MoveLeft/MoveRight
+```
+Примечание безопасности: `CON_UTF_*` — process-global статикс как в C++
+(не thread-local; у W3-B144 thread-local вариант — dedup у интегратора).
+Тесты: `3 passed; 0 failed; 0 ignored` (baseline 2 + 1 recording:
+alpha-scale/logo-suppress/character/color/font-geometry/UTF).
+
