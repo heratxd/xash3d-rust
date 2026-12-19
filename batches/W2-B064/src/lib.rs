@@ -4258,7 +4258,8 @@ impl Server {
         let (smins, smaxs) = if hull_number == 1 {
             ([-16.0, -16.0, -36.0], [16.0, 16.0, 36.0])
         } else { ([0.0; 3], [0.0; 3]) };
-        self.combine_trace_box(hooks, from, to, ent_index, smins, smaxs, Some(ent_index), world)
+        // Цель трейса — не ignore: клипим только её (ignore не нужен).
+        self.combine_trace_box(hooks, from, to, usize::MAX, smins, smaxs, Some(ent_index), world)
     }
 
     /// `pfnTraceMonsterHull` минимум (world + entity AABB): свип-бокс

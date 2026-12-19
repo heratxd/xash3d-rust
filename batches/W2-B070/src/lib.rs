@@ -692,6 +692,10 @@ pub struct RealSvInitHost {
     pub clear_world_count: u32,
     pub physics_count: u32,
     pub delta_init_count: u32,
+    /// DELTA.LST: распарсенные таблицы игры (W2-B064); пусто = builtin.
+    pub delta_tables: w2_b064::DeltaTables,
+    /// DELTA.LST: ошибка парсинга последнего `delta_init` (пусто = ок/нет файла).
+    pub delta_lst_error: String,
     pub cl_drop_count: u32,
     pub sv_shutdown_count: u32,
     pub stop_sounds_count: u32,
@@ -808,6 +812,8 @@ impl RealSvInitHost {
             clear_world_count: 0,
             physics_count: 0,
             delta_init_count: 0,
+            delta_tables: w2_b064::DeltaTables::default(),
+            delta_lst_error: String::new(),
             cl_drop_count: 0,
             sv_shutdown_count: 0,
             stop_sounds_count: 0,
@@ -1080,6 +1086,11 @@ impl RealSvInitHost {
             let mut frame = w2_b069::GameFrame { dllapi: &hs.dllapi, state: st };
             Some(w2_b069::game_frame_step(&mut frame, time, frametime))
         }
+    }
+
+    /// DELTA.LST: активные поля таблицы для кодеков (parsed thắng, иначе builtin).
+    pub fn delta_fields_for(&self, table: &str) -> Vec<w2_b064::DeltaField> {
+        self.delta_tables.fields_for(table, false)
     }
 
     pub fn handshake_live_game_dll(&mut self, call_game_init: bool) -> Result<String, String> {
@@ -2026,7 +2037,42 @@ impl SvInitHost for RealSvInitHost {
     fn delta_init(&mut self) {
         self.delta_init_count += 1;
         self.record("delta_init".to_string());
+        // DELTA.LST: читаем `<gamedir>/delta.lst` через FS хоста (+ прямой
+        // fallback по кандидатам, как карта). Нет файла/ошибка парсинга —
+        // честный builtin (ошибка в delta_lst_error, без паники).
+        self.delta_tables = w2_b064::DeltaTables::default();
+        self.delta_lst_error.clear();
+        let mut loaded: Option<Vec<u8>> = None;
+        for cand in ["delta.lst", "valve/delta.lst"] {
+            if let Some(b) = self.fs.load_file(cand, false) {
+                loaded = Some(b);
+                break;
+            }
+        }
+        if loaded.is_none() {
+            for dir in self.world_game_dir_candidates() {
+                if let Ok(b) = std::fs::read(dir.join("delta.lst")) {
+                    loaded = Some(b);
+                    break;
+                }
+            }
+        }
+        if let Some(bytes) = loaded {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            match w2_b064::DeltaTables::parse(&text) {
+                Ok(t) => {
+                    let n = t.tables.len();
+                    self.delta_tables = t;
+                    self.record(format!("delta_lst:tables={n}"));
+                }
+                Err(e) => {
+                    self.delta_lst_error = e.clone();
+                    self.record(format!("delta_lst_err:{e}"));
+                }
+            }
+        }
     }
+
     fn cl_drop(&mut self) {
         self.cl_drop_count += 1;
         self.record("cl_drop".to_string());

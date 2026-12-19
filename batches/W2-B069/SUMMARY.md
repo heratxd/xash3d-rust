@@ -511,3 +511,73 @@ Baseline до: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069var cargo test` — GREE
 - Не-x86_64: variadic-слоты падают в plain fallback без подстановки.
 - Ширина/точность в выводе не применяются (пропускаются): `%08.3f` печатается как `{v}`.
 - `ClientPrintf`/`ClientCommand` ent-индекс считается по указателю в пул; указатель вне пула → ent=-1.
+
+## TRACETEXTURE+CLIP
+
+Baseline до: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069tt cargo test` —
+**GREEN, 25 unit + 1 integration passed / 0 failed**. B064 baseline: **27+1 GREEN**.
+
+### Реализовано
+
+**1. TraceTexture (реальный `SV_TraceTexture`-минимум).**
+`BspWorldHulls.tex_surfaces: Vec<BspTexSurface>` — заполняется в
+`from_brush_model` из граней world-сабмодели 0:
+`submodels[0].firstface..+numfaces` → `MSurface{plane, texinfo, flags}`
+(`SURF_PLANEBACK` разворачивает normal/dist: `(-n, -dist)`) →
+`texinfo_names[texinfo]` (texinfo→textures из W2-B054 public API) +
+полигон (`surfedges→edges→vertexes`, знак surfedge выбирает конец).
+`trace_texture_name(endpos)`: ближайшая грань по `|dot(n,endpos)-dist|`
+в пределах `TEX_PLANE_EPS=1.0`; грань, чей полигон реально содержит
+точку (проекция на плоскость, доминантная ось отброшена, ray-cast +
+ребро=внутри), выигрывает у плоскостного фолбэка; tie — первая грань.
+Грани без имени пропускаются; точка дальше эпсилона от всех плоскостей
+или `tex_surfaces` пуст → `""` честно.
+Живой awp_lego_2: `live trace_texture_name="blue_small"` (пол спавна) —
+старый ассерт `""` в `tests/bsp_traces.rs` заменён на непустоту.
+
+**2. TraceModel/TraceMonsterHull — entity-clip.**
+`SpawnState::bsp_trace_model(v1,v2,hull,ent_index)` (слот 35) и
+`bsp_trace_monster_hull(v1,v2,ent_index,skip_index)` (слот 33):
+world-трейс (hull k / бокс ent) + `clip_entities` — slab-entry сегмента
+в AABB сущности (зеркало W2-B064 `trace_move_local`/`seg_aabb_entry`),
+расширенный на свип-бокс трейса (Минковский: центр в
+`[aabb_min-sweep_maxs, aabb_max-sweep_mins]`). Скипы как в B064/C:
+world(0), free, SOLID_NOT/TRIGGER, ignore/skip, owner-пары, zero-size
+touch против sized свипа; `t==0`/`t>=1` — не хит. TraceModel клипит
+только целевую сущность (AABB-аппроксимация сабмодели/студии —
+точного hull-клипа нет). Победитель — ближайший хит; **tie → world**
+(как `combine_trace` в B064). `pHit`/`trace_ent` теперь указывают на
+edict сущности-хита (раньше всегда worldspawn/NULL).
+
+**3. fInWater.**
+`BspTraceOut.inwater` + константы CONTENTS_* + `is_water_contents`
+(-3/-4/-5). `BspWorldHulls` обогащает каждый трейс после hull-вызова:
+`inwater = is_water_contents(point_contents(endpos))` (hull0).
+Пробрасывается в `TraceRec.inwater` → `TraceResult.f_in_water`,
+`globals.trace_inwater` и слот `TraceResult` (оффсет 12; раньше
+хардкод 0). Без BSP — `false` честно.
+
+### Тесты (новые, 3 unit; прежних 25 сохранены)
+
+- `bsp_trace_texture_synthetic_plane_and_polygon` — синтетический пол
+  z=0, грань 100×100 `synthetic/floor`: точка на плоскости → имя;
+  конец трейса вниз → имя; точка на z=500 → `""`.
+- `bsp_trace_model_and_monster_hull_entity_clip_nearer_than_wall` —
+  ent2 AABB [50..60] на пути: TraceModel бьёт ent2 (endpos x≈50),
+  TraceMonsterHull тоже; мимо бокса — fraction=1; вниз на пол — world.
+- `bsp_trace_inwater_from_end_contents` — hull0 front=WATER(-3):
+  трейс с концом в воде → inwater=true (и `f_in_water=1` через
+  `trace_to_result`); старт в solid → false.
+
+Проверка: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069tt cargo test` —
+**GREEN, 28 unit + 1 integration passed / 0 failed** (+0 doc).
+
+### Осталось (интегратору)
+
+- Точный hull-клип по brush-сабмоделям/студиям вместо AABB (TraceModel);
+  area-tree (`SV_ClipToLinks`-полный обход) вместо пул-перебора.
+- hull2/hull3 по-прежнему не трейсятся отдельно (world_for: только
+  hull1 → бокс, остальное → hull0-точка).
+- Текстура сущности (не world) в TraceTexture не ищется (C: тоже
+  только world по endpos — ок); `fInOpen` по-прежнему консервативная 1.
+- Гравитация Toss захардкожена 800 (прежний REMAINING).

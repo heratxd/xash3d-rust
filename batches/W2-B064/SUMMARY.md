@@ -211,6 +211,68 @@ Some(0), endpos}`; промах → `ent: None, endpos=to`. Entity-полови�
 при загруженной карте (сейчас поведение по умолчанию не тронуто);
 brush-сабмодели/студии и area-tree клип — прежний периметр.
 
+## TRACETEXTURE+CLIP
+
+Baseline до: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064tt cargo test` —
+**GREEN, 27 unit + 1 integration passed / 0 failed**. B069 baseline: **25+1 GREEN**.
+
+(Texture-часть — только в B069: там `SpawnState`/`BspWorldHulls`
+с `tex_surfaces`; здесь хука текстур нет, и добавлять не стали.)
+
+### Реализовано
+
+**2. TraceModel/TraceMonsterHull — entity-clip со свипом.**
+`Server::trace_model(hooks, from, to, hull, ent_index, world)` и
+`trace_monster_hull(hooks, from, to, ent_index, skip, world)`:
+композит над существующим `trace_move_local` — новый
+`trace_move_local_box` с float-свипом и фильтром «только эта сущность»
+(Minkowski: центр пути в `[absmin-maxs, absmax-mins]`; пустой свип =
+прежний point-режим со скипом sized-passer/zero-size). Скипы C
+(`SV_ClipToLinks`): world, free/invalid, SOLID_NOT/TRIGGER,
+ignore, owner-пары. Цель TraceModel больше не является ignore
+(фикс: проходил `ent_index` и как ignore, и как only → никогда не
+клипился). Ближайший хит выигрывает; **tie → world (хук-хит)**, как
+`combine_trace`. World-половины: `Server::hook_trace_hull` /
+`hook_trace_box` — для `BspTraceHook` настоящие hull/box трейсы,
+иначе нейтральный `trace_move`. У `BspTraceHook` добавлены hull1
+(`world_hull1` из `from_brush_model`, GI-бокс игрока) и методы
+`trace_hull(k)`/`trace_box(mins,maxs)` (hull2/hull3 отдельно не
+трейсятся — как и раньше, остальное → hull0-точка).
+
+**3. fInWater.**
+`TraceRes.inwater: bool` (аддитивно; все конструкторы обновлены,
+дефолт нейтрального трейта — `false`). `BspTraceHook` ставит флаг по
+концу трейса: `is_water_contents(point_contents(endpos))`
+(WATER=-3/SLIME=-4/LAVA=-5; константы CONTENTS_* добавлены).
+Entity-хит в `combine_trace_box` обогащается через
+`EngineHooks::point_contents` (новый хук-метод, дефолт EMPTY;
+у `BspTraceHook` — настоящий hull0 contents). Стек-переполнение
+рекурсии `point_contents` при внедрении найдено тестом cross_ent
+и исправлено (прямой вызов world).
+
+### Тесты (новые, 2 unit; прежних 27 сохранены)
+
+- `bsp_hook_trace_model_monster_hull_entity_nearer_than_wall` —
+  ent2 AABB [50..60]: TraceModel бьёт ent2 (endpos x≈50) раньше
+  свободного конца; TraceMonsterHull тоже; мимо — промах; tie с
+  world-полом (z=0 точно) держит world (`ent=Some(0)`).
+- `bsp_hook_inwater_from_end_contents` — hull0 front=WATER(-3):
+  конец в воде → `inwater=true` при `ent=None`; старт в solid → false.
+
+Проверка: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064tt cargo test` —
+**GREEN, 31 unit + 1 integration (bsp_cross_ent) passed / 0 failed**
+(+0 doc; в прогоне также конкурентный `tests/delta_lst_live.rs` из
+параллельного прохода — зелёный, не мой).
+
+### Осталось (интегратору)
+
+- Точный hull-клип по brush-сабмоделям/студиям вместо AABB
+  (TraceModel only-сущность клипится по absmin/absmax); area-tree
+  вместо `trace_ents()`-перебора.
+- hull2/hull3 отдельно не трейсятся (см. выше).
+- Texture здесь нет (B069) — если нужен `SV_TraceTexture` на стороне
+  cross-ent, звать `BspWorldHulls::trace_texture_name` (B069).
+
 ## DELTA.LST
 
 Baseline до правок: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064lst cargo test` —
