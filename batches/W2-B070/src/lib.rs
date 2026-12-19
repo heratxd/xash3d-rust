@@ -1210,6 +1210,10 @@ impl RealSvInitHost {
             st as *mut _
         };
 
+        // DELTA.LST LIVE: C-массивы delta_t тел pfnDelta* — из текущих
+        // таблиц хоста (delta_init мог не вызываться — таблицы мог выставить
+        // интегратор напрямую в pub-поле).
+        rebuild_delta_t_registry(&self.delta_tables);
         // (2) globals + spawn bodies on the handshake table
         let static_mapname = self.spawn_static_mapname();
         let max_clients_val: i32 = self.cvars.variable_integer("maxplayers").clamp(1, 32);
@@ -1252,6 +1256,15 @@ impl RealSvInitHost {
             // SAFETY: hs.handle — живой dlopen; символ g_engfuncs в BSS
             // DLL (ReGameDLL копирует таблицу memcpy 0x4f0 в GiveFnptrs).
             w2_b069::install_spawn_enginefuncs_with_dll_copy(&mut hs.enginefuncs, state_ptr, dll_copy);
+            // DELTA.LST LIVE: поверх тел W2-B069 — pfnDelta* с C-сигнатурами
+            // (delta_t*, name|index) и реестром из delta_tables (host-таблица
+            // и частная копия DLL, как сам install выше).
+            patch_delta_enginefuncs(&mut hs.enginefuncs);
+            if dll_copy != 0 {
+                // SAFETY: dll_copy — живой символ g_engfuncs DLL (см. выше).
+                let copy = unsafe { &mut *(dll_copy as *mut w2_b069::EngineFuncs) };
+                patch_delta_enginefuncs(copy);
+            }
             (
                 hs.dllapi.pfn_spawn(),
                 hs.dllapi.pfn_key_value(),
@@ -1529,6 +1542,205 @@ impl RealSvInitHost {
         for name in self.cvars.names().to_vec() {
             self.mirror_cvar_to_cmd(&name);
         }
+    }
+}
+
+// ============================ DELTA.LST LIVE WIRING ============================
+// C: `SV_InitGame` -> `Delta_Init()` (sv_init.c:664) парсит `<gamedir>/delta.lst`
+// (`Delta_InitFields`, net_encode.c:737) в глобальные `delta_info_t` таблицы;
+// файловая таблица побеждает, hard-coded `movevars_t` — только когда в файле
+// нет секции `movevars_t` (`Delta_Init`, net_encode.c:779). W2-B064 зеркалит
+// это в `DeltaTables::fields_for` (parsed wins, иначе `builtin_delta_fields`).
+// Трейт `EngineHooks::delta_fields` живёт в W2-B064 (не в W2-B069: там
+// `ServerHostHooks` delta_fields не имеет) — живой хост обязан его
+// переопределить таблицами из `delta_init` (контракт W2-B064:1362).
+// Слоты pfnDelta* в W2-B069 имели 1-аргументные стабы; C-сигнатуры —
+// `(delta_t*, name|index)` (eiface.h:236-243). Патчим их после
+// `install_spawn_enginefuncs_with_dll_copy` телами с верными сигнатурами
+// поверх C-layout массива `delta_t` (net_encode.h:60) из загруженных таблиц.
+
+/// C `delta_t` (net_encode.h:60-70), `#[repr(C)]` — layout 1-в-1.
+#[repr(C)]
+struct CDeltaT {
+    name: *const u8,
+    offset: i32,
+    size: i32,
+    flags: i32,
+    multiplier: f32,
+    post_multiplier: f32,
+    bits: i32,
+    b_inactive: i32,
+}
+
+/// Один зарегистрированный массив `delta_t[]` таблицы (C `dt->pFields`).
+/// Имена полей — NUL-терминированные боксы: `&'static str` из W2-B064
+/// годится лишь до конца строки в rodata (CStr читал бы дальше).
+struct DeltaTArray {
+    #[allow(dead_code)] // читает только delta_t_base_for (тесты/диспетчер)
+    table: String,
+    names: Vec<Box<[u8]>>,
+    fields: Box<[CDeltaT]>,
+}
+
+thread_local! {
+    static DELTA_T_REGISTRY: std::cell::RefCell<Vec<DeltaTArray>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Перестроить реестр C-массивов из текущих таблиц хоста. Старые массивы
+/// дропаются (диспетчера custom-encode в live-пути ещё нет — указатели
+/// никто не держит; позовёт B069-сторона при появлении диспетчера).
+fn rebuild_delta_t_registry(tables: &w2_b064::DeltaTables) {
+    let mut arrays = Vec::with_capacity(tables.tables.len());
+    for def in &tables.tables {
+        let fields = tables.fields_for(&def.name, false);
+        let names: Vec<Box<[u8]>> = fields
+            .iter()
+            .map(|f| {
+                let mut b = f.name.as_bytes().to_vec();
+                b.push(0);
+                b.into_boxed_slice()
+            })
+            .collect();
+        let ct: Vec<CDeltaT> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| CDeltaT {
+                name: names[i].as_ptr(),
+                offset: f.offset,
+                size: f.size,
+                flags: f.flags,
+                multiplier: f.multiplier,
+                post_multiplier: f.post_multiplier,
+                bits: f.bits,
+                b_inactive: f.inactive as i32,
+            })
+            .collect();
+        arrays.push(DeltaTArray { table: def.name.clone(), names, fields: ct.into_boxed_slice() });
+    }
+    DELTA_T_REGISTRY.with(|r| *r.borrow_mut() = arrays);
+}
+
+/// База массива `delta_t[]` таблицы (для тел pfnDelta* и тестов).
+#[allow(dead_code)] // пока только тесты; диспетчер custom-encode — за B069
+fn delta_t_base_for(table: &str) -> Option<*mut CDeltaT> {
+    DELTA_T_REGISTRY.with(|r| {
+        let reg = r.borrow();
+        reg.iter()
+            .find(|a| a.table.eq_ignore_ascii_case(table) && !a.fields.is_empty())
+            .map(|a| a.fields.as_ptr() as *mut CDeltaT)
+    })
+}
+
+fn delta_cstr(ptr: *const u8) -> Option<Vec<u8>> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: вызывающий (DLL) отдаёт NUL-terminated имя поля по контракту C.
+    Some(unsafe { std::ffi::CStr::from_ptr(ptr as *const i8) }.to_bytes().to_vec())
+}
+
+fn delta_field_name_eq(fld: &CDeltaT, name: &[u8]) -> bool {
+    if fld.name.is_null() {
+        return false;
+    }
+    // SAFETY: имена — NUL-терминированные боксы реестра (см. DeltaTArray).
+    unsafe { std::ffi::CStr::from_ptr(fld.name as *const i8) }.to_bytes() == name
+}
+
+fn with_delta_array<R>(pfields: *mut CDeltaT, f: impl FnOnce(&mut [CDeltaT]) -> R) -> Option<R> {
+    if pfields.is_null() {
+        return None;
+    }
+    DELTA_T_REGISTRY.with(|r| {
+        let mut reg = r.borrow_mut();
+        let arr = reg
+            .iter_mut()
+            .find(|a| !a.fields.is_empty() && a.fields.as_ptr() as *mut CDeltaT == pfields)?;
+        Some(f(&mut arr.fields))
+    })
+}
+
+/// C `Delta_SetField` (net_encode.c:1956): `bInactive=false` по имени.
+extern "C" fn delta_set_field_c(pfields: *mut CDeltaT, fieldname: *const u8) {
+    let Some(name) = delta_cstr(fieldname) else { return };
+    if name.is_empty() {
+        return;
+    }
+    let _ = with_delta_array(pfields, |arr| {
+        for fld in arr.iter_mut() {
+            if delta_field_name_eq(fld, &name) {
+                fld.b_inactive = 0;
+                return;
+            }
+        }
+    });
+}
+
+/// C `Delta_UnsetField`: `bInactive=true` по имени.
+extern "C" fn delta_unset_field_c(pfields: *mut CDeltaT, fieldname: *const u8) {
+    let Some(name) = delta_cstr(fieldname) else { return };
+    if name.is_empty() {
+        return;
+    }
+    let _ = with_delta_array(pfields, |arr| {
+        for fld in arr.iter_mut() {
+            if delta_field_name_eq(fld, &name) {
+                fld.b_inactive = 1;
+                return;
+            }
+        }
+    });
+}
+
+/// C `Delta_FindField`: индекс в массиве таблицы или -1.
+extern "C" fn delta_find_field_c(pfields: *mut CDeltaT, fieldname: *const u8) -> std::os::raw::c_int {
+    let Some(name) = delta_cstr(fieldname) else { return -1 };
+    if name.is_empty() {
+        return -1;
+    }
+    with_delta_array(pfields, |arr| {
+        arr.iter().position(|fld| delta_field_name_eq(fld, &name)).map(|i| i as std::os::raw::c_int).unwrap_or(-1)
+    })
+    .unwrap_or(-1)
+}
+
+/// C `Delta_SetFieldByIndex`: `bInactive=false` по индексу, границы проверены.
+extern "C" fn delta_set_field_by_index_c(pfields: *mut CDeltaT, field_number: std::os::raw::c_int) {
+    let _ = with_delta_array(pfields, |arr| {
+        if field_number >= 0 && (field_number as usize) < arr.len() {
+            arr[field_number as usize].b_inactive = 0;
+        }
+    });
+}
+
+/// C `Delta_UnsetFieldByIndex`: `bInactive=true` по индексу.
+extern "C" fn delta_unset_field_by_index_c(pfields: *mut CDeltaT, field_number: std::os::raw::c_int) {
+    let _ = with_delta_array(pfields, |arr| {
+        if field_number >= 0 && (field_number as usize) < arr.len() {
+            arr[field_number as usize].b_inactive = 1;
+        }
+    });
+}
+
+/// Патч слотов pfnDelta* поверхности `EngineFuncs` (host-таблица и/или
+/// DLL-копия `g_engfuncs`) телами выше. Слот 129 `pfnDeltaAddEncoder`
+/// не трогаем (тело W2-B069): регистрация в `dt->userCallback` и вызов
+/// custom-encode из кодеков — периметр W2-B069/B064 (см. отчёт).
+fn patch_delta_enginefuncs(table: &mut w2_b069::EngineFuncs) {
+    table.set_by_name("pfnDeltaSetField", delta_set_field_c as *const () as usize);
+    table.set_by_name("pfnDeltaUnsetField", delta_unset_field_c as *const () as usize);
+    table.set_by_name("pfnDeltaFindField", delta_find_field_c as *const () as usize);
+    table.set_by_name("pfnDeltaSetFieldByIndex", delta_set_field_by_index_c as *const () as usize);
+    table.set_by_name("pfnDeltaUnsetFieldByIndex", delta_unset_field_by_index_c as *const () as usize);
+}
+
+/// Живой кодек W2-B064 поверх загруженных таблиц: `delta_fields` отдаёт
+/// поля `delta.lst`, отсутствующую таблицу — builtin (семантика
+/// `DeltaTables::fields_for`, `large_coord=false` как у дефолта трейта).
+impl w2_b064::EngineHooks for RealSvInitHost {
+    fn delta_fields(&mut self, table: &str) -> Vec<w2_b064::DeltaField> {
+        self.delta_fields_for(table)
     }
 }
 
@@ -2071,6 +2283,8 @@ impl SvInitHost for RealSvInitHost {
                 }
             }
         }
+        // Тела pfnDelta* (spawn-install) видят те же таблицы, что и кодек.
+        rebuild_delta_t_registry(&self.delta_tables);
     }
 
     fn cl_drop(&mut self) {
@@ -4040,6 +4254,113 @@ mod tests {
         let mut fs = w2_b045::Filesystem::with_basedir("");
         fs.add_game_directory(game_s, w2_b045::FS_GAMEDIR_PATH);
         RealSvInitHost::new(fs)
+    }
+
+    /// DELTA.LST LIVE: после `delta_init` (CS16_DIR, иначе
+    /// /home/heratxd/Games/cs16) живой `EngineHooks::delta_fields` хоста
+    /// отдаёт поля из `cstrike/delta.lst`, не builtin; отсутствующая в
+    /// файле таблица (`movevars_t`) — builtin-фолбэк, как C `Delta_Init`.
+    /// Тела pfnDelta* поверх C-массива находят/активируют поля по имени.
+    #[test]
+    fn delta_lst_live_enginehooks_fields_for() {
+        let root = std::env::var("CS16_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/home/heratxd/Games/cs16"));
+        if !root.join("cstrike/delta.lst").is_file() {
+            eprintln!("SKIP: delta.lst not found under {root:?} (set CS16_DIR)");
+            return;
+        }
+        // FS как sibling_fs БЕЗ gamedir (basedir=root): delta_init обязан
+        // найти файл прямым fallback-чтением по кандидатам с liblist.gam.
+        let root_s = root.to_string_lossy().into_owned();
+        let mut fs = w2_b045::Filesystem::with_basedir(&root_s);
+        fs.add_plain_path(&format!("{root_s}/"), 0);
+        let mut host = RealSvInitHost::new(fs);
+        host.delta_init();
+        assert!(host.delta_lst_error.is_empty(), "{}", host.delta_lst_error);
+        assert!(!host.delta_tables.tables.is_empty(), "delta.lst не загрузился: {:?}", host.events);
+        assert!(host.has_event("delta_lst:tables="), "{:?}", host.events);
+        assert!(host.delta_tables.get("movevars_t").is_none(), "в CS delta.lst нет movevars_t");
+        // inherent-сокращение до trait-займа: те же поля из файла.
+        assert_eq!(host.delta_fields_for("usercmd_t")[0].bits, 9);
+
+        {
+            // Трейт-путь живого кодека W2-B064.
+            let hooks: &mut dyn w2_b064::EngineHooks = &mut host;
+            let uc = hooks.delta_fields("usercmd_t");
+            let uc_builtin = w2_b064::builtin_delta_fields("usercmd_t", false);
+            assert_eq!(uc.len(), 15, "CS delta.lst usercmd_t: 15 полей, builtin 16");
+            assert_eq!(uc.len(), uc_builtin.len() - 1);
+            assert_eq!(uc[0].name, "lerp_msec");
+            assert_eq!(uc[0].bits, 9);
+            assert_eq!(uc[0].flags, w2_b064::DT_SHORT);
+            assert_ne!(uc[0].bits, uc_builtin[0].bits);
+
+            let ent = hooks.delta_fields("entity_state_t");
+            assert_eq!(ent[0].name, "animtime", "первое поле CS-файла, builtin[0]=entityType");
+            assert_ne!(ent[0].name, w2_b064::builtin_delta_fields("entity_state_t", false)[0].name);
+            let origin0 = ent.iter().find(|f| f.name == "origin[0]").expect("origin[0]");
+            assert_eq!(origin0.flags, w2_b064::DT_FLOAT | w2_b064::DT_SIGNED);
+            assert_eq!(origin0.bits, 16);
+            assert_eq!(origin0.multiplier, 8.0);
+
+            // Нет таблицы в файле -> builtin (C: movevars только hard-coded).
+            let mv = hooks.delta_fields("movevars_t");
+            assert_eq!(mv.len(), w2_b064::builtin_delta_fields("movevars_t", false).len());
+            assert!(!mv.is_empty());
+
+            // Roundtrip через дефолты трейта = кодек реально на lst-полях.
+            let from = w2_b064::UserCmd::default();
+            let mut to = w2_b064::UserCmd::default();
+            to.lerp_msec = 42;
+            to.msec = 20;
+            to.buttons = 513;
+            to.forwardmove = 100.0;
+            let mut buf = w2_b064::BitBuf::new();
+            hooks.write_delta_usercmd(&mut buf, &from, &to);
+            let mut r = w2_b064::BitReader::new(buf.data.clone());
+            let mut out = w2_b064::UserCmd::default();
+            hooks.read_delta_usercmd(&mut r, &from, &mut out);
+            assert_eq!(out.lerp_msec, 42);
+            assert_eq!(out.msec, 20);
+            assert_eq!(out.buttons, 513);
+            assert_eq!(out.forwardmove, 100.0);
+        }
+
+        // pfnDelta*-тела поверх реестра (патч слотов spawn-install):
+        // find по имени = индекс в CS-таблице entity_state_t.
+        let mut table = w2_b069::EngineFuncs::ZEROED;
+        patch_delta_enginefuncs(&mut table);
+        for n in [
+            "pfnDeltaSetField",
+            "pfnDeltaUnsetField",
+            "pfnDeltaFindField",
+            "pfnDeltaSetFieldByIndex",
+            "pfnDeltaUnsetFieldByIndex",
+        ] {
+            assert_ne!(table.slot_by_name(n), Some(0), "слот {n} не пропатчен");
+            assert_ne!(table.slot_by_name(n), None, "слот {n} отсутствует");
+        }
+        let base = delta_t_base_for("entity_state_t").expect("реестр entity_state_t");
+        let find_addr = table.slot_by_name("pfnDeltaFindField").unwrap();
+        let find_fn: extern "C" fn(*mut CDeltaT, *const u8) -> std::os::raw::c_int =
+            unsafe { std::mem::transmute(find_addr) };
+        assert_eq!(find_fn(base, b"animtime\0".as_ptr()), 0);
+        assert_eq!(find_fn(base, b"origin[0]\0".as_ptr()), 2);
+        assert_eq!(find_fn(base, b"no_such_field\0".as_ptr()), -1);
+        assert_eq!(find_fn(std::ptr::null_mut(), b"animtime\0".as_ptr()), -1);
+        // set/unset по имени и индексу крутят bInactive в C-массиве.
+        delta_unset_field_c(base, b"origin[0]\0".as_ptr());
+        assert_eq!(unsafe { (*base.add(2)).b_inactive }, 1);
+        delta_set_field_c(base, b"origin[0]\0".as_ptr());
+        assert_eq!(unsafe { (*base.add(2)).b_inactive }, 0);
+        delta_unset_field_by_index_c(base, 0);
+        assert_eq!(unsafe { (*base).b_inactive }, 1);
+        delta_set_field_by_index_c(base, 0);
+        assert_eq!(unsafe { (*base).b_inactive }, 0);
+        delta_unset_field_by_index_c(base, 9999); // вне границ — молча, без паники
     }
 
     #[test]
