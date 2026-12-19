@@ -2560,6 +2560,19 @@ pub struct RealClientHost {
     // ---- CL_GAME / VIEWMODEL (w2_b018 ClGame + HudState) ----
     /// Игровое состояние клиента (HUD/viewent/weaponseq).
     pub cl_game: w2_b018::ClGame,
+    // LIVE CLIENT DLL bodies (install_live_client_engfuncs): слоты
+    // cl_enginefunc_t поверх этого хоста (thread-local указатель, как
+    // SpawnState в W2-B069). Хэндлы SPR_Load: (numframes, width, height)
+    // из заголовка .spr (per-frame размеры — следующим чанком с GL).
+    pub client_spr_handles: Vec<(i32, i32, i32)>,
+    pub client_cvar_slots: Vec<ClientCvarSlot>,
+    pub client_commands: Vec<(String, usize)>,
+    pub client_user_msgs: Vec<(String, usize)>,
+    pub client_events: Vec<(String, usize)>,
+    pub client_cmd_log: Vec<String>,
+    pub client_game_dir_cstr: std::ffi::CString,
+    pub client_level_cstr: std::ffi::CString,
+    pub client_rng_state: u64,
     /// Загруженная viewmodel текущего оружия (v_ak47 по умолчанию).
     pub viewmodel: Option<w2_b018::LoadedViewModel>,
     /// Попытка загрузки viewmodel уже делалась (guard на кадр).
@@ -2588,7 +2601,19 @@ impl RealClientHost {
     /// filesystem (directory created if missing, game directory added).
     pub fn new(gamedir: impl AsRef<Path>) -> std::io::Result<Self> {
         let transport = UdpTransport::bind_loopback()?;
-        Self::with_transport(gamedir, transport)
+        let mut h = Self::with_transport(gamedir, transport)?;
+        h.arm_client_host_ptr();
+        Ok(h)
+    }
+
+    /// Вооружить thread-local указатель на этот хост ДО загрузки клиентской
+    /// DLL: `Initialize` органической client.dll уже внутри себя зовёт
+    /// `Game_HookEvents` (слоты на стабах копии ещё не патчены — телам
+    /// нужен только указатель на хост).
+    pub fn arm_client_host_ptr(&mut self) {
+        CLIENT_HOST_RAW.with(|c| c.set(self as *mut Self));
+        self.client_game_dir_cstr =
+            std::ffi::CString::new(self.game_folder_name.as_str()).unwrap_or_default();
     }
 
     pub fn with_transport(gamedir: impl AsRef<Path>, transport: UdpTransport) -> std::io::Result<Self> {
@@ -2718,6 +2743,15 @@ impl RealClientHost {
             sound_sdl: None,
             sound_init_done: false,
             cl_game: w2_b018::ClGame::default(),
+            client_spr_handles: Vec::new(),
+            client_cvar_slots: Vec::new(),
+            client_commands: Vec::new(),
+            client_user_msgs: Vec::new(),
+            client_events: Vec::new(),
+            client_cmd_log: Vec::new(),
+            client_game_dir_cstr: std::ffi::CString::new("cstrike").expect("static"),
+            client_level_cstr: std::ffi::CString::new("").expect("static"),
+            client_rng_state: 0x9E3779B97F4A7C15,
             viewmodel: None,
             viewmodel_tried: false,
             disconnect_engine_calls: 0,
@@ -5408,5 +5442,496 @@ pub fn brush_to_render_model(brush: &w2_b054::BrushModel) -> w3_b020::Model {
         has_lightdata: !brush.lightdata.is_empty(),
         firstmodelsurface,
         nummodelsurfaces,
+    }
+}
+
+// ============================== LIVE CLIENT DLL BODIES ==============================
+// Тела слотов `cl_enginefunc_t` поверх RealClientHost (mirror серверных
+// spawn_bodies в W2-B069): thread-local указатель на хост, install патчит
+// host-таблицу ClGame И приватную копию в DLL (org: символ `gEngfuncs`;
+// хак-обёртка client_amd64: `g_eng` хранит указатель на нашу таблицу —
+// патч host-таблицы её покрывает). Вариадические слоты (Con_Printf) —
+// пока plain-тела: хвостовые аргументы игнорируются (SysV caller сам
+// держит стек), naked-подстановка значений — следующим чанком.
+
+/// Зеркало `cvar_t` (common/cvardef.h:29-36) для pfnRegisterVariable/
+/// pfnGetCvarPointer: клиент хранит указатель и читает name/string/value.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ClientCvarMirror {
+    pub name: *const std::ffi::c_char,
+    pub string: *mut std::ffi::c_char,
+    pub flags: i32,
+    pub value: f32,
+    pub next: *mut ClientCvarMirror,
+}
+/// Один клиентский cvar: живые строки (Box<CString> — адреса стабильны) +
+/// зеркало, которое видит DLL.
+#[derive(Debug)]
+pub struct ClientCvarSlot {
+    pub name: Box<std::ffi::CString>,
+    pub string: Box<std::ffi::CString>,
+    pub mirror: Box<ClientCvarMirror>,
+}
+
+thread_local! {
+    static CLIENT_HOST_RAW: std::cell::Cell<*mut RealClientHost> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+mod client_bodies {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    fn host() -> &'static mut RealClientHost {
+        let p = CLIENT_HOST_RAW.with(|c| c.get());
+        debug_assert!(!p.is_null(), "client body called before install");
+        unsafe { &mut *p }
+    }
+    fn cstr(p: *const c_char) -> String {
+        if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+    fn host_dyn(h: &mut RealClientHost) -> *mut dyn w2_b043::ConsoleHost {
+        // SAFETY: тот же объект; register/set зовут только host.msg(),
+        // который cvars не трогает (зеркало серверного паттерна).
+        h as *mut RealClientHost as *mut dyn w2_b043::ConsoleHost
+    }
+    fn sync_cvar(h: &mut RealClientHost, name: &str) {
+        let Some(c) = h.cvars.find(name) else { return };
+        let (s, v, f) = (c.string.clone(), c.value, c.flags);
+        let slot = h
+            .client_cvar_slots
+            .iter_mut()
+            .find(|s| s.name.to_string_lossy() == name);
+        let slot = match slot {
+            Some(s) => s,
+            None => {
+                let nm = Box::new(std::ffi::CString::new(name).unwrap_or_default());
+                let st = Box::new(std::ffi::CString::new(s.as_str()).unwrap_or_default());
+                let mut m = Box::new(ClientCvarMirror {
+                    next: std::ptr::null_mut(),
+                    name: std::ptr::null(),
+                    string: std::ptr::null_mut(),
+                    flags: 0,
+                    value: 0.0,
+                });
+                m.name = nm.as_ptr();
+                m.string = st.as_ptr() as *mut c_char;
+                h.client_cvar_slots.push(ClientCvarSlot { name: nm, string: st, mirror: m });
+                h.client_cvar_slots.iter_mut().find(|s| s.name.to_string_lossy() == name).expect("just pushed")
+            }
+        };
+        if slot.string.to_string_lossy() != s {
+            *slot.string = std::ffi::CString::new(s.as_str()).unwrap_or_default();
+            slot.mirror.string = slot.string.as_ptr() as *mut c_char;
+        }
+        slot.mirror.value = v;
+        slot.mirror.flags = f;
+    }
+    fn mirror_ptr(h: &mut RealClientHost, name: &str) -> *mut c_void {
+        sync_cvar(h, name);
+        match h.client_cvar_slots.iter_mut().find(|s| s.name.to_string_lossy() == name) {
+            Some(s) => &mut *s.mirror as *mut ClientCvarMirror as *mut c_void,
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    extern "C" fn spr_load(name: *const c_char) -> i32 {
+        let h = host();
+        let n = cstr(name);
+        let Some(buf) = h.fs.load_file(&n, false) else { return 0 };
+        match w3_b021::parse_dsprite_header(&buf) {
+            Ok(hdr) => {
+                h.client_spr_handles.push((hdr.numframes.max(0), hdr.bounds[0], hdr.bounds[1]));
+                h.client_spr_handles.len() as i32
+            }
+            Err(_) => 0,
+        }
+    }
+    extern "C" fn spr_frames(hspr: i32) -> i32 {
+        let h = host();
+        h.client_spr_handles.get((hspr - 1).max(0) as usize).filter(|_| hspr > 0).map(|s| s.0).unwrap_or(0)
+    }
+    extern "C" fn spr_height(hspr: i32, _frame: i32) -> i32 {
+        let h = host();
+        h.client_spr_handles.get((hspr - 1).max(0) as usize).filter(|_| hspr > 0).map(|s| s.2).unwrap_or(0)
+    }
+    extern "C" fn spr_width(hspr: i32, _frame: i32) -> i32 {
+        let h = host();
+        h.client_spr_handles.get((hspr - 1).max(0) as usize).filter(|_| hspr > 0).map(|s| s.1).unwrap_or(0)
+    }
+    extern "C" fn get_screen_info(pscrinfo: *mut w2_b018::SCREENINFO) -> i32 {
+        let h = host();
+        if !pscrinfo.is_null() {
+            let mut info = w2_b018::SCREENINFO::default();
+            info.iSize = std::mem::size_of::<w2_b018::SCREENINFO>() as i32;
+            info.iWidth = if h.vid_width > 0 { h.vid_width } else { 800 };
+            info.iHeight = if h.vid_height > 0 { h.vid_height } else { 600 };
+            info.iFlags = h.cl_game.scr_info.iFlags;
+            unsafe { std::ptr::write(pscrinfo, info) };
+        }
+        1
+    }
+    extern "C" fn register_variable(name: *const c_char, value: *const c_char, flags: c_int) -> *mut c_void {
+        let h = host();
+        let n = cstr(name);
+        let v = cstr(value);
+        let var = w2_b043::Cvar::new(&n, &v, flags, None);
+        let hd = host_dyn(h);
+        // SAFETY: указатель на тот же хост; вызов нематериализован,
+        // борроу не живёт через register_variable.
+        unsafe { h.cvars.register_variable(&mut *hd, var) };
+        mirror_ptr(h, &n)
+    }
+    extern "C" fn get_cvar_float(name: *const c_char) -> f32 {
+        let h = host();
+        h.cvars.variable_value(&cstr(name))
+    }
+    static EMPTY_CSTR: [u8; 1] = [0];
+    extern "C" fn get_cvar_string(name: *const c_char) -> *const c_char {
+        let h = host();
+        let n = cstr(name);
+        if h.cvars.find(&n).is_none() {
+            return EMPTY_CSTR.as_ptr() as *const c_char;
+        }
+        let p = mirror_ptr(h, &n) as *const ClientCvarMirror;
+        if p.is_null() {
+            EMPTY_CSTR.as_ptr() as *const c_char
+        } else {
+            unsafe { (*p).string as *const c_char }
+        }
+    }
+    extern "C" fn get_cvar_pointer(name: *const c_char) -> *mut c_void {
+        let h = host();
+        let n = cstr(name);
+        if h.cvars.find(&n).is_none() {
+            return std::ptr::null_mut();
+        }
+        mirror_ptr(h, &n)
+    }
+    extern "C" fn cvar_set_value(name: *const c_char, value: f32) {
+        let h = host();
+        let n = cstr(name);
+        let v = value.to_string();
+        let hd = host_dyn(h);
+        unsafe { h.cvars.set(&mut *hd, &n, &v) };
+        sync_cvar(h, &n);
+    }
+    extern "C" fn cvar_set(name: *const c_char, value: *const c_char) {
+        let h = host();
+        let n = cstr(name);
+        let v = cstr(value);
+        let hd = host_dyn(h);
+        unsafe { h.cvars.set(&mut *hd, &n, &v) };
+        sync_cvar(h, &n);
+    }
+    extern "C" fn add_command(name: *const c_char, func: *mut c_void) -> c_int {
+        let h = host();
+        let n = cstr(name);
+        h.client_commands.push((n.clone(), func as usize));
+        let _ = h.cmds.add_command(&n, |_css: &mut w2_b039::CmdSystem| {}, "");
+        1
+    }
+    extern "C" fn hook_user_msg(name: *const c_char, func: *mut c_void) -> c_int {
+        let h = host();
+        h.client_user_msgs.push((cstr(name), func as usize));
+        1
+    }
+    extern "C" fn hook_event(name: *const c_char, func: *mut c_void) {
+        let h = host();
+        h.client_events.push((cstr(name), func as usize));
+    }
+    extern "C" fn server_cmd(cmd: *const c_char) -> c_int {
+        let h = host();
+        h.client_cmd_log.push(format!("server:{}", cstr(cmd)));
+        1
+    }
+    extern "C" fn client_cmd(cmd: *const c_char) -> c_int {
+        let h = host();
+        h.client_cmd_log.push(format!("client:{}", cstr(cmd)));
+        1
+    }
+    extern "C" fn angle_vectors(angles: *const f32, forward: *mut f32, right: *mut f32, up: *mut f32) {
+        if angles.is_null() {
+            return;
+        }
+        let a = unsafe { [*angles, *angles.add(1), *angles.add(2)] };
+        let (f, r, u) = w3_b021::angle_vectors(a);
+        for (dst, src) in [(forward, f), (right, r), (up, u)] {
+            if !dst.is_null() {
+                unsafe {
+                    *dst = src[0];
+                    *dst.add(1) = src[1];
+                    *dst.add(2) = src[2];
+                }
+            }
+        }
+    }
+    extern "C" fn get_window_center_x() -> c_int {
+        host().cl_game.window_center_x
+    }
+    extern "C" fn get_window_center_y() -> c_int {
+        host().cl_game.window_center_y
+    }
+    extern "C" fn get_max_clients() -> c_int {
+        host().cl_game.maxclients
+    }
+    extern "C" fn cmd_argc() -> c_int {
+        0
+    }
+    extern "C" fn cmd_argv(_arg: c_int) -> *const c_char {
+        EMPTY_CSTR.as_ptr() as *const c_char
+    }
+    /// Plain-тело Con_Printf: пишет сырой fmt в host.messages (значения
+    /// аргументов теряются; naked-вариант — следующим чанком). SysV:
+    /// вызывающий сам балансирует стек, лишние регистры игнорируем.
+    extern "C" fn con_printf(fmt: *const c_char) {
+        let h = host();
+        let m = cstr(fmt);
+        h.messages.push(m);
+    }
+    extern "C" fn get_client_maxspeed() -> f32 {
+        host().cl_game.frame_maxspeed
+    }
+    extern "C" fn check_parm(_parm: *const c_char, ppnext: *mut *const c_char) -> c_int {
+        if !ppnext.is_null() {
+            unsafe { *ppnext = std::ptr::null() };
+        }
+        0
+    }
+    extern "C" fn is_no_clipping() -> c_int {
+        0
+    }
+    extern "C" fn get_client_time() -> f32 {
+        host().cl_game.time
+    }
+    extern "C" fn get_client_old_time() -> f32 {
+        host().cl_game.oldtime
+    }
+    extern "C" fn get_gravity() -> f32 {
+        host().cl_game.movevars_gravity
+    }
+    extern "C" fn random_float(min: f32, max: f32) -> f32 {
+        let h = host();
+        h.client_rng_state = h
+            .client_rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let frac = ((h.client_rng_state >> 32) as f32) / (u32::MAX as f32);
+        min + frac * (max - min)
+    }
+    extern "C" fn get_game_directory() -> *const c_char {
+        let h = host();
+        h.client_game_dir_cstr =
+            std::ffi::CString::new(h.game_folder_name.as_str()).unwrap_or_default();
+        h.client_game_dir_cstr.as_ptr()
+    }
+    extern "C" fn get_level_name() -> *const c_char {
+        let h = host();
+        h.client_level_cstr =
+            std::ffi::CString::new(h.cl_game.mapname.as_str()).unwrap_or_default();
+        h.client_level_cstr.as_ptr()
+    }
+    // Копия на каждый LoadFile: ParseFile возвращает указатель СНУТРИ
+    // буфера, а клиент зовёт LoadFile повторно в цикле с тем же путём
+    // (ParseOverviewFile) — отдавать тот же буфер нельзя (цикл на месте).
+    extern "C" fn com_load_file(
+        path: *const c_char,
+        _usehunk: c_int,
+        plength: *mut c_int,
+    ) -> *mut u8 {
+        let h = host();
+        let n = cstr(path);
+        match h.fs.load_file(&n, false) {
+            Some(mut v) => {
+                if !plength.is_null() {
+                    unsafe { *plength = v.len() as c_int };
+                }
+                v.push(0);
+                Box::leak(v.into_boxed_slice()).as_mut_ptr()
+            }
+            None => {
+                if !plength.is_null() {
+                    unsafe { *plength = 0 };
+                }
+                std::ptr::null_mut()
+            }
+        }
+    }
+    extern "C" fn com_parse_file(data: *mut u8, token: *mut u8) -> *mut u8 {
+        unsafe { w2_b018::com_parse_file(data, token) }
+    }
+    extern "C" fn com_free_file(_buffer: *mut c_void) {
+        // Буферы COM_LoadFile текут на процесс (как usehunk в C) — free no-op.
+    }
+
+    /// Снимок таблицы с живыми телами (для патча копий в DLL).
+    pub fn snapshot_table(t: &[usize; w2_b018::CL_ENGFUNC_WORDS]) -> [usize; w2_b018::CL_ENGFUNC_WORDS] {
+        let mut out = *t;
+        install(&mut out[..]);
+        out
+    }
+
+    /// Патч слотов живого набора в таблице (первых 134 слов).
+    pub fn install(t: &mut [usize]) {
+        let set = |t: &mut [usize], i: usize, f: *const ()| {
+            if i < t.len() {
+                t[i] = f as usize;
+            }
+        };
+        set(t, 0, spr_load as *const () as *const ());
+        set(t, 1, spr_frames as *const () as *const ());
+        set(t, 2, spr_height as *const () as *const ());
+        set(t, 3, spr_width as *const () as *const ());
+        set(t, 12, get_screen_info as *const () as *const ());
+        set(t, 14, register_variable as *const () as *const ());
+        set(t, 15, get_cvar_float as *const () as *const ());
+        set(t, 16, get_cvar_string as *const () as *const ());
+        set(t, 17, add_command as *const () as *const ());
+        set(t, 18, hook_user_msg as *const () as *const ());
+        set(t, 19, server_cmd as *const () as *const ());
+        set(t, 20, client_cmd as *const () as *const ());
+        set(t, 24, angle_vectors as *const () as *const ());
+        set(t, 32, get_window_center_x as *const () as *const ());
+        set(t, 33, get_window_center_y as *const () as *const ());
+        set(t, 36, get_max_clients as *const () as *const ());
+        set(t, 37, cvar_set_value as *const () as *const ());
+        set(t, 38, cmd_argc as *const () as *const ());
+        set(t, 39, cmd_argv as *const () as *const ());
+        set(t, 40, con_printf as *const () as *const ());
+        set(t, 41, con_printf as *const () as *const ());
+        set(t, 46, get_client_maxspeed as *const () as *const ());
+        set(t, 47, check_parm as *const () as *const ());
+        set(t, 50, is_no_clipping as *const () as *const ());
+        set(t, 54, get_client_time as *const () as *const ());
+        set(t, 67, random_float as *const () as *const ());
+        set(t, 69, hook_event as *const () as *const ());
+        set(t, 71, get_game_directory as *const () as *const ());
+        set(t, 72, get_cvar_pointer as *const () as *const ());
+        set(t, 74, get_level_name as *const () as *const ());
+        set(t, 79, com_load_file as *const () as *const ());
+        set(t, 80, com_parse_file as *const () as *const ());
+        set(t, 81, com_free_file as *const () as *const ());
+        set(t, 105, get_client_old_time as *const () as *const ());
+        set(t, 106, get_gravity as *const () as *const ());
+        set(t, 121, cvar_set as *const () as *const ());
+    }
+}
+
+impl RealClientHost {
+    /// Установить живые тела слотов `cl_enginefunc_t` (W2-B018 таблица +
+    /// приватная копия в DLL). Порядок важен: таблица должна быть патчена
+    /// ДО `handshake_client_dll()` — org `Initialize` уже зовёт HookEvent
+    /// на стабах, а хак-обёртка внутри своего Initialize резолвит и дёргает
+    /// дерево HUD_Init на нашей таблице. Патч копии в DLL делается здесь
+    /// же повторно после Initialize (копия — memcpy таблицы в Initialize).
+    pub fn install_live_client_engfuncs(&mut self) {
+        CLIENT_HOST_RAW.with(|c| c.set(self as *mut Self));
+        self.client_game_dir_cstr =
+            std::ffi::CString::new(self.game_folder_name.as_str()).unwrap_or_default();
+        if self.cl_game.client_engfuncs.is_none() {
+            self.cl_game.client_engfuncs = Some(w2_b018::build_client_engfuncs_stub_table());
+        }
+        if let Some(table) = self.cl_game.client_engfuncs.as_mut() {
+            client_bodies::install(&mut table[..]);
+        }
+        // Патч приватных копий в DLL (org: `gEngfuncs`; обёртка: `g_eng` —
+        // указатель на host-таблицу). ВАЖНО: Initialize org зовёт
+        // Game_HookEvents на СТАБАХ своей копии — патчить надо ДО
+        // handshake (копия ещё пустая, memcpy в Initialize скопирует уже
+        // живые тела) и ПОСЛЕ (на случай, если DLL пересоздала копию).
+        if let Some(table) = self.cl_game.client_engfuncs.as_ref() {
+            let bodies = client_bodies::snapshot_table(table);
+            self.cl_game.patch_dll_copies(&bodies);
+        }
+    }
+
+    /// Хендшейк клиентской DLL в правильном порядке: таблица патчена
+    /// телами ДО вызова `Initialize` (см. коммент у
+    /// [`Self::install_live_client_engfuncs`]), копия в DLL — повторно.
+    pub fn install_live_client_engfuncs_then_handshake(&mut self) -> Result<bool, String> {
+        self.install_live_client_engfuncs();
+        self.cl_game.handshake_client_dll()?;
+        self.install_live_client_engfuncs();
+        Ok(true)
+    }
+
+    /// Патч копий таблиц в загруженных DLL ТЕКУЩИМИ телами. Звать после
+    /// любого Initialize: org-DLL memcpy'ит таблицу в свою копию при
+    /// Initialize, поэтому патч «до» стирается этой копией — тела должны
+    /// жить в копии к моменту HUD_Init.
+    pub fn patch_client_dll_copies_now(&mut self) {
+        if let Some(table) = self.cl_game.client_engfuncs.as_ref() {
+            let bodies = client_bodies::snapshot_table(table);
+            self.cl_game.patch_dll_copies(&bodies);
+        }
+        // org-модуль, загруженный хак-обёрткой отдельным dlopen, имеет
+        // СВОЮ копию gEngfuncs. dlopen того же org-пути в этом процессе
+        // возвращает тот же модуль (refcount++), и dlsym по нему находит
+        // копию — патчим её напрямую.
+        let org_path = self
+            .cl_game
+            .client_dll_probe
+            .as_ref()
+            .map(|p| {
+                let d = std::path::Path::new(&p.path)
+                    .parent()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("{}/client_org_amd64.so", d.trim_end_matches('/'))
+            })
+            .unwrap_or_default();
+        if !org_path.is_empty() && std::path::Path::new(&org_path).is_file() {
+            let oh = w3_b081::dlopen_native(&org_path);
+            if oh != 0 {
+                if let Some(table) = self.cl_game.client_engfuncs.as_ref() {
+                    let bodies = client_bodies::snapshot_table(table);
+                    let g = w3_b081::dlsym_native(oh, "gEngfuncs");
+                    if g != 0 {
+                        let copy = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                g as *mut usize,
+                                w2_b018::CL_ENGFUNC_WORDS,
+                            )
+                        };
+                        copy.copy_from_slice(&bodies);
+                    }
+                }
+                w3_b081::dlclose_native(oh);
+            }
+        }
+    }
+
+    /// `CL_LoadProgs` финал (cl_game.c:4109-4122): живые тела слотов →
+    /// `R_InitRenderAPI` → `HUD_Init`. Предусловие: handshake сделан.
+    /// `Initialize` org-DLL зовёт `Game_HookEvents` на СТАБАХ (копия ещё
+    /// не патчена) — поэтому после патча зовём экспорт повторно, чтобы
+    /// ивенты доехали до движка (C зовёт один раз, но там слоты живые с
+    /// самого начала; здесь это компенсация порядка).
+    pub fn client_hud_init(&mut self) -> bool {
+        if !self.cl_game.client_dll_initialized {
+            return false;
+        }
+        self.patch_client_dll_copies_now();
+        let handle = self
+            .cl_game
+            .client_dll_probe
+            .as_ref()
+            .map(|p| p.handle)
+            .unwrap_or(0);
+        if handle != 0 {
+            let ghe = w3_b081::dlsym_native(handle, "_Z15Game_HookEventsv");
+            if ghe != 0 {
+                let f: unsafe extern "C" fn() = unsafe { std::mem::transmute(ghe) };
+                // SAFETY: addr — живой dlopen; тела слотов уже патчены.
+                unsafe { f() };
+            }
+        }
+        let _ = self.cl_game.get_render_interface();
+        self.cl_game.dll_hud_init()
     }
 }

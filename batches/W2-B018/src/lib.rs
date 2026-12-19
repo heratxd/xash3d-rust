@@ -981,6 +981,11 @@ pub struct ClGame {
     pub client_dll_probe: Option<ClientDllProbe>,
     pub client_dll_initialized: bool,
     pub client_engfuncs: Option<Box<[usize; CL_ENGFUNC_WORDS]>>,
+    /// Живой `render_api_t` после `HUD_GetRenderInterface`
+    /// (клиент memcpy'ит свои 0x210 байта поверх наших стабов).
+    pub client_render_api: Option<Box<[usize; 132]>>,
+    pub client_draw_funcs: Option<Box<[u8; 1024]>>,
+    pub client_render_api_ready: bool,
 }
 
 impl Default for ClGame {
@@ -1110,6 +1115,9 @@ impl Default for ClGame {
             client_dll_probe: None,
             client_dll_initialized: false,
             client_engfuncs: None,
+            client_render_api: None,
+            client_draw_funcs: None,
+            client_render_api_ready: false,
         }
     }
 }
@@ -2830,9 +2838,29 @@ extern "C" fn cl_stub_screen_info(pscrinfo: *mut SCREENINFO) -> i32 {
     1
 }
 
+extern "C" fn cl_stub_ret_zero() -> i32 {
+    0
+}
+
+/// Стаб-структуры API-слотов (pTriAPI/pEfxAPI/pEventAPI/pDemoAPI/pNetAPI/
+/// pVoiceTweak): клиент держит указатель и зовёт поля напрямую
+/// (напр. `pEventAPI->EV_IsLocal` в scoreboard Init) — голый буфер с
+/// нулями роняет вызовом по NULL. У tri/efx/event первое слово — `version`
+/// (ставим 1), остальные поля — [`cl_stub_ret_zero`]. Структуры текут на
+/// весь процесс (клиент копирует только таблицу указателей наружу).
+fn client_api_stub_addr(slot: usize) -> usize {
+    let zero = cl_stub_ret_zero as *const () as usize;
+    let mut v = vec![zero; 80];
+    if slot <= 2 {
+        v[0] = 1; // version: triangleapi/efx/event
+    }
+    Box::leak(v.into_boxed_slice()).as_mut_ptr() as usize
+}
+
 /// Нейтральная таблица `cl_enginefunc_t` для первого хендшейка
-/// (Initialize): все слоты — стабы выше; API-слоты указывают на стаб-буфер
-/// (клиент копирует таблицу целиком, NULL там роняет org-DLL позже).
+/// (Initialize): все слоты — стабы выше; API-слоты указывают на
+/// стаб-структуры [`client_api_stub_addr`] (клиент копирует таблицу
+/// целиком, голый буфер там роняет org-DLL в HUD_Init).
 pub fn build_client_engfuncs_stub_table() -> Box<[usize; CL_ENGFUNC_WORDS]> {
     let mut t = Box::new([cl_stub_ret_buf as *const () as usize; CL_ENGFUNC_WORDS]);
     for &i in &CL_FLOAT_SLOTS {
@@ -2841,10 +2869,98 @@ pub fn build_client_engfuncs_stub_table() -> Box<[usize; CL_ENGFUNC_WORDS]> {
     t[CL_DOUBLE_SLOT] = cl_stub_ret_f64 as *const () as usize;
     t[CL_SLOT_GET_SCREEN_INFO] = cl_stub_screen_info as *const () as usize;
     for i in CL_API_SLOTS {
-        t[i] = cl_stub_buf_addr();
+        t[i] = client_api_stub_addr(i - 82);
     }
     t
 }
+
+/// `COM_ParseFile` (engine/common/common.c:31) — верный токенизатор:
+/// пропуск пробелов/`//`-комментариев, quoted-строки с `\"`, одиночные
+/// `{ } ( ) \\' ,`, обычные слова до пробела/спецсимвола. Возвращает
+/// указатель после токена или NULL в конце данных. Пишет в `token`
+/// (включая завершающий ноль) — буфер вызывающего, как в C.
+pub unsafe fn com_parse_file(data: *mut u8, token: *mut u8) -> *mut u8 {
+    if token.is_null() {
+        return std::ptr::null_mut();
+    }
+    *token = 0;
+    if data.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut p = data;
+    let mut len = 0usize;
+    loop {
+        // skip whitespace + // comments
+        let c = loop {
+            let c = unsafe { *p };
+            if c <= b' ' {
+                if c == 0 {
+                    return std::ptr::null_mut();
+                }
+                p = unsafe { p.add(1) };
+            } else {
+                break c;
+            }
+        };
+        if c == b'/' && unsafe { *p.add(1) } == b'/' {
+            while unsafe { *p } != 0 && unsafe { *p } != b'\n' {
+                p = unsafe { p.add(1) };
+            }
+            continue;
+        }
+        if c == b'"' {
+            p = unsafe { p.add(1) };
+            loop {
+                let c = unsafe { *p };
+                if c == 0 {
+                    unsafe { *token.add(len) = 0 };
+                    return p;
+                }
+                p = unsafe { p.add(1) };
+                if c == b'\\' && unsafe { *p } == b'"' {
+                    unsafe { *token.add(len) = b'"' };
+                    len += 1;
+                    p = unsafe { p.add(1) };
+                    continue;
+                }
+                if c == b'"' {
+                    unsafe { *token.add(len) = 0 };
+                    return p;
+                }
+                unsafe { *token.add(len) = c };
+                len += 1;
+            }
+        }
+        if matches!(c, b'{' | b'}' | b')' | b'(' | b'\'' | b',') {
+            unsafe { *token.add(len) = c };
+            len += 1;
+            unsafe { *token.add(len) = 0 };
+            return unsafe { p.add(1) };
+        }
+        // regular word (C do-while: первый символ уже прочитан)
+        let mut c = c;
+        loop {
+            unsafe { *token.add(len) = c };
+            p = unsafe { p.add(1) };
+            len += 1;
+            c = unsafe { *p };
+            if matches!(c, b'{' | b'}' | b')' | b'(' | b'\'' | b',') {
+                break;
+            }
+            if c <= b' ' {
+                break;
+            }
+        }
+        unsafe { *token.add(len) = 0 };
+        return p;
+    }
+}
+
+/// Версия render-интерфейса, которую ждёт org CS client
+/// (`HUD_GetRenderInterface`: `cmp $0x25` в бинаре). ВНИМАНИЕ: заголовок
+/// FWGS (`common/render_api.h`) говорит 35 — репозиторный C-движок с этой
+/// DLL получил бы отказ; живой клиент требует 37.
+pub const CL_RENDER_INTERFACE_VERSION_ORG: i32 = 37;
 
 /// Кандидаты путей client DLL: прямой путь/имя с относительным путём —
 /// как есть + `_amd64.so`-вариант; голое имя ("client") — `<gamedir>/cl_dlls/`
@@ -2883,6 +2999,9 @@ impl ClGame {
         }
         self.client_dll_initialized = false;
         self.client_engfuncs = None;
+        self.client_render_api = None;
+        self.client_draw_funcs = None;
+        self.client_render_api_ready = false;
         let cands = client_dll_candidates(gamedir, name);
         let mut handle = 0usize;
         let mut used = String::new();
@@ -2952,7 +3071,12 @@ impl ClGame {
             self.last_host_error = Some(err.clone());
             return Err(err);
         }
-        self.client_engfuncs = Some(build_client_engfuncs_stub_table());
+        // Не перезаписывать таблицу, если интегратор уже установил её
+        // (живые тела ДО Initialize: org memcpy'ит таблицу в свою копию
+        // внутри Initialize и тут же зовёт Game_HookEvents по ней).
+        if self.client_engfuncs.is_none() {
+            self.client_engfuncs = Some(build_client_engfuncs_stub_table());
+        }
         let table_ptr = self.client_engfuncs.as_ref().expect("just set").as_ptr();
         let init_fn: unsafe extern "C" fn(*const usize, i32) -> i32 =
             unsafe { std::mem::transmute(addr) };
@@ -2968,6 +3092,105 @@ impl ClGame {
         Ok(true)
     }
 
+    /// `R_InitRenderAPI` (gl_rmain.c:1711): `HUD_GetRenderInterface(37,
+    /// &render_api, &draw_funcs)` — клиент memcpy'ит свои 0x210 байт
+    /// render-функций в нашу структуру и заполняет draw-колбэки. Без этого
+    /// `gRenderAPI` в клиенте пуст и HUD_Init падает на первом GL_LoadTexture.
+    /// Наша структура до вызова заполнена нулевыми стабами (запас на поля
+    /// за пределами клиентских 0x210 байт).
+    pub fn get_render_interface(&mut self) -> Result<bool, String> {
+        if self.client_render_api_ready {
+            return Ok(true);
+        }
+        let addr = self
+            .client_dll_probe
+            .as_ref()
+            .and_then(|p| p.export_addrs.get("HUD_GetRenderInterface"))
+            .copied()
+            .unwrap_or(0);
+        if addr == 0 {
+            return Ok(false); // экспорт опционален (cdll_new_exports)
+        }
+        self.client_render_api =
+            Some(Box::new([cl_stub_ret_zero as *const () as usize; 132]));
+        self.client_draw_funcs = Some(Box::new([0u8; 1024]));
+        let rp = self
+            .client_render_api
+            .as_mut()
+            .expect("just set")
+            .as_mut_ptr();
+        let dp = self
+            .client_draw_funcs
+            .as_ref()
+            .expect("just set")
+            .as_ptr();
+        let f: unsafe extern "C" fn(i32, *mut usize, *const u8) -> i32 =
+            unsafe { std::mem::transmute(addr) };
+        // SAFETY: addr — живой dlopen; структуры в Box внутри self.
+        let r = unsafe { f(CL_RENDER_INTERFACE_VERSION_ORG, rp, dp) };
+        self.client_render_api_ready = r != 0;
+        Ok(self.client_render_api_ready)
+    }
+
+    /// Вызов экспорта `HUD_Init` (dllFuncs.pfnInit, cl_game.c:4122).
+    /// Предусловие: живые тела слотов установлены интегратором
+    /// (W2-B019 `install_live_client_engfuncs`) и render-интерфейс получен.
+    pub fn dll_hud_init(&mut self) -> bool {
+        let addr = self
+            .client_dll_probe
+            .as_ref()
+            .and_then(|p| p.export_addrs.get("HUD_Init"))
+            .copied()
+            .unwrap_or(0);
+        if addr == 0 {
+            return false;
+        }
+        let f: unsafe extern "C" fn() = unsafe { std::mem::transmute(addr) };
+        // SAFETY: addr — живой dlopen; таблица/структуры живы в self.
+        unsafe { f() };
+        true
+    }
+
+    /// Патч приватных копий таблицы в DLL живыми телами: org держит копию
+    /// в символе `gEngfuncs` (memcpy в Initialize), хак-обёртка — указатель
+    /// на нашу таблицу в `g_eng` (своей копии нет, патчить нечего) и
+    /// загружает org отдельным dlopen со СВОЕЙ копией `gEngfuncs` —
+    /// указатель на неё обёртка нигде не публикует, поэтому патч org-копии
+    /// делаем по найденному `gEngfuncs` (org-модуль может быть загружен и
+    /// патчинг host-таблицы org не видит).
+    pub fn patch_dll_copies(&mut self, bodies: &[usize; CL_ENGFUNC_WORDS]) {
+        let handle = self.client_dll_probe.as_ref().map(|p| p.handle).unwrap_or(0);
+        if handle == 0 {
+            return;
+        }
+        // gEngfuncs: символ-таблица (org). Патчим только если НЕ совпадает
+        // с нашей host-таблицей (иначе уже патчено install'ом хоста).
+        let ours = self
+            .client_engfuncs
+            .as_ref()
+            .map(|t| t.as_ptr() as usize)
+            .unwrap_or(0);
+        let g = w3_b081::dlsym_native(handle, "gEngfuncs");
+        if g != 0 && g != ours {
+            let copy = unsafe {
+                std::slice::from_raw_parts_mut(g as *mut usize, CL_ENGFUNC_WORDS)
+            };
+            copy.copy_from_slice(bodies);
+        }
+        // g_eng: указатель на host-таблицу (хак-обёртка). Если указывает
+        // не на нашу таблицу — это чужая копия, патчим её содержимое.
+        let ge = w3_b081::dlsym_native(handle, "g_eng");
+        if ge != 0 {
+            let cur = unsafe { *(ge as *const usize) };
+            if cur != 0 && cur != ours {
+                let copy = unsafe {
+                    std::slice::from_raw_parts_mut(cur as *mut usize, CL_ENGFUNC_WORDS)
+                };
+                copy.copy_from_slice(bodies);
+            }
+        }
+    }
+
     /// Закрыть client DLL: сбросить пробу/таблицу, закрыть хэндл.
     pub fn unload_client_dll(&mut self) {
         if let Some(p) = self.client_dll_probe.take() {
@@ -2977,6 +3200,9 @@ impl ClGame {
         }
         self.client_engfuncs = None;
         self.client_dll_initialized = false;
+        self.client_render_api = None;
+        self.client_draw_funcs = None;
+        self.client_render_api_ready = false;
         self.h_instance = false;
         self.dll_funcs_present.clear();
     }

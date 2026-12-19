@@ -127,16 +127,31 @@ fn main() {
                 if let Some(game) = arg_value(&args, "-game") {
                     let gamedir = format!("{}/{}", root.to_string_lossy(), game);
                     if let Some(cl) = svc.cl_host_mut() {
+                        cl.arm_client_host_ptr();
                         match cl.cl_game.probe_client_dll(&gamedir, "client") {
-                            Ok(p) => match cl.cl_game.handshake_client_dll() {
-                                Ok(_) => eprintln!(
-                                    "[clspawn] client handshake ok: {} exports={}/{} new={} missing={:?}",
-                                    p.path,
-                                    p.present.len(),
-                                    xash3d::w2_b018::CDLL_EXPORTS.len(),
-                                    p.present_new.len(),
-                                    p.missing_critical
-                                ),
+                            Ok(p) => match cl.install_live_client_engfuncs_then_handshake() {
+                                Ok(_) => {
+                                    eprintln!(
+                                        "[clspawn] client handshake ok: {} exports={}/{} new={} missing={:?}",
+                                        p.path,
+                                        p.present.len(),
+                                        xash3d::w2_b018::CDLL_EXPORTS.len(),
+                                        p.present_new.len(),
+                                        p.missing_critical
+                                    );
+                                    // Живые тела слотов + render interface + HUD_Init.
+                                    if cl.client_hud_init() {
+                                        eprintln!(
+                                            "[clspawn] HUD_Init ok: cmds={} usermsgs={} events={} render={}",
+                                            cl.client_commands.len(),
+                                            cl.client_user_msgs.len(),
+                                            cl.client_events.len(),
+                                            cl.cl_game.client_render_api_ready
+                                        );
+                                    } else {
+                                        eprintln!("[clspawn] HUD_Init FAILED");
+                                    }
+                                }
                                 Err(e) => eprintln!("[clspawn] client Initialize failed: {}", e),
                             },
                             Err(e) => eprintln!("[clspawn] client probe failed: {}", e),

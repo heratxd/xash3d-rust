@@ -3,6 +3,9 @@ name = "w2_b019"
 version = "0.1.0"
 edition = "2021"
 
+[dev-dependencies]
+w3_b081 = { path = "../W3-B081" }
+
 [dependencies]
 w2_b043 = { path = "../W2-B043" }
 w2_b039 = { path = "../W2-B039" }
@@ -20,3 +23,5 @@ w3_b023 = { path = "../W3-B023" }
 w3_b127 = { path = "../W3-B127" }
 w3_b030 = { path = "../W3-B030" }
 w2_b018 = { path = "../W2-B018" }
+w3_b021 = { path = "../W3-B021" }
+w3_b081 = { path = "../W3-B081" }

@@ -54,6 +54,27 @@ fn client_engfuncs_stub_table_layout() {
     );
 }
 
+#[test]
+fn com_parse_file_tokenizes_like_c() {
+    let mut data: Vec<u8> = b"  // comment\n \"quoted str\" {word} ,end".to_vec();
+    data.push(0);
+    let mut token = [0u8; 64];
+    let mut toks = Vec::new();
+    let mut p = data.as_mut_ptr();
+    loop {
+        let n = unsafe { com_parse_file(p, token.as_mut_ptr()) };
+        if n.is_null() {
+            break;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(token.as_ptr() as *const std::ffi::c_char) }
+            .to_string_lossy()
+            .into_owned();
+        toks.push(s);
+        p = n;
+    }
+    assert_eq!(toks, vec!["quoted str", "{", "word", "}", ",", "end"]);
+}
+
 /// Живой хендшейк на настоящих DLL из CS16_DIR (гейт по env, как серверные
 /// живые тесты W2-B070). Обе DLL (org и хак-обёртка client_amd64) должны
 /// принять нейтральную таблицу и вернуть Initialize=1.
@@ -80,6 +101,12 @@ fn client_dll_live_handshake() {
         assert!(g.handshake_client_dll().expect("handshake"), "{name}");
         assert!(g.client_dll_initialized, "{name} initialized flag");
         assert_eq!(g.handshake_client_dll(), Ok(true), "{name} idempotent");
+        // R_InitRenderAPI: org-клиент ждёт версию 37 и копирует свои
+        // 0x210 байта render-функций в нашу структуру.
+        assert!(g.get_render_interface().expect("render iface"), "{name} render");
+        assert!(g.client_render_api_ready, "{name} render ready");
+        let ra = g.client_render_api.as_ref().expect("render struct");
+        assert_ne!(ra[15], 0, "{name} GL_LoadTexture filled by client");
         g.unload_client_dll();
         assert!(!g.h_instance);
     }
