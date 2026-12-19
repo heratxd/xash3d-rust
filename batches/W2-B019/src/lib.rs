@@ -3086,6 +3086,24 @@ impl RealClientHost {
         if !self.cl_game.viewmodel_visible(true, cfg_on) {
             return;
         }
+        // WEAPON ATTACK: ЛКМ (mouse1 -> IN_ATTACK edge в W2-B018) перед
+        // setup_viewent_frame — fire/idle seq по заголовку модели.
+        // Env XASH_RUST_AUTOFIRE=1 — авто-огонь для headless-проверки.
+        let lmb = self.keys_down.contains(&242) || self.keys_down.contains(&241);
+        let autofire = std::env::var_os("XASH_RUST_AUTOFIRE").is_some();
+        let buttons = if lmb || autofire {
+            w2_b018::IN_ATTACK
+        } else {
+            0
+        };
+        let hdr = &self.viewmodel.as_ref().expect("checked above").header;
+        let ev = self.cl_game.weapon_attack_frame(buttons, Some(hdr));
+        if std::env::var_os("XASH_RUST_PIXELCHECK").is_some()
+            && !matches!(ev, w2_b018::WeaponAttackEvent::Idle)
+        {
+            eprintln!("[vmcheck] attack {:?}", ev);
+        }
+        self.cl_game.clear_muzzleflash();
         let ent = self
             .cl_game
             .setup_viewent_frame(rd.vieworg, rd.angles);
