@@ -339,3 +339,57 @@ pub unsafe fn call_server_activate(dllapi: &DllFunctionsRaw, state: &mut SpawnSt
 - `num_entities_after` — отчёт; ужимку хвоста (C:1782) пишет интегратор.
 - PM_Move/CmdEnd/link/net вокруг Pre/PostThink — в `SV_PlayerMove` (B046),
   здесь только dllapi-диспатч.
+
+## ENGINEFUNCS LIVE
+
+Baseline до: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069live2 cargo test` — GREEN, 20/0 (ServerActivate в живом тесте скипался). B070 baseline: 23+1+1 GREEN.
+
+### SIGFPE — причина найдена gdb
+
+Живой `pfnServerActivate` падал SIGFPE (signal 8): `ServerActivate -> AddEntityHashValue -> CaseInsensitiveHash`, инструкция `div %esi` при `esi=0`. Делитель — `stringsHashTable.size` (бакеты entity-хэш ReGameDLL, поле `+0x10`). В C `GetEntityAPI` (legacy) резервирует таблицу (`0x800` бакетов), а `GetEntityAPI2` лишь `memcpy` таблицы функций — наш хендшейк шёл API2-first и таблицу не резервировал. Фикс в `handshake_game_dll`: после успешного `GetEntityAPI2` дополнительно дёргается legacy `GetEntityAPI(&dllapi, 140)` (таблица та же, идемпотентно). SIGFPE ушёл без единого живого тела.
+
+Activate-путь по gdb/дизасму дёргает слоты: `pfnGetInfoKeyBuffer`(106), `pfnCVarGetFloat`(57), `pfnAlertMessage`(61), `pfnIndexOfEdict`(71), `pfnRegUserMsg`(75), `pfnServerPrint`(81), `pfnRandomFloat`(91), `pfnLoadFileForMe`(95), `pfnSetKeyValue`(108) + spawn-тела.
+
+### Живые тела (`install_live_enginefuncs` = алиас spawn-install + новые)
+
+`spawn_bodies::install` расширен (все поверх `SpawnState` через thread-local, DLL-копия патчится тем же набором):
+
+- лог: `pfnAlertMessage`(61), `pfnEngineFprintf`(62), `pfnServerPrint`(81), `pfnClientPrintf`(80) → `SpawnState.alert_log` (variadic: сырой format-шаблон + префикс уровня).
+- сервер-команды: `pfnServerCommand`(39) → очередь + `server_command_count`; `pfnAddServerCommand`(140) → очередь + `add_server_command_calls`; `pfnServerExecute`(40) → `server_execute_calls` (очередь не исполняется — консоль периметр интегратора).
+- сообщения: `pfnMessageBegin/End`(46/47), `pfnWriteByte/Char/Short/Long/Angle/Coord/String/Entity`(48..55) → `net_messages` (idx,dest,bytes); `pfnRegUserMsg`(74) → `user_msgs` (1-based dedupe).
+- трейсы (плоские, точная спека): `pfnTraceLine`(31)/`pfnTraceToss`(32)/`pfnTraceMonsterHull`(33)/`pfnTraceHull`(34)/`pfnTraceModel`(35)/`pfnTraceSphere`(37) → globals `trace_fraction=1.0, trace_endpos=end, plane_normal=(0,0,1), plane_dist=end.z, trace_ent=NULL` + `trace_log`. `pfnTraceTexture`(36) → пустая строка. `pfnPointContents`(45) → 0 (CONTENTS_NONE). `pfnGetAimVector`(38) — по `v_angle`. `pfnCheckVisibility`(125)→1, `pfnSetFatPVS/PAS`(123/124) → `0xFF`-буфер.
+- поиск/создание: `pfnFindEntityByString`(14, classname/targetname/target по пулу), `pfnFindEntityInSphere`(16), `pfnFindClientInPVS`(17)→NULL, `pfnEntitiesInPVS`(18)→0, `pfnCreateEntity`(21)/`pfnRemoveEntity`(22, no-op на уже-free)/`pfnCreateNamedEntity`(23)/`pfnMakeStatic`(24), `pfnEntIsOnFloor`(25)→0, `pfnDropToFloor`(26)→0, `pfnWalkMove`(27)→0, `pfnGetEntityIllum`(15)→255.
+- звук/частицы: `pfnEmitSound`(29), `pfnEmitAmbientSound`(30), `pfnParticleEffect`(42), `pfnPlaybackEvent`(122), `pfnBuildSoundMsg`(113) — no-op тела с хитом.
+- игрок/клиент: `pfnGetPlayerUserId`(112), `pfnGetPlayerWONId`(116), `pfnGetPlayerAuthId`(142)→`STEAM_ID_LAN`, `pfnGetInfoKeyBuffer`(106, live-вариант по `client_info`), `pfnSetClientKeyValue`(108), `pfnCreateFakeClient`(102), `pfnSetView`(91), `pfnFadeClientVolume`(100), `pfnSetClientMaxspeed`(101), `pfnRunPlayerMove`(103)→0, `pfnCrosshairAngle`(93)→0.0, `pfnStaticDecal`(110), `pfnGetFileSize`(145)→0, `pfnIsMapValid`(109)→1, `pfnIsCareerMatch`(147)→0, `pfnGetLocalizedStringLength`(148), `pfnSequenceGet`(143)/`pfnSequencePickSentence`(144)→"", `pfnGetApproxWavePlayLen`(146)→0.0.
+- прочее: `pfnGetModelPtr`(73)→NULL, `pfnAnimationAutomove`(75), `pfnGetBonePosition`(76)→(0,0,0), `pfnGetAttachment`(84)→0, `pfnFunctionFromName`(77)→0, `pfnNameForFunction`(78)→"", `pfnCmd_Args/Argv/Argc`(81/82/83), `pfnForceUnmodified`(137 — сигнатура `int forceType`, не float: gdb ClientPrecache edi=2/3), delta `(126..134)`, `pfnSetGroupMask`(134), `pfnCreateInstancedBaseline`(135), `pfnGetPlayerStats`(138), voice `(140/141)`, tutor `(149..153)`, query-client-cvar `(154/155)`.
+
+Остаются нейтральными стабами handshake: `pfnChangeLevel`(6), `pfnGetSpawnParms/SaveSpawnParms`(7/8), `pfnMoveToOrigin`(11), `pfnLoadFileForMe`(95), `pfnFreeFile`(96), `pfnEndSection`(97), `pfnCompareFileTime`(98).
+
+`read_vec3/write_vec3` → `read_unaligned/write_unaligned` (DLL может передавать не-выровненные векторы; прежний путь падал misaligned-panic в pfnForceUnmodified).
+
+### Живой прогон (дословно)
+
+```
+live spawn: blocks=313 spawned=50 inhibited=263 num_entities=50
+slot1 classname="info_player_start" -> free (не клиент)
+server_activate hits: 57:pfnCVarGetFloat=4 61:pfnAlertMessage=1 71:pfnIndexOfEdict=30 75:pfnRegUserMsg=82 81:pfnServerPrint=2 91:pfnRandomFloat=2 95:pfnLoadFileForMe=1 106:pfnGetInfoKeyBuffer=1 108:pfnSetKeyValue=1
+server_activate_calls=1
+client_connect result ok=true reason="" private=0x... classname=""
+player PreThink called on idx1 (private data present)
+player PostThink called on idx1
+forced think ok: idx=33 class="player_weaponstrip"
+counters: frame_start=4 think=1 pre=1 post=1 report_total=0
+live counters: server_activate=1 client_connect=1 server_commands=44 server_execute=1 add_server_cmd=43 alert_log=53 net_msgs=0 user_msgs=84 precache_model=100 precache_sound=155
+```
+
+`spawned=50/inhibited=263` (было 313/0) — честно: CS `CLight::Spawn` удаляет `light` без `targetname` через `REMOVE_ENTITY` (225 светов в awp_lego_2 + light_environment + trigger_camera без targetname). Раньше стаб REMOVE=0 маскировал это. `free_edict` теперь чистит `classname`, `alloc_edict` переиспользует слоты — как в C.
+
+**pfnServerActivate доходит живым прогоном — ДА.** `pfnClientConnect` — ДА (ok=true), Pre/PostThink на idx1 после Connect — ДА (private data выставила DLL).
+
+Проверка: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069live2 cargo test` — **GREEN, 20 passed / 0 failed** (+0 doc). B070: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070live2 cargo test` — **GREEN, 23 lib + 1 pfnspawn + 1 server_spawn**, живой спавн `pfn_spawn_calls=313 spawned=50 inhibited=263` (hits precache_model=93 precache_sound=156 cvar_register=0 alloc_string=49).
+
+#### NEEDS (ENGINEFUNCS LIVE, интегратору)
+- Трейсы плоские (fraction=1) — BSP-трейс нужен для физики/пуль; тела — точки расширения в `write_flat_trace`.
+- Variadic-слоты (Alert/ServerPrint/ClientPrintf/ClientCommand/EngineFprintf) пишут сырой format без подстановки аргументов.
+- `pfnServerExecute` не исполняет очередь (консоль — периметр интегратора); `net_messages` не уходят в сеть (нет подключений).
+- `pfnRunPlayerMove`→0, `pfnLoadFileForMe`/`pfnChangeLevel`/`pfnMoveToOrigin` остались стабами.

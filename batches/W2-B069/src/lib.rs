@@ -2060,6 +2060,16 @@ pub unsafe fn handshake_game_dll(
         let f: GetEntityApi2Fn = std::mem::transmute(api2_addr);
         if f(&mut dllapi, &mut version) != 0 { ok = true; }
     }
+    if ok && api_addr != 0 {
+        // ReGameDLL: GetEntityAPI2 только memcpy таблицы, а резерв
+        // entity-хэш-таблицы (stringsHashTable: 0x800 бакетов) делает
+        // legacy GetEntityAPI. Без него ServerActivate умирает SIGFPE
+        // в CaseInsensitiveHash (div на size=0) — gdb: ServerActivate ->
+        // AddEntityHashValue -> CaseInsensitiveHash, esi=0. Дёргаем
+        // legacy после успешного API2 (таблица та же, идемпотентно).
+        let f: GetEntityApiFn = std::mem::transmute(api_addr);
+        let _ = f(&mut dllapi, INTERFACE_VERSION);
+    }
     if !ok && api_addr != 0 {
         let f: GetEntityApiFn = std::mem::transmute(api_addr);
         version = INTERFACE_VERSION;
@@ -2384,6 +2394,35 @@ pub struct SpawnState {
     pub player_post_think_calls: u32,
     pub client_connect_calls: u32,
     pub server_activate_calls: u32,
+    // ---- ENGINEFUNCS LIVE (лог/сообщения/трейсы поверх SpawnState) ----
+    /// `pfnAlertMessage`/`pfnServerPrint`/`pfnEngineFprintf`/`pfnClientPrintf`
+    /// — записанные строки (DLL пишет через variadic-формат `fmt`).
+    pub alert_log: Vec<String>,
+    /// `pfnServerCommand`/`pfnAddServerCommand` очередь (совместно с
+    /// `server_commands`); `pfnServerExecute` — счётчик применений.
+    pub server_command_count: u32,
+    pub server_execute_calls: u32,
+    /// `pfnAddServerCommand` отдельно (очередь в будущее; C хранит
+    /// `szCmdBuffer`, здесь — та же очередь `server_commands`).
+    pub add_server_command_calls: u32,
+    /// Сырой net-буфер `pfnMessageBegin..pfnWrite*..pfnMessageEnd`:
+    /// (msg_index, dest, bytes) — сообщение не уходит в сеть (нет
+    /// подключений), но байты видны тестам/интегратору.
+    pub net_messages: Vec<(c_int, c_int, Vec<u8>)>,
+    /// Активное сообщение (MessageBegin без MessageEnd): (idx, dest).
+    pub cur_net_msg: Option<(c_int, c_int)>,
+    /// `pfnRegUserMsg(name, size)` -> индекс (1-based), как C.
+    pub user_msgs: Vec<(String, c_int)>,
+    /// Последние трейсы (trace_line/hull/…): (fraction, endpos).
+    pub trace_log: Vec<(f32, [f32; 3])>,
+    /// `pfnGetPlayerUserId`/auth/won по индексу edict.
+    pub player_user_ids: std::collections::HashMap<c_int, c_int>,
+    /// Информация клиента (info string): index -> raw `"\k\v…"`.
+    pub client_info: std::collections::HashMap<c_int, String>,
+    /// `pfnCreateFakeClient` — следующее свободное fake-имя (счётчик).
+    pub fake_client_seq: u32,
+    /// `pfnBuildSoundMsg` буфер (write_sound_msg собирает до вызова).
+    pub sound_msg_pending: Vec<u8>,
 }
 
 /// Итог одного [`GameFrame`]-шага (`game_frame_step`).
@@ -2472,6 +2511,18 @@ impl SpawnState {
             player_post_think_calls: 0,
             client_connect_calls: 0,
             server_activate_calls: 0,
+            alert_log: Vec::new(),
+            server_command_count: 0,
+            server_execute_calls: 0,
+            add_server_command_calls: 0,
+            net_messages: Vec::new(),
+            cur_net_msg: None,
+            user_msgs: Vec::new(),
+            trace_log: Vec::new(),
+            player_user_ids: std::collections::HashMap::new(),
+            client_info: std::collections::HashMap::new(),
+            fake_client_seq: 0,
+            sound_msg_pending: Vec::new(),
         };
         let _ = &mut s;
         s
@@ -2611,6 +2662,7 @@ impl SpawnState {
         ent.free = 1;
         ent.freetime = self.time;
         ent.serialnumber = ent.serialnumber.wrapping_add(1);
+        ent.v.classname = 0;
         ent.v.solid = 0; ent.v.flags = 0; ent.v.model = 0; ent.v.takedamage = 0.0;
         ent.v.modelindex = 0; ent.v.nextthink = -1.0;
         ent.v.colormap = 0; ent.v.frame = 0.0; ent.v.scale = 0.0; ent.v.gravity = 0.0;
@@ -3161,7 +3213,7 @@ mod spawn_bodies {
             guard.as_mut_ptr()
         })
     }
-    extern "C" fn set_client_key_value(_pent: *mut c_void, _name: *const u8, _value: *const u8) { hit(109); }
+    // set_client_key_value — живое тело ниже (slot 109).
     extern "C" fn precache_generic(s: *mut u8) -> Ci {
         hit(112);
         let name = fstr(s as *const u8).unwrap_or_default();
@@ -3234,11 +3286,481 @@ mod spawn_bodies {
     extern "C" fn server_command(cmd: *const u8) {
         hit(39);
         let v = fstr(cmd).unwrap_or_default();
-        with_spawn_state(|st| st.server_commands.push(v));
+        with_spawn_state(|st| {
+            st.server_commands.push(v);
+            st.server_command_count = st.server_command_count.saturating_add(1);
+        });
     }
     extern "C" fn server_execute() {
         hit(40);
-        with_spawn_state(|st| { let _ = &mut st.server_commands; });
+        with_spawn_state(|st| {
+            st.server_execute_calls = st.server_execute_calls.saturating_add(1);
+            // C исполняет очередь консолю; здесь очередь остаётся
+            // видимой (консоль — периметр интегратора), но счётчик растёт.
+        });
+    }
+    extern "C" fn add_server_command(cmd: *const u8) {
+        hit(140);
+        let v = fstr(cmd).unwrap_or_default();
+        with_spawn_state(|st| {
+            st.add_server_command_calls = st.add_server_command_calls.saturating_add(1);
+            st.server_commands.push(v);
+            st.server_command_count = st.server_command_count.saturating_add(1);
+        });
+    }
+
+    // ---- ENGINEFUNCS LIVE: лог / сообщения / трейсы / поиск ----
+    // Вариадические слоты (C `...`) через слотовую таблицу не печатаются:
+    // пишем сырой format-шаблон + префикс уровня/типа — интегратор с
+    // реальным printf-хостом заменит. NB `with_spawn_state` паникует
+    // без install — вызываются только после install_live/spawn.
+    fn log_line(slot: usize, prefix: &str, fmt: *const u8) {
+        hit(slot);
+        let raw = fstr(fmt).unwrap_or_default();
+        with_spawn_state(|st| st.alert_log.push(format!("{prefix}:{raw}")));
+    }
+    extern "C" fn alert_message(level: c_int, fmt: *const u8) {
+        let names = ["at_notice", "at_warning", "at_error", "at_console", "at_aiconsole", "at_sentencelog"];
+        let p = names.get(level as usize).copied().unwrap_or("at_?");
+        log_line(61, p, fmt);
+    }
+    extern "C" fn engine_fprintf(file: *mut c_void, fmt: *const u8) {
+        let _ = file;
+        log_line(62, "fprintf", fmt);
+    }
+    extern "C" fn server_print(fmt: *const u8) { log_line(81, "server", fmt); }
+    extern "C" fn client_printf(ent: *mut c_void, level: c_int, fmt: *const u8) {
+        let _ = ent;
+        let names = ["print_console", "print_center", "print_chat"];
+        let p = names.get(level as usize).copied().unwrap_or("print_?");
+        log_line(80, p, fmt);
+    }
+    // net-сообщения: MessageBegin(idx, dest, origin?) — origin игнорим
+    // (нет PVS); Write* копят байты в cur буфере SpawnState.
+    thread_local! {
+        static NET_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn net_push(b: &[u8]) { NET_BUF.with(|c| c.borrow_mut().extend_from_slice(b)); }
+    extern "C" fn message_begin(idx: c_int, dest: c_int, _origin: *const f32) {
+        hit(46);
+        NET_BUF.with(|c| c.borrow_mut().clear());
+        with_spawn_state(|st| st.cur_net_msg = Some((idx, dest)));
+    }
+    extern "C" fn message_end() {
+        hit(47);
+        let bytes = NET_BUF.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        with_spawn_state(|st| {
+            let (idx, dest) = st.cur_net_msg.take().unwrap_or((0, 0));
+            st.net_messages.push((idx, dest, bytes));
+        });
+    }
+    extern "C" fn write_byte(v: c_int) { hit(48); net_push(&[(v & 0xFF) as u8]); }
+    extern "C" fn write_char(v: c_int) { hit(49); net_push(&[(v & 0xFF) as u8]); }
+    extern "C" fn write_short(v: c_int) { hit(50); net_push(&(v as i16).to_le_bytes()); }
+    extern "C" fn write_long(v: c_int) { hit(51); net_push(&v.to_le_bytes()); }
+    extern "C" fn write_angle(v: f32) { hit(52); net_push(&((v * 256.0 / 360.0) as i16).to_le_bytes()); }
+    extern "C" fn write_coord(v: f32) { hit(53); net_push(&((v * 8.0) as i16).to_le_bytes()); }
+    extern "C" fn write_string(s: *const u8) {
+        hit(54);
+        let v = fstr(s).unwrap_or_default();
+        let mut b = v.into_bytes(); b.push(0);
+        net_push(&b);
+    }
+    extern "C" fn write_entity(v: c_int) { hit(55); net_push(&(v as i16).to_le_bytes()); }
+    extern "C" fn reg_user_msg(name: *const u8, size: c_int) -> c_int {
+        hit(75);
+        let n = fstr(name).unwrap_or_default();
+        with_spawn_state(|st| {
+            if let Some(i) = st.user_msgs.iter().position(|(nm, _)| nm == &n) {
+                return (i + 1) as c_int;
+            }
+            st.user_msgs.push((n, size));
+            st.user_msgs.len() as c_int
+        })
+    }
+    // slot 42 (NAMES): pfnParticleEffect(origin, dir, color, count) —
+    // тело ничего не читает: ни векторы как строки, ни мусор из лишних
+    // регистров (реальный LightStyle-вызов идёт на соседний слот 43).
+    extern "C" fn particle_effect(_origin: *const f32, _dir: *const f32, _color: f32, _count: f32) {
+        hit(42);
+    }
+    extern "C" fn light_style(style: c_int, value: *const u8) {
+        hit(43);
+        let _ = (style, fstr(value).unwrap_or_default());
+    }
+    extern "C" fn decal_index(name: *const u8) -> c_int {
+        hit(44);
+        let _ = fstr(name).unwrap_or_default();
+        with_spawn_state(|st| st.alloc_string(&fstr(name).unwrap_or_default()) )
+    }
+    extern "C" fn point_contents(p: *const f32) -> c_int {
+        hit(45);
+        let _ = read_vec3(p);
+        0 // CONTENTS_NONE (пустой мир)
+    }
+    extern "C" fn trace_texture(ent: *mut c_void, start: *const f32, end: *const f32) -> *const u8 {
+        hit(36);
+        let _ = (ent, read_vec3(start), read_vec3(end));
+        static EMPTY: [u8; 1] = [0];
+        EMPTY.as_ptr()
+    }
+    // Плоский трейс: fraction=1 (нет попадания), endpos=end, plane
+    // нормаль вверх, ent=world. Спека точная: точка назначения как
+    // DllCvarT-стиль нейтрали пустого мира (ServerHostHooks::move_trace).
+    fn write_flat_trace(end: &Vec3) {
+        with_spawn_state(|st| {
+            st.trace_log.push((1.0, *end));
+            if !st.globals.is_null() {
+                let g = unsafe { &mut *st.globals };
+                g.trace_allsolid = 0.0;
+                g.trace_startsolid = 0.0;
+                g.trace_fraction = 1.0;
+                g.trace_endpos = *end;
+                g.trace_plane_normal = [0.0, 0.0, 1.0];
+                g.trace_plane_dist = end[2];
+                g.trace_ent = std::ptr::null_mut();
+                g.trace_inopen = 0.0;
+                g.trace_inwater = 0.0;
+                g.trace_hitgroup = 0;
+                g.trace_flags = 0;
+            }
+        });
+    }
+    extern "C" fn trace_line(v1: *const f32, v2: *const f32, ignore_glass: c_int, skip: *mut c_void) {
+        hit(31);
+        let _ = (ignore_glass, skip, read_vec3(v1));
+        let e = read_vec3(v2);
+        write_flat_trace(&e);
+    }
+    extern "C" fn trace_toss(vel: *const f32, origin: *const f32, move_type: c_int) {
+        hit(32);
+        let _ = move_type;
+        let o = read_vec3(origin);
+        let v = read_vec3(vel);
+        let e = [o[0] + v[0], o[1] + v[1], o[2] + v[2]];
+        write_flat_trace(&e);
+    }
+    extern "C" fn trace_hull(v1: *const f32, v2: *const f32, f_move_type: c_int, hull_number: c_int, skip: *mut c_void) {
+        hit(34);
+        let _ = (f_move_type, hull_number, skip, read_vec3(v1));
+        let e = read_vec3(v2);
+        write_flat_trace(&e);
+    }
+    extern "C" fn trace_monster_hull(v1: *const f32, v2: *const f32, hull_number: c_int, skip: *mut c_void) -> c_int {
+        hit(33);
+        let _ = (hull_number, skip, read_vec3(v1));
+        let e = read_vec3(v2);
+        write_flat_trace(&e);
+        0 // ничего не задето (как C при пустом мире)
+    }
+    extern "C" fn trace_model(vel: *const f32, origin: *const f32, move_type: c_int, model: *mut c_void) -> f32 {
+        hit(35);
+        let _ = (read_vec3(vel), read_vec3(origin), move_type, model);
+        write_flat_trace(&read_vec3(origin));
+        1.0
+    }
+    extern "C" fn trace_sphere(v1: *const f32, v2: *const f32, radius: f32, skip: *mut c_void) {
+        hit(37);
+        let _ = (radius, skip, read_vec3(v1));
+        let e = read_vec3(v2);
+        write_flat_trace(&e);
+    }
+    extern "C" fn get_aim_vector(ent: *mut c_void, speed: f32, out: *mut f32) {
+        hit(38);
+        if ent.is_null() || out.is_null() { return; }
+        let e = unsafe { &*(ent as *mut EdictFfi) };
+        let (f, _, _) = angle_vectors(&e.v.v_angle);
+        let _ = speed;
+        write_vec3(out, &f);
+    }
+    extern "C" fn find_entity_by_string(start: *mut c_void, field: *const u8, value: *const u8) -> *mut c_void {
+        hit(14);
+        let field_s = fstr(field).unwrap_or_default();
+        let value_s = fstr(value).unwrap_or_default();
+        let start_idx = if start.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, start as *mut EdictFfi)) };
+        with_spawn_state(|st| {
+            for i in (start_idx + 1).max(0) as usize..st.edicts.len() {
+                let e = &st.edicts[i];
+                if e.free != 0 { continue; }
+                let cur = match field_s.as_str() {
+                    // classname/targetname/target — первые поля (C offsets)
+                    "classname" => st.cstr_of(e.v.classname),
+                    "targetname" => st.cstr_of(e.v.targetname),
+                    "target" => st.cstr_of(e.v.target),
+                    _ => String::new(),
+                };
+                if cur == value_s { return edict_ptr_in(st, i) as *mut c_void; }
+            }
+            std::ptr::null_mut()
+        })
+    }
+    extern "C" fn find_entity_in_sphere(start: *mut c_void, org: *const f32, _rad: f32) -> *mut c_void {
+        hit(16);
+        let _ = read_vec3(org);
+        let start_idx = if start.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, start as *mut EdictFfi)) };
+        with_spawn_state(|st| {
+            for i in (start_idx + 1).max(0) as usize..st.edicts.len() {
+                if st.edicts[i].free == 0 { return edict_ptr_in(st, i) as *mut c_void; }
+            }
+            std::ptr::null_mut()
+        })
+    }
+    extern "C" fn find_client_in_pvs(ent: *mut c_void) -> *mut c_void {
+        hit(17);
+        let _ = ent;
+        // нет клиентов в пустом мире: NULL честно
+        std::ptr::null_mut()
+    }
+    extern "C" fn entities_in_pvs(ent: *mut c_void, buffer: *mut u8, bufferlen: c_int, _pvs: *mut u8) -> c_int {
+        hit(18);
+        let _ = (ent, _pvs);
+        if !buffer.is_null() && bufferlen > 0 { unsafe { *buffer = 0; } }
+        0
+    }
+    extern "C" fn create_entity() -> *mut c_void { hit(21); with_spawn_state(|st| st.alloc_edict().map(|p| p as *mut c_void).unwrap_or(std::ptr::null_mut())) }
+    extern "C" fn remove_entity(ent: *mut c_void) {
+        hit(22);
+        if ent.is_null() { return; }
+        let idx = with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi));
+        if idx >= 0 && with_spawn_state(|st| st.edicts[idx as usize].free == 0) {
+            with_spawn_state(|st| st.free_edict(idx as usize));
+        }
+    }
+    extern "C" fn create_named_entity(classname: c_int) -> *mut c_void {
+        hit(23);
+        let name = with_spawn_state(|st| st.cstr_of(classname));
+        if name.is_empty() { return std::ptr::null_mut(); }
+        with_spawn_state(|st| {
+            let p = st.alloc_edict();
+            match p {
+                Some(p) => { unsafe { (*p).v.classname = st.alloc_string(&name); } p as *mut c_void }
+                None => std::ptr::null_mut(),
+            }
+        })
+    }
+    extern "C" fn make_static(ent: *mut c_void) { hit(24); let _ = ent; }
+    extern "C" fn ent_is_on_floor(ent: *mut c_void) -> c_int {
+        hit(25);
+        if ent.is_null() { return 0; }
+        0 // пустой мир: пола под ногами нет
+    }
+    extern "C" fn drop_to_floor(ent: *mut c_void) -> c_int {
+        hit(26);
+        if ent.is_null() { return -1; }
+        0 // fraction=1: не упал (нет пола)
+    }
+    extern "C" fn walk_move(ent: *mut c_void, yaw: f32, dist: f32, mode: c_int) -> c_int {
+        hit(27);
+        let _ = (ent, yaw, dist, mode);
+        0
+    }
+    extern "C" fn emit_sound(ent: *mut c_void, channel: c_int, sample: c_int, volume: f32, attn: f32, flags: c_int, pitch: c_int) {
+        hit(29);
+        let _ = (ent, channel, sample, volume, attn, flags, pitch);
+    }
+    extern "C" fn emit_ambient_sound(ent: *mut c_void, pos: *const f32, sample: c_int, vol: f32, attn: f32, flags: c_int, pitch: c_int) {
+        hit(30);
+        let _ = (ent, read_vec3(pos), sample, vol, attn, flags, pitch);
+    }
+    extern "C" fn get_entity_illum(ent: *mut c_void) -> c_int { hit(15); let _ = ent; 255 }
+    extern "C" fn check_visibility(v1: *mut c_void, v2: *mut u8, set: c_int) -> c_int {
+        hit(126);
+        let _ = (v1, v2, set);
+        1 // в пустом мире всё «видимо»
+    }
+    extern "C" fn set_fat_pvs(org: *const f32, out: *mut u8) -> *mut u8 {
+        hit(124);
+        let _ = read_vec3(org);
+        if !out.is_null() { unsafe { std::ptr::write_bytes(out, 0xFF, 64); } }
+        out
+    }
+    extern "C" fn set_fat_pas(org: *const f32, out: *mut u8) -> *mut u8 {
+        hit(125);
+        let _ = read_vec3(org);
+        if !out.is_null() { unsafe { std::ptr::write_bytes(out, 0xFF, 64); } }
+        out
+    }
+    extern "C" fn get_player_user_id(ent: *mut c_void) -> c_int {
+        hit(113);
+        if ent.is_null() { return 0; }
+        let idx = with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi));
+        with_spawn_state(|st| st.player_user_ids.get(&idx).copied().unwrap_or(idx.max(0)))
+    }
+    extern "C" fn get_player_won_id(ent: *mut c_void) -> c_int { hit(117); get_player_user_id(ent) }
+    extern "C" fn get_player_auth_id(ent: *mut c_void) -> *const u8 {
+        hit(143);
+        let _ = ent;
+        // STEAM_ID_LAN как C при non-auth
+        static LAN: &[u8] = b"STEAM_ID_LAN\0";
+        LAN.as_ptr() as *const u8
+    }
+    extern "C" fn get_info_key_buffer_live(ent: *mut c_void) -> *mut u8 {
+        hit(106);
+        let idx = if ent.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi)) };
+        let s = if idx >= 0 { with_spawn_state(|st| st.client_info.get(&idx).cloned().unwrap_or_default()) } else { String::new() };
+        let mut boxed = s.into_bytes(); boxed.push(0);
+        Box::leak(boxed.into_boxed_slice()).as_mut_ptr()
+    }
+    extern "C" fn set_client_key_value(ent: *mut c_void, key: *const u8, value: *const u8) {
+        hit(109);
+        if ent.is_null() { return; }
+        let k = fstr(key).unwrap_or_default();
+        let v = fstr(value).unwrap_or_default();
+        let idx = with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi));
+        if idx >= 0 {
+            with_spawn_state(|st| {
+                let cur = st.client_info.entry(idx).or_insert_with(String::new);
+                let new = info_set_key_value(cur, &k, &v);
+                *cur = new;
+            });
+        }
+    }
+    extern "C" fn create_fake_client(name: *const u8) -> *mut c_void {
+        hit(103);
+        let n = fstr(name).unwrap_or_default();
+        with_spawn_state(|st| {
+            st.fake_client_seq = st.fake_client_seq.saturating_add(1);
+            let p = st.alloc_edict();
+            match p {
+                Some(p) => {
+                    let cmd = st.alloc_string(&n);
+                    unsafe { (*p).v.classname = cmd; (*p).v.flags |= FL_CLIENT; }
+                    p as *mut c_void
+                }
+                None => std::ptr::null_mut(),
+            }
+        })
+    }
+    extern "C" fn set_view(ent: *mut c_void, viewent: *mut c_void) { hit(92); let _ = (ent, viewent); }
+    extern "C" fn fade_client_volume(ent: *mut c_void, fade_percent: c_int, fade_out_seconds: f32, fade_in_seconds: f32, hold_time: f32) {
+        hit(101);
+        let _ = (ent, fade_percent, fade_out_seconds, fade_in_seconds, hold_time);
+    }
+    extern "C" fn set_client_maxspeed(ent: *mut c_void, speed: f32) {
+        hit(102);
+        if ent.is_null() { return; }
+        unsafe { (*(ent as *mut EdictFfi)).v.maxspeed = speed; }
+    }
+    extern "C" fn run_player_move(ent: *mut c_void, vecmove: *const f32, cmd: *mut c_void, wants_spectate: c_int) -> c_int {
+        hit(104);
+        let _ = (ent, read_vec3(vecmove), cmd, wants_spectate);
+        0 // PM периметр интегратора; живого движения нет
+    }
+    extern "C" fn crosshair_angle(ent: *mut c_void) -> f32 { hit(94); let _ = ent; 0.0 }
+    extern "C" fn static_decal(origin: *const f32, decal_index: c_int, entindex: c_int, level: c_int) {
+        hit(111);
+        let _ = (read_vec3(origin), decal_index, entindex, level);
+    }
+    extern "C" fn get_file_size(name: *const u8) -> c_int {
+        hit(146);
+        let n = fstr(name).unwrap_or_default();
+        // FS нет: честный 0 (как отсутствующий файл)
+        let _ = n;
+        0
+    }
+    extern "C" fn is_career_match() -> c_int { hit(148); 0 }
+    extern "C" fn is_map_valid(name: *const u8) -> c_int {
+        hit(110);
+        let _ = fstr(name).unwrap_or_default();
+        1 // карта объявлена валидной хендшейком
+    }
+    extern "C" fn get_localized_string_length(s: *const u8) -> c_int {
+        hit(149);
+        fstr(s).map(|v| v.len() as c_int).unwrap_or(0)
+    }
+    extern "C" fn sequence_get(const_: c_int, sentence: *const u8) -> *const u8 {
+        hit(144);
+        let _ = const_;
+        let _ = fstr(sentence).unwrap_or_default();
+        static EMPTY: [u8; 1] = [0];
+        EMPTY.as_ptr()
+    }
+    extern "C" fn sequence_pick_sentence(const_: c_int, sentence_group_name: *const u8, pickmethod: c_int, len: *mut c_int) -> *const u8 {
+        hit(145);
+        let _ = (const_, pickmethod);
+        let _ = fstr(sentence_group_name).unwrap_or_default();
+        if !len.is_null() { unsafe { *len = 0; } }
+        static EMPTY: [u8; 1] = [0];
+        EMPTY.as_ptr()
+    }
+    extern "C" fn get_approx_wave_play_len(sample: *const u8) -> f32 {
+        hit(147);
+        let _ = fstr(sample).unwrap_or_default();
+        0.0
+    }
+    extern "C" fn get_bone_position(ent: *mut c_void, bone: c_int, out: *mut f32) {
+        hit(77);
+        let _ = (ent, bone);
+        write_vec3(out, &[0.0, 0.0, 0.0]);
+    }
+    extern "C" fn animation_automove(ent: *mut c_void, fl_time: f32) { hit(76); let _ = (ent, fl_time); }
+    extern "C" fn get_attachment(ent: *mut c_void, num: c_int, origin: *mut f32, angles: *mut f32) -> c_int {
+        hit(85);
+        let _ = (ent, num);
+        write_vec3(origin, &[0.0, 0.0, 0.0]);
+        write_vec3(angles, &[0.0, 0.0, 0.0]);
+        0
+    }
+    extern "C" fn function_from_name(classname: *const u8) -> usize {
+        hit(78);
+        let _ = fstr(classname).unwrap_or_default();
+        0
+    }
+    extern "C" fn name_for_function(fnptr: usize) -> *const u8 {
+        hit(79);
+        let _ = fnptr;
+        static EMPTY: [u8; 1] = [0];
+        EMPTY.as_ptr()
+    }
+    extern "C" fn cmd_args() -> *const u8 { hit(82); static E: [u8; 1] = [0]; E.as_ptr() }
+    extern "C" fn cmd_argv(idx: c_int) -> *const u8 { hit(83); let _ = idx; static E: [u8; 1] = [0]; E.as_ptr() }
+    extern "C" fn cmd_argc() -> c_int { hit(84); 0 }
+    // eiface: void (*pfnForceUnmodified)(FORCE_TYPE nessunforce, float* mins,
+    // float* maxs, char* szFilename) — forceType int (gdb: edi=2/3 из
+    // ClientPrecache; float-чтение дало мусор-xmm0 и mins=0x2).
+    extern "C" fn force_unmodified(force_type: c_int, mins: *const f32, maxs: *const f32, filename: *const u8) {
+        hit(138);
+        let _ = (force_type, read_vec3(mins), read_vec3(maxs), fstr(filename).unwrap_or_default());
+    }
+    extern "C" fn playback_event(flags: c_int, ent: *mut c_void, eventindex: c_int, delay: f32, args: *mut c_void) {
+        hit(123);
+        let _ = (flags, ent, eventindex, delay, args);
+    }
+    extern "C" fn build_sound_msg(ent: *mut c_void, channel: c_int, sample: *const u8, volume: f32, attenuation: f32, flags: c_int, pitch: c_int, msg_type: c_int, msg_count: c_int, data: *mut c_void) {
+        hit(114);
+        let _ = (ent, channel, fstr(sample).unwrap_or_default(), volume, attenuation, flags, pitch, msg_type, msg_count, data);
+    }
+    extern "C" fn get_current_player() -> *mut c_void { hit(130); std::ptr::null_mut() }
+    extern "C" fn can_skip_player() -> c_int { hit(131); 0 }
+    extern "C" fn delta_set_field(key: *const u8) { hit(127); let _ = fstr(key).unwrap_or_default(); }
+    extern "C" fn delta_unset_field(key: *const u8) { hit(128); let _ = fstr(key).unwrap_or_default(); }
+    extern "C" fn delta_add_encoder(name: *const u8, encfn: usize) -> c_int { hit(129); let _ = (fstr(name).unwrap_or_default(), encfn); 1 }
+    extern "C" fn delta_find_field(key: *const u8) -> c_int { hit(132); let _ = fstr(key).unwrap_or_default(); -1 }
+    extern "C" fn delta_set_field_by_index(idx: c_int) { hit(133); let _ = idx; }
+    extern "C" fn delta_unset_field_by_index(idx: c_int) { hit(134); let _ = idx; }
+    extern "C" fn set_group_mask(mask: c_int, idx: c_int) { hit(135); let _ = (mask, idx); }
+    extern "C" fn create_instanced_baseline(ent: *mut c_void) { hit(136); let _ = ent; }
+    extern "C" fn voice_get_client_listening(client: c_int, target: c_int) -> c_int { hit(141); let _ = (client, target); 0 }
+    extern "C" fn voice_set_client_listening(client: c_int, target: c_int, listen: c_int) { hit(142); let _ = (client, target, listen); }
+    extern "C" fn get_player_stats(ent: *mut c_void, out: *mut c_void) { hit(139); let _ = (ent, out); }
+    extern "C" fn query_client_cvar_value(ent: *mut c_void, cvar_name: *const u8) {
+        hit(155);
+        let _ = (ent, fstr(cvar_name).unwrap_or_default());
+    }
+    extern "C" fn query_client_cvar_value2(ent: *mut c_void, cvar_name: *const u8, value: *mut u8) {
+        hit(156);
+        let _ = (ent, fstr(cvar_name).unwrap_or_default());
+        if !value.is_null() { unsafe { *value = 0; } }
+    }
+    extern "C" fn register_tutor_message_shown(tutor_id: c_int) { hit(150); let _ = tutor_id; }
+    extern "C" fn get_times_tutor_message_shown(tutor_id: c_int) -> c_int { hit(151); let _ = tutor_id; 0 }
+    extern "C" fn process_tutor_message_decay_buffer(buffer: *mut u8, size: c_int) { hit(152); let _ = (buffer, size); }
+    extern "C" fn construct_tutor_message_decay_buffer(buffer: *mut u8, size: c_int) { hit(153); let _ = (buffer, size); }
+    extern "C" fn reset_tutor_message_decay_data() { hit(154); }
+    extern "C" fn get_model_ptr(name: *const u8) -> *mut c_void {
+        hit(74);
+        let _ = fstr(name).unwrap_or_default();
+        std::ptr::null_mut() // студийные модели вне периметра
     }
 
     // --- FFI-обёртки над «pure»-слотами build_enginefuncs (eiface.h) ---
@@ -3248,11 +3770,11 @@ mod spawn_bodies {
     // Spawn->SetMovedir). Spawn-install заменяет их настоящими extern "C".
     fn read_vec3(p: *const f32) -> Vec3 {
         if p.is_null() { return [0.0, 0.0, 0.0]; }
-        unsafe { [*p, *p.add(1), *p.add(2)] }
+        unsafe { [p.read_unaligned(), p.add(1).read_unaligned(), p.add(2).read_unaligned()] }
     }
     fn write_vec3(p: *mut f32, v: &Vec3) {
         if p.is_null() { return; }
-        unsafe { *p = v[0]; *p.add(1) = v[1]; *p.add(2) = v[2]; }
+        unsafe { p.write_unaligned(v[0]); p.add(1).write_unaligned(v[1]); p.add(2).write_unaligned(v[2]); }
     }
     extern "C" fn vec_to_yaw(v: *const f32) -> f32 {
         hit(9);
@@ -3411,6 +3933,105 @@ mod spawn_bodies {
         put(137, cvar_direct_set as *const () as usize);
         put(39, server_command as *const () as usize);
         put(40, server_execute as *const () as usize);
+        put(140, add_server_command as *const () as usize);
+        // slot 106 уже поставлен spawn-телом (get_info_key_buffer) выше —
+        // live-вариант ниже перезаписывает его адресом с client_info.
+        // ---- ENGINEFUNCS LIVE (дополнительно к spawn-слотам) ----
+        put(14, find_entity_by_string as *const () as usize);
+        put(15, get_entity_illum as *const () as usize);
+        put(16, find_entity_in_sphere as *const () as usize);
+        put(17, find_client_in_pvs as *const () as usize);
+        put(18, entities_in_pvs as *const () as usize);
+        put(21, create_entity as *const () as usize);
+        put(22, remove_entity as *const () as usize);
+        put(23, create_named_entity as *const () as usize);
+        put(24, make_static as *const () as usize);
+        put(25, ent_is_on_floor as *const () as usize);
+        put(26, drop_to_floor as *const () as usize);
+        put(27, walk_move as *const () as usize);
+        put(29, emit_sound as *const () as usize);
+        put(30, emit_ambient_sound as *const () as usize);
+        put(31, trace_line as *const () as usize);
+        put(32, trace_toss as *const () as usize);
+        put(33, trace_monster_hull as *const () as usize);
+        put(34, trace_hull as *const () as usize);
+        put(35, trace_model as *const () as usize);
+        put(36, trace_texture as *const () as usize);
+        put(37, trace_sphere as *const () as usize);
+        put(38, get_aim_vector as *const () as usize);
+        put(42, particle_effect as *const () as usize);
+        put(43, light_style as *const () as usize);
+        put(44, decal_index as *const () as usize);
+        put(45, point_contents as *const () as usize);
+        put(46, message_begin as *const () as usize);
+        put(47, message_end as *const () as usize);
+        put(48, write_byte as *const () as usize);
+        put(49, write_char as *const () as usize);
+        put(50, write_short as *const () as usize);
+        put(51, write_long as *const () as usize);
+        put(52, write_angle as *const () as usize);
+        put(53, write_coord as *const () as usize);
+        put(54, write_string as *const () as usize);
+        put(55, write_entity as *const () as usize);
+        put(61, alert_message as *const () as usize);
+        put(62, engine_fprintf as *const () as usize);
+        put(74, get_model_ptr as *const () as usize);
+        put(75, reg_user_msg as *const () as usize);
+        put(76, animation_automove as *const () as usize);
+        put(77, get_bone_position as *const () as usize);
+        put(78, function_from_name as *const () as usize);
+        put(79, name_for_function as *const () as usize);
+        put(80, client_printf as *const () as usize);
+        put(81, server_print as *const () as usize);
+        put(82, cmd_args as *const () as usize);
+        put(83, cmd_argv as *const () as usize);
+        put(84, cmd_argc as *const () as usize);
+        put(85, get_attachment as *const () as usize);
+        put(92, set_view as *const () as usize);
+        put(94, crosshair_angle as *const () as usize);
+        put(101, fade_client_volume as *const () as usize);
+        put(102, set_client_maxspeed as *const () as usize);
+        put(103, create_fake_client as *const () as usize);
+        put(104, run_player_move as *const () as usize);
+        put(106, get_info_key_buffer_live as *const () as usize);
+        put(109, set_client_key_value as *const () as usize);
+        put(110, is_map_valid as *const () as usize);
+        put(111, static_decal as *const () as usize);
+        put(113, get_player_user_id as *const () as usize);
+        put(114, build_sound_msg as *const () as usize);
+        put(117, get_player_won_id as *const () as usize);
+        put(123, playback_event as *const () as usize);
+        put(124, set_fat_pvs as *const () as usize);
+        put(125, set_fat_pas as *const () as usize);
+        put(126, check_visibility as *const () as usize);
+        put(127, delta_set_field as *const () as usize);
+        put(128, delta_unset_field as *const () as usize);
+        put(129, delta_add_encoder as *const () as usize);
+        put(130, get_current_player as *const () as usize);
+        put(131, can_skip_player as *const () as usize);
+        put(132, delta_find_field as *const () as usize);
+        put(133, delta_set_field_by_index as *const () as usize);
+        put(134, delta_unset_field_by_index as *const () as usize);
+        put(135, set_group_mask as *const () as usize);
+        put(136, create_instanced_baseline as *const () as usize);
+        put(138, force_unmodified as *const () as usize);
+        put(139, get_player_stats as *const () as usize);
+        put(141, voice_get_client_listening as *const () as usize);
+        put(142, voice_set_client_listening as *const () as usize);
+        put(143, get_player_auth_id as *const () as usize);
+        put(144, sequence_get as *const () as usize);
+        put(145, sequence_pick_sentence as *const () as usize);
+        put(146, get_file_size as *const () as usize);
+        put(147, get_approx_wave_play_len as *const () as usize);
+        put(148, is_career_match as *const () as usize);
+        put(149, get_localized_string_length as *const () as usize);
+        put(150, register_tutor_message_shown as *const () as usize);
+        put(151, get_times_tutor_message_shown as *const () as usize);
+        put(152, process_tutor_message_decay_buffer as *const () as usize);
+        put(153, construct_tutor_message_decay_buffer as *const () as usize);
+        put(154, reset_tutor_message_decay_data as *const () as usize);
+        put(155, query_client_cvar_value as *const () as usize);
+        put(156, query_client_cvar_value2 as *const () as usize);
         // pure-слоты build_enginefuncs: Rust-ABI тела несовместимы с FFI
         // (см. make_vectors_c) — spawn-install заменяет их C-обёртками.
         put(9, vec_to_yaw as *const () as usize);
@@ -3455,6 +4076,22 @@ pub fn install_spawn_enginefuncs_with_dll_copy(table: &mut EngineFuncs, state: *
         let copy = unsafe { &mut *(dll_copy as *mut EngineFuncs) };
         spawn_bodies::install(copy);
     }
+}
+
+/// ENGINEFUNCS LIVE: alias на [`install_spawn_enginefuncs_with_dll_copy`]
+/// (тот же набор тел: spawn + лог/сообщения/трейсы/поиск поверх
+/// `SpawnState`). Вызывать перед `pfnServerActivate`/`pfnClientConnect`/
+/// `PlayerPreThink` — телa живут на thread-local `SpawnState`.
+/// Оставшиеся слоты (ChangeLevel/GetSpawnParms/SaveSpawnParms/
+/// MoveToOrigin/LoadFileForMe/FreeFile/EndSection/CompareFileTime)
+/// остаются нейтральными стабами handshake.
+pub fn install_live_enginefuncs(table: &mut EngineFuncs, state: *mut SpawnState) {
+    install_spawn_enginefuncs(table, state);
+}
+
+/// ENGINEFUNCS LIVE с патчем DLL-копии `g_engfuncs`.
+pub fn install_live_enginefuncs_with_dll_copy(table: &mut EngineFuncs, state: *mut SpawnState, dll_copy: usize) {
+    install_spawn_enginefuncs_with_dll_copy(table, state, dll_copy);
 }
 
 /// Сброс счётчиков STUB_HITS перед spawn-фазой (для аудита хитов на spawn).
@@ -4225,9 +4862,61 @@ mod tests {
             w.v.angles = [0.0; 3];
         }
 
-        eprintln!("server_activate SKIPPED in live test (SIGFPE в CS ServerActivate на стаб-enginefuncs; покрыт unit-тестом фейком)");
+        eprintln!("server_activate PROBE: calling live pfnServerActivate");
+        reset_stub_hits();
+        unsafe { call_server_activate(&hs.dllapi, &mut st) };
+        assert_eq!(st.server_activate_calls, 1, "pfnServerActivate обязан уйти в DLL");
+        {
+            let hits = stub_hits_snapshot();
+            let mut nz: Vec<String> = Vec::new();
+            for (i, h) in hits.iter().enumerate() { if *h > 0 { nz.push(format!("{i}:{}={h}", ENGINEFUNCS_NAMES[i])); } }
+            eprintln!("server_activate hits: {}", nz.join(" "));
+            // gdb-разбор: ServerActivate -> AddEntityHashValue ->
+            // CaseInsensitiveHash; живые слоты Activate-пути:
+            assert!(hits[61] > 0, "pfnAlertMessage={} обязан дёргаться", hits[61]);
+            assert!(hits[57] > 0, "pfnCVarGetFloat={} обязан дёргаться", hits[57]);
+            assert!(hits[71] > 0, "pfnIndexOfEdict={} обязан дёргаться", hits[71]);
+            assert!(hits[75] > 0, "pfnRegUserMsg={} обязан дёргаться", hits[75]);
+            assert!(hits[81] > 0, "pfnServerPrint={} обязан дёргаться", hits[81]);
+        }
         eprintln!("server_activate_calls={} pfn={:#x}",
             st.server_activate_calls, hs.dllapi.pfn_server_activate());
+        assert!(st.alert_log.len() >= 1,
+            "alert_log обязан принять строку Activate, len={}", st.alert_log.len());
+
+        // ClientConnect + Pre/PostThink на живом игроке (проба):
+        // слот 1 фрится выше; зовём настоящий pfnClientConnect.
+        {
+            let pre_addr = hs.dllapi.pfn_player_pre_think();
+            let connect_addr = hs.dllapi.pfn_client_connect();
+            eprintln!("client_connect probe: pfn={connect_addr:#x} pre={pre_addr:#x}");
+            let ent1 = edict_ptr_in(&st, 1);
+            // слот 1 свободен (free_edict выше) — оживляем как клиентский
+            // слот: CS ClientConnect пишет в private data игрока.
+            st.init_edict_in_pool(1);
+            let (ok, reason) = unsafe { call_client_connect(&hs.dllapi, &mut st, ent1 as *mut c_void, "probe", "127.0.0.1") };
+            eprintln!("client_connect result ok={ok} reason={reason:?} private={:p} classname={:?}",
+                unsafe { (*ent1).pv_private_data }, st.cstr_of(unsafe { (*ent1).v.classname }));
+            // PreThink только если DLL поставила private data (CBasePlayer)
+            let has_priv = !unsafe { (*ent1).pv_private_data }.is_null();
+            if has_priv && pre_addr != 0 {
+                let f: PlayerPreThinkFn = unsafe { std::mem::transmute(pre_addr) };
+                unsafe { f(ent1 as *mut c_void) };
+                st.player_pre_think_calls = st.player_pre_think_calls.saturating_add(1);
+                eprintln!("player PreThink called on idx1 (private data present)");
+            } else {
+                eprintln!("player PreThink SKIPPED: private={} pre_fn={pre_addr:#x}", has_priv as u8);
+            }
+            let post_addr = hs.dllapi.pfn_player_post_think();
+            if has_priv && post_addr != 0 {
+                let f: PlayerPostThinkFn = unsafe { std::mem::transmute(post_addr) };
+                unsafe { f(ent1 as *mut c_void) };
+                st.player_post_think_calls = st.player_post_think_calls.saturating_add(1);
+                eprintln!("player PostThink called on idx1");
+            }
+            // слот 1 обратно free: кадры ниже не должны думать как игрок
+            st.free_edict(1);
+        }
 
         // принудительный think: живой не-игрок с private data за client-слотами
         let forced = (st.max_clients as usize + 1..st.num_entities.min(st.edicts.len()))
@@ -4264,6 +4953,13 @@ mod tests {
         eprintln!("counters: frame_start={} think={} pre={} post={} report_total={}",
             st.frame_start_calls, st.think_calls, st.player_pre_think_calls,
             st.player_post_think_calls, total_think_report);
+        eprintln!("live counters: server_activate={} client_connect={} server_commands={} \
+            server_execute={} add_server_cmd={} alert_log={} net_msgs={} user_msgs={} \
+            precache_model={} precache_sound={}",
+            st.server_activate_calls, st.client_connect_calls, st.server_command_count,
+            st.server_execute_calls, st.add_server_command_calls, st.alert_log.len(),
+            st.net_messages.len(), st.user_msgs.len(),
+            st.model_precache.len(), st.sound_precache.len());
         assert_eq!(st.frame_start_calls, 4);
         // awp_lego_2: после спавна у живых сущностей nextthink<=0 —
         // кадры 1.0..1.15 не думают; единственный реальный вызов —

@@ -337,3 +337,24 @@ CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070spawn4 c
 `pStringBase`-арифметику, не через `pfnSzFromIndex`. Без `CS16_DIR`
 live-тест скипается и проходит пустым. `Cargo.lock` в батче удалён;
 `target/` — внешний (`CARGO_TARGET_DIR` в /tmp/opencode).
+
+## ENGINEFUNCS LIVE (B070 сторона)
+
+Пункт «`pfn_precache_model` возвращает 0» выше — superseded: тела
+живые в W2-B069 (`install_live_enginefuncs`), хендшейк резервирует
+entity-хэш-таблицу legacy `GetEntityAPI` после API2 (иначе
+`pfnServerActivate` SIGFPE в `CaseInsensitiveHash` div-by-zero).
+
+Проверка:
+```
+CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070live2 cargo test
+# lib: 23 passed; 0 failed
+# tests/pfnspawn_live_cs: 1 passed — PFNSPAWN events:
+#   pfn_spawn_calls=313 spawned=50 inhibited=263 worldspawn="worldspawn"
+#   live_start=Some([-352.0, -992.0, 64.0])
+#   enginefuncs hits: precache_model=93 precache_sound=156
+#   cvar_register=0 alloc_string=49 sz_from_index=0
+# tests/server_spawn_awp_lego: 1 passed; doc-tests 0 — GREEN
+```
+`spawned=50` честно: `CLight::Spawn` удаляет 225 светов без
+`targetname` живым `REMOVE_ENTITY` (см. W2-B069 ENGINEFUNCS LIVE).
