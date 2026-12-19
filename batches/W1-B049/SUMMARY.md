@@ -154,3 +154,116 @@ origin.x растёт, z=36, FL_ONGROUND, groundentity=Some(0)).
 **25 passed, 0 failed** (doc 0; предупреждений своего крейта 0),
 `cargo fmt` применён. Предыдущий раздел "PLAYER PHYSICS" про
 identity-стаб `pm_move` настоящим superseded.
+
+## PM WORLD (W1-B049 — адаптер поверх `w2_b074::BspHullWorld`)
+
+**Аудит трейтов против C.** В `pm_defs.h` (playermove_t:185-219) 17
+мировых колбэков; в `sv_pmove.c` каждый — тонкая обёртка, таблица
+выставляется в `SV_InitClientMove` (sv_pmove.c:580-608), а тело —
+`PM_PlayerTraceExt`/`PM_TestPlayerPosition`/`PM_HullForBsp`/
+`PM_HullPointContents` (engine/common/pm_trace.c). В `SV_RunCmd`
+мировых вызовов нет вообще: только `pfnPM_Move` между setup/finish
+(см. PM RUN выше) — все колбэки дёргает сама DLL-физика через pfn_*.
+
+| C колбэк (pm_defs.h) | обёртка sv_pmove.c | наш трейт/метод | статус |
+|---|---|---|---|
+| PM_PlayerTrace[Ex] | pfnPlayerTrace[Ex] | `PmoveWorld::player_trace_ext` | **BspPmoveWorld** |
+| PM_TestPlayerPosition[Ex] | pfnTestPlayerPosition[Ex] | `test_player_position` | **BspPmoveWorld** |
+| PM_TraceLine[Ex] | pfnTraceLine[Ex] | `SvPmove::pfn_trace_line[ex]` + новый `PmoveWorld::trace_line` (было только во враппере) | **BspPmoveWorld (hull0)** |
+| PM_PointContents | pfnPointContents | `SvPmove::pfn_point_contents` -> `true_point_contents` | **по hull0** |
+| PM_TruePointContents | pfnTruePointContents | `true_point_contents` | **по hull0** (без hull0 честный EMPTY) |
+| PM_HullPointContents | pfnHullPointContents | `hull_point_contents` | **BspPmoveWorld** |
+| PM_HullForBsp | pfnHullForBsp | `hull_for_bsp` | **BspPmoveWorld (world hull1)** |
+| PM_TraceModel | pfnTraceModel (матрица+SV_RecursiveHullCheck) | `SvPmove::pfn_trace_model` -> `recursive_hull_check`+`hull_for_bsp` | закрыт для мирового BSP; studio/bbox pe — нет |
+| PM_TraceTexture / PM_TraceSurface | pfnTraceTexture/Surface (pm_surface.c) | `trace_texture`/`trace_surface` | дефолт None (спека ниже) |
+| PM_GetModelType / PM_GetModelBounds | common.c (model_t->type/mins/maxs) | `get_model_type`/`get_model_bounds`/`model_info` | дефолты (спека ниже) |
+| PM_Particle | pfnParticle (BF svc_particle) | `PmoveHost::particle` | дефолт no-op (хост) |
+| PM_PlaySound | pfnPlaySound (SV_StartSoundEx) | `PmoveHost::start_sound_ex` | дефолт no-op (хост) |
+| PM_PlaybackEventFull | pfnPlaybackEventFull | `PmoveHost::playback_event_full` | дефолт no-op (хост) |
+| PM_StuckTouch | pfnStuckTouch | свободная `stuck_touch()` | есть; адаптер не зовёт (шаг не заполняет touchindex) |
+| (нет в trait до этого пасса) PM_TraceLine как метод трейта | — | добавлен `trace_line` с дефолтом через `player_trace_ext` на клоне pm | аддитивно, старые имплы не сломаны |
+
+**Реализовано** (`BspPmoveWorld{hull, hull0: Option<_>}`, dep
+`w2_b074 = { path = "../W2-B074" }`; типы Vec3 — алиасы на `[f32;3]`,
+конверсия прямая). Интегратор: `new(hull1)`, опционально `.with_hull0(hull0)`;
+каждый `BspHullWorld` строится с `player_mins = pmove.player_mins[usehull]`
+этого халла (offset = clip_mins-player_mins+origin внутри, как
+PM_HullForBsp; для реального BSP — из `w2_b054::BrushModel`, с
+обязанностями из W2-B074 SUMMARY: GI hull1 вместо CM_HULLMINS[1],
+lastclipnode=count-1 сам).
+
+- `player_trace_ext` — PM_PlayerTraceExt только по миру: выбор халла
+  по `pm.usehull` (2 -> hull0, иначе главный), `plane.dist =
+  dot(endpos,normal)` как C для неповёрнутых, `ent=0` при попадании
+  (мир = physents[0]). `ignore_pe==0` или filter(pe0)=true -> no-hit
+  `fraction=1/endpos=end/ent=-1` (trace_total при пустом наборе).
+  Флаги игнорируются, энтити кроме [0] не трейсятся (см. остаток).
+- `test_player_position` — PM_TestPlayerPosition только по миру:
+  `player_hull_contents(pos)==SOLID -> (0, ptrace)`, иначе `(-1, ptrace)`.
+  **Расхождение с формулировкой задачи**: там написано "в solid=-1 /
+  в пустом=0", но C (pm_trace.c:633,646) дословно наоборот: solid ->
+  `return i` (0 для мира), пусто -> `return -1 // didn't hit anything`.
+  Реализовано и затестировано по C. Квирк C сохранён: ptrace —
+  нулевой трейс от `pm.origin`, НЕ от `pos`.
+- `trace_line` (новый метод трейта + переопределение в адаптере) —
+  PM_TraceLine[Ex]: явный usehull, 2 -> hull0, flags выбирает
+  physents/visents для ignore/filter. Дефолт трейта: клон pm с
+  подменённым usehull -> `player_trace_ext` (неизвестный flags — как
+  physents; static-cache квирк C живёт только в `SvPmove::pfn_trace_line`).
+- `hull_point_contents(hull,num,p)` — PM_HullPointContents, `p` уже
+  локальный (вызывающий вычел offset): hull 0 -> hull0, иначе главный.
+- `true_point_contents(p)` — SV_TruePointContents по hull0
+  (`player_hull_contents`, offset внутри). Без hull0 — CONTENTS_EMPTY
+  (главный expanded-халл отвечает на другой вопрос; честно задокументировано).
+- `hull_for_bsp(pe,usehull)` — свитч C дословно (1->3, 2->0, 3->2,
+  иначе 1) + offset = clip_mins(selected) - player_mins[usehull] +
+  pe.origin. Отклонение: hull2/hull3 не хранятся — их clip_mins
+  берутся от главного/hal0, hull_id при этом по C-таблице.
+- `recursive_hull_check(hull,start,end)` — для pfn_trace_model:
+  вход локальный; BspHullWorld трейсит в мировых координатах центра,
+  поэтому адаптер сдвигает на +offset, трейсит, endpos/dist
+  пересчитывает в локальные. ent=None (как C).
+- Добавлены константы PM_STUDIO_IGNORE/BOX, PM_GLASS_IGNORE,
+  PM_WORLD_ONLY, PM_CUSTOM_IGNORE (pm_defs.h:23-28).
+
+**Остаток — честные дефолты с точной спекой закрытия:**
+- `trace_texture`/`trace_surface` -> None. C: PM_TraceTexture
+  (pm_surface.c) трейсит hull0 по [ground]-physent против faces модели
+  и возвращает имя текстуры (или NULL при bad ground — гейт уже в
+  `pfn_trace_texture`); PM_TraceSurface возвращает `msurface_s*`.
+  Нужно: faces+texinfo+вершины BrushModel (W2-B054 их отдаёт, но
+  BspHullData контрактом W2-B074 их не несёт) + hull0-трейс по фейсам.
+- `get_model_type` -> 0 (mod_bad), `get_model_bounds` -> нулевой бокс,
+  `model_info` -> None. C: `mod->type`, `mod->mins/maxs` (common.c:363-381).
+  Нужно: реестр model_t по modelindex; адаптер знает только мир.
+- `clip_pmove_to_entity` -> None (нет physFuncs). C входит только для
+  SOLID_CUSTOM physents через SV_ClipPMoveToEntity.
+- Не-мир physents в player_trace_ext/test_player_position: studio
+  hitbox (PM_HullForStudio), bbox box-hull (PM_HullForBox), custom,
+  повёрнутые BSP (матричный путь PM_PlayerTraceExt:411-434) — адаптер
+  трейсит только physents[0]; флаги PM_STUDIO_IGNORE/GLASS/CUSTOM
+  игнорируются. `inwater` всегда false, `inopen` выводится из
+  fraction>=1 (у w2_b074::Trace полей inopen/inwater нет; листья
+  контракта — только EMPTY/SOLID).
+- Host-сторона (`particle`/`start_sound_ex`/`playback_event_full`)
+  адаптером не закрывается по природе: нужна BF-сеть (svc_particle),
+  edict+clients+local_weapons (SV_StartSoundEx), edict+event-система
+  (SV_PlaybackEventFull+FEV_NOTHOST). Гейты/аргументы уже собраны
+  врапперами `pfn_*` в этом батче.
+
+**Тесты** (baseline 25 passed -> +3 в новом tests/pm_world.rs,
+synthetic flat-floor как в W2-B074 `bsp_hull_world_flat_floor`:
+hull1 dist=36, hull0 dist=0):
+`bsp_adapter_flat_floor_trace_contents_and_predicates` (трейс вниз
+находит пол z≈36/ent=0/ignore_pe=0->no-hit; test_player_position
+solid->0/пусто->-1/фильтр->-1 + ptrace-квирк от pm.origin;
+hull_point_contents; true_point_contents по hull0 отличает z=5;
+hull_for_bsp свитч 0/1/2/3; честные дефолты None),
+`bsp_adapter_trace_line_hull0_and_svp_pfn_path` (trace_line usehull=2
+бьёт визуальный пол z≈0, usehull=0 на том же отрезке startsolid;
+конец-в-конец через `SvPmove::pfn_trace_line`, usehull восстановлен),
+`bsp_adapter_pm_move_step_lands_on_flat_floor` (WorldStepHost поверх
+адаптера: гравитация садит центр на z≈36, onground=0).
+Проверка дословно: `CARGO_TARGET_DIR=/tmp/opencode/rt-w1b049pmw cargo test` —
+**25 passed (pmove.rs) + 3 passed (pm_world.rs) + 0 doc**, предупреждений нет,
+`cargo fmt` применён. target/Cargo.lock убраны, коммитов нет, фасад не тронут.

@@ -61,6 +61,13 @@ pub const STUDIO_TRACE_HITBOX: i32 = 0x0200;
 pub const PM_TRACELINE_PHYSENTSONLY: i32 = 0;
 pub const PM_TRACELINE_ANYVISIBLE: i32 = 1;
 
+// PM_PlayerTrace flags (pm_defs.h)
+pub const PM_STUDIO_IGNORE: i32 = 0x0000_0001;
+pub const PM_STUDIO_BOX: i32 = 0x0000_0002;
+pub const PM_GLASS_IGNORE: i32 = 0x0000_0004;
+pub const PM_WORLD_ONLY: i32 = 0x0000_0008;
+pub const PM_CUSTOM_IGNORE: i32 = 0x0000_0010;
+
 // server hostflags (server.h)
 pub const SVF_PLAYERSONLY: i32 = 1 << 1;
 // event flags (event_flags.h)
@@ -680,6 +687,40 @@ pub trait PmoveWorld {
             },
         )
     }
+    /// `PM_TraceLine`/`PM_TraceLineEx` (pm_defs.h): трейс с явным
+    /// `usehull` вместо `pm.usehull` (в C — save/set/restore поля на
+    /// время вызова) и выбором physents/visents по `flags`
+    /// (`PM_TRACELINE_PHYSENTSONLY`/`PM_TRACELINE_ANYVISIBLE`).
+    /// Дефолт делегирует в `player_trace_ext` на клоне pm с подменённым
+    /// usehull. Отклонение от C: неизвестный `flags` в C оставляет
+    /// static-cache без изменений (см. `SvPmove::pfn_trace_line`, там
+    /// квирк сохранён); здесь неизвестный flags трактуется как
+    /// physents-only.
+    #[allow(clippy::too_many_arguments)]
+    fn trace_line(
+        &self,
+        pm: &PlayerMove,
+        start: Vec3,
+        end: Vec3,
+        flags: i32,
+        usehull: i32,
+        ignore_pe: i32,
+        filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+    ) -> PmTrace {
+        let mut pm2 = pm.clone();
+        pm2.usehull = usehull;
+        let n = if flags == PM_TRACELINE_ANYVISIBLE {
+            pm.numvisent.min(pm.visents.len())
+        } else {
+            pm.numphysent.min(pm.physents.len())
+        };
+        let ents: &[PhysEnt] = if flags == PM_TRACELINE_ANYVISIBLE {
+            &pm2.visents[..n]
+        } else {
+            &pm2.physents[..n]
+        };
+        self.player_trace_ext(&pm2, start, end, 0, ents, ignore_pe, filter)
+    }
     /// (hull_id, offset) — PM_HullForBsp. usehull читается из pmove в C.
     /// Дефолт: точечный hull 0 с offset = origin энтити.
     fn hull_for_bsp(&self, pe: &PhysEnt, _usehull: i32) -> (i32, Vec3) {
@@ -996,6 +1037,270 @@ impl PmoveWorld for FlatPmWorld {
     fn hull_point_contents(&self, _hull: i32, _num: i32, p: Vec3) -> i32 {
         self.contents_at(p)
     }
+}
+
+// --- PM WORLD: адаптер PmoveWorld поверх w2_b074::BspHullWorld ---
+//
+// Реальный BSP hull-трейс мира: порт PM_RecursiveHullCheck +
+// PM_HullPointContents (pm_trace.c) живёт в W2-B074 как
+// `BspHullWorld`/`PlayerHullWorld`. Этот адаптер закрывает колбэки
+// playermove_t (pm_defs.h), которые в C являются тонкими обёртками
+// sv_pmove.c над PM_PlayerTraceExt / PM_TestPlayerPosition /
+// PM_HullForBsp / PM_HullPointContents, только для мировой BSP-geометрии
+// (physent[0], как в SV_AddLinksToPmove):
+//   - player_trace_ext   <- PM_PlayerTraceExt(world only)
+//   - test_player_position <- PM_TestPlayerPosition(world only)
+//   - trace_line         <- PM_TraceLine[Ex] (usehull, hull0 при 2)
+//   - hull_point_contents <- PM_HullPointContents (локальные координаты)
+//   - true_point_contents <- SV_TruePointContents (нужен hull0)
+//   - hull_for_bsp       <- PM_HullForBsp (world hull1 offset)
+//   - recursive_hull_check <- SV_RecursiveHullCheck (локальные координаты,
+//     для pfn_trace_model)
+// НЕ закрыто (остаются дефолты трейта, см. SUMMARY "PM WORLD"):
+// studio/bbox/custom physents, TraceTexture/Surface (faces+texinfo),
+// GetModelType/Bounds (model_t), clip_pmove_to_entity (physFuncs),
+// particle/sound/event (PmoveHost: BF-сеть / SV_StartSoundEx /
+// SV_PlaybackEventFull — не мир).
+
+use w2_b074::PlayerHullWorld as _;
+
+/// [`PmoveWorld`] поверх [`w2_b074::BspHullWorld`]: главный халл —
+/// player hull мира (hull1 при usehull по умолчанию), опциональный
+/// `hull0` — точечный халл мира для `usehull == 2` (PM_TraceLine с
+/// точечным халлом и PM_TraceModel). Интегратор собирает халлы из
+/// `w2_b054::BrushModel` (planes/clipnodes/clip_mins/clip_maxs) и
+/// обязан передать в `BspHullWorld::new` для каждого халла
+/// `player_mins = pmove.player_mins[usehull]` этого халла (offset
+/// считается внутри, как PM_HullForBsp).
+#[derive(Clone, Debug)]
+pub struct BspPmoveWorld {
+    pub hull: w2_b074::BspHullWorld,
+    pub hull0: Option<w2_b074::BspHullWorld>,
+}
+
+impl BspPmoveWorld {
+    pub fn new(hull: w2_b074::BspHullWorld) -> Self {
+        BspPmoveWorld { hull, hull0: None }
+    }
+    pub fn with_hull0(mut self, hull0: w2_b074::BspHullWorld) -> Self {
+        self.hull0 = Some(hull0);
+        self
+    }
+    /// Халл по usehull как в PM_HullForBsp: 2 -> hull0 (если задан,
+    /// иначе главный), остальное -> главный.
+    fn selected(&self, usehull: i32) -> &w2_b074::BspHullWorld {
+        if usehull == 2 {
+            self.hull0.as_ref().unwrap_or(&self.hull)
+        } else {
+            &self.hull
+        }
+    }
+    fn selected_by_id(&self, hull_id: i32) -> &w2_b074::BspHullWorld {
+        if hull_id == 0 {
+            self.hull0.as_ref().unwrap_or(&self.hull)
+        } else {
+            &self.hull
+        }
+    }
+    fn no_hit(end: Vec3) -> PmTrace {
+        // trace_total из PM_PlayerTraceExt при пустом наборе энтити
+        PmTrace {
+            fraction: 1.0,
+            endpos: end,
+            inopen: true,
+            ent: -1,
+            ..Default::default()
+        }
+    }
+    /// w2_b074::Trace -> PmTrace. plane.dist как в C для
+    /// неповёрнутых энтити: DotProduct(endpos, normal).
+    /// Отклонение: inwater всегда false, inopen выводится из
+    /// fraction>=1 (у W2-B074 Trace нет inopen/inwater полей;
+    /// contents листьев контракта — только EMPTY/SOLID).
+    fn convert(tr: &w2_b074::Trace, ent: i32) -> PmTrace {
+        let hit = tr.startsolid || tr.fraction < 1.0;
+        PmTrace {
+            allsolid: tr.allsolid,
+            startsolid: tr.startsolid,
+            inopen: tr.fraction >= 1.0 && !tr.startsolid,
+            inwater: false,
+            fraction: tr.fraction,
+            endpos: tr.endpos,
+            plane: PmPlane {
+                normal: tr.plane_normal,
+                dist: pm_dot(tr.endpos, tr.plane_normal),
+            },
+            ent: if hit { ent } else { -1 },
+            deltavelocity: [0.0; 3],
+            hitgroup: 0,
+        }
+    }
+    /// Мир пропущен фильтром/ignore_pe == 0 (мировая physent[0])?
+    fn world_skipped(
+        ents: &[PhysEnt],
+        ignore_pe: i32,
+        filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+    ) -> bool {
+        if ignore_pe == 0 {
+            return true;
+        }
+        match (filter, ents.first()) {
+            (Some(f), Some(pe0)) => f(pe0),
+            _ => false,
+        }
+    }
+    fn world_trace(&self, usehull: i32, start: Vec3, end: Vec3, skip: bool) -> PmTrace {
+        if skip {
+            return Self::no_hit(end);
+        }
+        let tr = self.selected(usehull).player_hull_trace(start, end);
+        // мир — physents[0] (SV_AddLinksToPmove)
+        Self::convert(&tr, 0)
+    }
+}
+
+impl PmoveWorld for BspPmoveWorld {
+    /// PM_PlayerTraceEx только по мировой геометрии. Отклонения от
+    /// PM_PlayerTraceExt: энтити кроме physents[0] не трейсятся
+    /// (studio/bbox/custom/rotated-BSP physents — вне адаптера),
+    /// флаги PM_STUDIO_*/PM_GLASS_IGNORE/PM_CUSTOM_IGNORE
+    /// игнорируются, PM_WORLD_ONLY не нужен (и так только мир).
+    fn player_trace_ext(
+        &self,
+        pm: &PlayerMove,
+        start: Vec3,
+        end: Vec3,
+        _flags: i32,
+        ents: &[PhysEnt],
+        ignore_pe: i32,
+        filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+    ) -> PmTrace {
+        let skip = Self::world_skipped(ents, ignore_pe, filter);
+        self.world_trace(pm.usehull, start, end, skip)
+    }
+
+    /// PM_TraceLine[Ex]: явный usehull; usehull=2 -> hull0 (точечный
+    /// трейс), flags выбирает physents/visents для filter/ignore.
+    #[allow(clippy::too_many_arguments)]
+    fn trace_line(
+        &self,
+        pm: &PlayerMove,
+        start: Vec3,
+        end: Vec3,
+        flags: i32,
+        usehull: i32,
+        ignore_pe: i32,
+        filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+    ) -> PmTrace {
+        let n = if flags == PM_TRACELINE_ANYVISIBLE {
+            pm.numvisent.min(pm.visents.len())
+        } else {
+            pm.numphysent.min(pm.physents.len())
+        };
+        let ents: &[PhysEnt] = if flags == PM_TRACELINE_ANYVISIBLE {
+            &pm.visents[..n]
+        } else {
+            &pm.physents[..n]
+        };
+        let skip = Self::world_skipped(ents, ignore_pe, filter);
+        self.world_trace(usehull, start, end, skip)
+    }
+
+    /// PM_TestPlayerPosition (только мир): contents загруженного
+    /// халла в точке `pos` (центр игрока); SOLID -> индекс мировой
+    /// physent (0), иначе -1 (свободно) — дословно как C
+    /// (`return i` / `return -1 // didn't hit anything`).
+    /// ptrace заполняется нулевым трейсом ОТ pm.origin (квирк C:
+    /// PM_PlayerTraceExt(pmove, pmove->origin, pmove->origin, ...),
+    /// а не от `pos`).
+    fn test_player_position(
+        &self,
+        pm: &PlayerMove,
+        pos: Vec3,
+        filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+    ) -> (i32, PmTrace) {
+        let n = pm.numphysent.min(pm.physents.len());
+        let ptrace =
+            self.player_trace_ext(pm, pm.origin, pm.origin, 0, &pm.physents[..n], -1, filter);
+        if Self::world_skipped(&pm.physents[..n], -1, filter) {
+            return (-1, ptrace);
+        }
+        let cont = self.selected(pm.usehull).player_hull_contents(pos);
+        if cont == CONTENTS_SOLID {
+            (0, ptrace)
+        } else {
+            (-1, ptrace)
+        }
+    }
+
+    /// SV_TruePointContents: точечные (без расширения) contents точки
+    /// по мировому hull0. Без заданного hull0 — честный дефолт
+    /// CONTENTS_EMPTY (главный халл здесь не годится: он расширен
+    /// player_mins и отвечает на другой вопрос).
+    fn true_point_contents(&self, p: Vec3) -> i32 {
+        match &self.hull0 {
+            Some(h0) => h0.player_hull_contents(p),
+            None => CONTENTS_EMPTY,
+        }
+    }
+
+    /// PM_HullPointContents: `p` — уже локальные координаты халла
+    /// (вызывающий вычел offset, как в C). hull_id 0 -> hull0.
+    fn hull_point_contents(&self, hull: i32, num: i32, p: Vec3) -> i32 {
+        self.selected_by_id(hull).hull_point_contents_local(num, p)
+    }
+
+    /// PM_HullForBsp для мирового халла: hull_id по свитчу C
+    /// (usehull 1->3, 2->0, 3->2, иначе 1), offset =
+    /// clip_mins(selected) - player_mins[usehull] + pe.origin, где
+    /// player_mins[usehull] — сохранённый в BspHullWorld (см. new).
+    /// Отклонение: duck-hull (id 3) и hull2 (id 2) не хранятся —
+    /// offset/clip_mins берутся от главного халла, hull_id при этом
+    /// возвращается по C-таблице.
+    fn hull_for_bsp(&self, pe: &PhysEnt, usehull: i32) -> (i32, Vec3) {
+        let hull_id = match usehull {
+            1 => 3,
+            2 => 0,
+            3 => 2,
+            _ => 1,
+        };
+        let w = self.selected_by_id(hull_id);
+        // offset() = clip_mins - player_mins + origin(сохранённый);
+        // C хочет pe.origin вместо сохранённого origin мира.
+        let offset = vec_add(vec_sub(w.offset(), w.origin), pe.origin);
+        (hull_id, offset)
+    }
+
+    /// SV_RecursiveHullCheck в локальных координатах халла (точку
+    /// входа уже сместил pfn_trace_model: start-offset или матрицей).
+    /// BspHullWorld трейсит в мировых координатах центра и сам вычитает
+    /// offset — поэтому сдвигаемся обратно на offset, трейсим, а
+    /// endpos/dist пересчитываем в локальные. ent всегда None
+    /// (pfnTraceModel в C тоже ставит trace->ent = NULL).
+    fn recursive_hull_check(&self, hull: i32, start: Vec3, end: Vec3) -> Trace {
+        let w = self.selected_by_id(hull);
+        let off = w.offset();
+        let tr = w.player_hull_trace(vec_add(start, off), vec_add(end, off));
+        let local_end = vec_lerp(start, tr.fraction, end);
+        Trace {
+            allsolid: tr.allsolid,
+            startsolid: tr.startsolid,
+            inopen: tr.fraction >= 1.0 && !tr.startsolid,
+            inwater: false,
+            fraction: tr.fraction,
+            endpos: local_end,
+            plane: PmPlane {
+                normal: tr.plane_normal,
+                dist: pm_dot(local_end, tr.plane_normal),
+            },
+            ent: None,
+            hitgroup: 0,
+        }
+    }
+    // Остальное — дефолты трейта (честно, см. SUMMARY "PM WORLD"):
+    // model_info/get_model_type/get_model_bounds (нет model_t),
+    // trace_texture/trace_surface (нет faces/texinfo),
+    // clip_pmove_to_entity (custom physFuncs нет).
 }
 
 fn pm_fin(v: f32) -> f32 {
