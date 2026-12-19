@@ -422,7 +422,15 @@ pub trait SvInitHost {
     fn spawn_entities(&mut self, map_name: &str, entities: Option<&str>) {
         let _ = (map_name, entities);
     }
+    /// PFNSPAWN LIVE: static mapname для `globals.mapname`/`MAKE_STRING(sv.name)`
+    /// при живом спавне (C `SV_SpawnEntities`). Дефолт пустой — вызывающие
+    /// без DLL не трогают. Реальный хост переопределяет полем конфига.
+    fn spawn_static_mapname(&self) -> String {
+        String::new()
+    }
     /// `SV_LoadGameState(level, 1)`: `true` = состояние загружено (спавн не нужен).
+
+
     fn load_game_state(&mut self, level: &str, create_players: bool) -> bool {
         let _ = (level, create_players);
         false
@@ -713,6 +721,30 @@ pub struct RealSvInitHost {
     /// Точки спавна из последнего `spawn_entities` (парсинг текста;
     /// `pfnSpawn` DLL не вызывается).
     pub spawned_player_spawns: Vec<PlayerSpawn>,
+    /// PFNSPAWN LIVE: настоящий хендшейк игровой DLL (W2-B069
+    /// `handshake_game_dll`). Жив своим handle; `None` до `load_progs` и
+    /// после `unload_progs`. Enginefuncs таблицы патчатся spawn-телами из
+    /// W2-B069 перед каждым спавном (`install_spawn_enginefuncs`).
+    pub game_handshake: Option<w2_b069::GameDllHandshake>,
+    /// PFNSPAWN LIVE: живое состояние спавн-фазы (edict-пул + string-pool +
+    /// precache-реестры). Создаётся при первом живом `spawn_entities`
+    /// (размер пула = `max_edicts` хоста, минимум 16); переиспользуется
+    /// между спавнами, пока хендшейк жив.
+    pub spawn_state: Option<w2_b069::SpawnState>,
+    /// PFNSPAWN LIVE: счётчик реально вызванных `DLL_FUNCTIONS.pfnSpawn`
+    /// (включая worldspawn) за последний живой `spawn_entities`.
+    pub pfn_spawn_calls: usize,
+    /// PFNSPAWN LIVE: счётчик заспавненных сущностей (успешный `pfnSpawn`
+    /// != -1 и нет FL_KILLME) за последний живой `spawn_entities`.
+    pub spawned_edict_count: usize,
+    /// PFNSPAWN LIVE: число заблокированных/убитых сущностей последнего
+    /// живого спавна (pfnSpawn != 0-ответ/FL_KILLME/нет spawn-fn).
+    pub spawn_inhibited: usize,
+    /// PFNSPAWN LIVE: classname первой живой сущности (worldspawn).
+    pub spawned_worldspawn_classname: String,
+    /// PFNSPAWN LIVE: origin `info_player_start` из живых edict'ов
+    /// (пост-spawn; `None`, если живого спавна не было).
+    pub live_player_start_origin: Option<[f32; 3]>,
 }
 
 impl RealSvInitHost {
@@ -792,6 +824,13 @@ impl RealSvInitHost {
             game_dll_probe: None,
             game_dll_handshake_complete: false,
             spawned_player_spawns: Vec::new(),
+            game_handshake: None,
+            spawn_state: None,
+            pfn_spawn_calls: 0,
+            spawned_edict_count: 0,
+            spawn_inhibited: 0,
+            spawned_worldspawn_classname: String::new(),
+            live_player_start_origin: None,
         };
         // Регистрация серверных переменных (sv_main.c): sv_maxclients и
         // maxplayers в C — один convar_t, здесь две записи с синком сеттеров.
@@ -990,6 +1029,342 @@ impl RealSvInitHost {
         ));
         self.game_dll_probe = Some(probe.clone());
         Ok(probe)
+    }
+
+
+    /// PFNSPAWN LIVE: настоящий хендшейк игровой DLL (`SV_LoadProgs`,
+    /// sv_game.c:5183) на уже открытом probe-хэндле. Вызывается из
+    /// `load_progs` вместо честного `false`-pending: dlopen уже сделан
+    /// `probe_game_dll`, здесь — GiveFnptrsToDll -> GetEntityAPI2/
+    /// GetEntityAPI -> GetNewDLLFunctions -> проверка pfnSpawn, БЕЗ
+    /// `pfnGameInit` (GameInit зовётся здесь один раз — C:5325 — со
+    /// стабами handshake-таблицы; spawn-тела патчатся позже, перед спавном).
+    /// Успех = таблица жива и pfnSpawn != 0; флаг
+    /// `game_dll_handshake_complete=true` и `progs_loaded=true`.
+    pub fn handshake_live_game_dll(&mut self, call_game_init: bool) -> Result<String, String> {
+        if self.game_handshake.is_some() {
+            return Ok("already_handshaken".to_string());
+        }
+        let handle = self.game_dll_handle;
+        if handle == 0 {
+            let err = "SV_LoadProgs: no open game dll handle (probe first)\n".to_string();
+            self.library_error_text = err.clone();
+            self.record_error(&err);
+            return Err(err);
+        }
+        // SAFETY: handle — живой dlopen из probe_game_dll; библиотека
+        // не закрывается до unload_progs. Таблицы handshake живут в Box
+        // внутри GameDllHandshake (адреса стабильны, как gpEngfuncs).
+        let hs = unsafe { w2_b069::handshake_game_dll(handle, call_game_init) };
+        match hs {
+            Ok(hs) => {
+                let has_spawn = hs.dllapi.pfn_spawn() != 0;
+                let has_keyvalue = hs.dllapi.pfn_key_value() != 0;
+                self.record(format!(
+                    "game_handshake:spawn={}:keyvalue={}:game_init={}",
+                    has_spawn, has_keyvalue, hs.game_init_called
+                ));
+                if !has_spawn {
+                    let err = "SV_LoadProgs: dllapi.pfnSpawn is null after handshake\n".to_string();
+                    self.library_error_text = err.clone();
+                    self.record_error(&err);
+                    return Err(err);
+                }
+                self.game_handshake = Some(hs);
+                self.game_dll_handshake_complete = true;
+                self.progs_loaded = true;
+                self.library_error_text.clear();
+                Ok("handshaken".to_string())
+            }
+            Err(e) => {
+                let err = format!("SV_LoadProgs: handshake failed: {}\n", e);
+                self.library_error_text = err.clone();
+                self.record_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// PFNSPAWN LIVE: доступ к entity-пулу без borrow-конфликта с вызывающим
+    /// (тесты/интегратор читают classname/origin живых edict'ов).
+    pub fn live_edict(&self, index: usize) -> Option<&w2_b069::EdictFfi> {
+        self.spawn_state.as_ref().and_then(|st| st.edicts.get(index))
+    }
+
+    /// PFNSPAWN LIVE: classname живого edict'а по индексу (через string-pool).
+    pub fn live_edict_classname(&self, index: usize) -> String {
+        let Some(st) = &self.spawn_state else { return String::new() };
+        let Some(ent) = st.edicts.get(index) else { return String::new() };
+        st.cstr_of(ent.v.classname)
+    }
+
+/// PFNSPAWN LIVE: живой спавн сущностей в хендшейкнутую DLL по C
+    /// `SV_SpawnEntities`/`SV_LoadFromFile`/`SV_ParseEdict` (sv_game.c):
+    /// 1) пул edict'ов (`SpawnState`, размер = `max_edicts` хоста, мин. 16);
+    ///    `globals.max_entities/max_clients/mapname/p_string_base` выставлены
+    ///    ДО спавна (C `SV_AllocStringPool`: string_t = байт-оффсет);
+    /// 2) spawn-тела enginefuncs (W2-B069 `install_spawn_enginefuncs`) —
+    ///    иначе neutral-стабы вернули бы 0-указатели тел;
+    /// 3) worldspawn: уже инициализированная поля C SV_SpawnEntities
+    ///    (`model=model_precache[1]`, `modelindex=1`, `solid=SOLID_BSP`,
+    ///    `movetype=MOVETYPE_PUSH`), мир прекешируется индексом 1;
+    /// 4) per-entity: `SV_AllocPrivateData`-эквивалент — alloc edict,
+    ///    `v.classname=ALLOC_STRING(classname)`, per-class spawn-fn по
+    ///    `dlsym(handle, classname)` (если есть), затем пары ключ/значение
+    ///    через `dllapi.pfnKeyValue` (angle->angles, light->light_level,
+    ///    как C SV_ParseEdict), затем `dllapi.pfnSpawn(ent)`;
+    /// 5) `pfnSpawn == -1` без FL_KILLME -> `SV_FreeEdict` + inhibited++
+    ///    (C:5076); `FL_KILLME` после спавна — inhibited++ но без free
+    ///    (C free-цикл уберёт). После всех: origin/angles worldspawn clear.
+    ///
+    /// Без тела `pfnKeyValue` (NULL) спавн честно пропускает KeyValue-фазу
+    /// (per-class тела CS сами читают entvars-поля по умолчанию — но для
+    /// cs_amd64.so pfnKeyValue живой, idx 6). Тела спавна, которых нет в
+    /// стабах-возвратах, доведены в W2-B069 (precache-индексы, cvar, alloc).
+    fn spawn_live_entities(&mut self, entities_text: &str) {
+        use w2_b069::{EdictFfi, EntVarsFfi};
+
+        // (1) init pool / state if needed
+        if self.spawn_state.is_none() {
+            let n = if self.max_edicts > 16 { self.max_edicts } else { 16 };
+            self.spawn_state = Some(w2_b069::SpawnState::new(n, 32));
+        }
+        let state_ptr: *mut w2_b069::SpawnState = {
+            let st = self.spawn_state.as_mut().expect("spawn_state just init");
+            // мир прекешируется индексом 1 (C sv.model_precache[1])
+            if st.model_precache.is_empty() {
+                st.precache_model("maps/world.bsp");
+            }
+            st as *mut _
+        };
+
+        // (2) globals + spawn bodies on the handshake table
+        let static_mapname = self.spawn_static_mapname();
+        let max_clients_val: i32 = self.cvars.variable_integer("maxplayers").clamp(1, 32);
+        let (pfn_spawn_raw, pfn_keyvalue_raw, dll_handle) = {
+            let hs = self.game_handshake.as_mut().expect("handshake checked by caller");
+            hs.globals.max_entities = self
+                .spawn_state
+                .as_ref()
+                .map(|st| st.max_entities)
+                .unwrap_or(0);
+            hs.globals.max_clients = max_clients_val;
+            let mapname = {
+                let st = self.spawn_state.as_mut().expect("state");
+                let mn = static_mapname.clone();
+                let name = if mn.is_empty() { String::new() } else { mn };
+                st.alloc_string(&name)
+            };
+            hs.globals.mapname = mapname;
+            // C SV_AllocStringPool: pStringBase MUST point at the arena
+            // before any STRING() in DLL spawn bodies (string_t = byte
+            // offset; NULL base -> STRING(79)=0x4f crash, gdb CLadder).
+            hs.globals.p_string_base = self
+                .spawn_state
+                .as_ref()
+                .map(|st| st.string_base())
+                .unwrap_or(std::ptr::null());
+            // pfnMakeVectors пишет v_forward/up в gpGlobals: даём SpawnState
+            // указатель на ту же CGlobalVars, что отдана DLL в GiveFnptrs.
+            {
+                let gptr: *mut w2_b069::CGlobalVars = &mut *hs.globals;
+                if let Some(st) = self.spawn_state.as_mut() {
+                    st.globals = gptr;
+                }
+            }
+            hs.globals.time = {
+                let st = self.spawn_state.as_ref().expect("state");
+                st.time
+            };
+            let dll_copy = w3_b081::dlsym_native(hs.handle, "g_engfuncs");
+            // SAFETY: hs.handle — живой dlopen; символ g_engfuncs в BSS
+            // DLL (ReGameDLL копирует таблицу memcpy 0x4f0 в GiveFnptrs).
+            w2_b069::install_spawn_enginefuncs_with_dll_copy(&mut hs.enginefuncs, state_ptr, dll_copy);
+            (
+                hs.dllapi.pfn_spawn(),
+                hs.dllapi.pfn_key_value(),
+                hs.handle,
+            )
+        };
+
+        // (3) parse blocks (reuse existing tokenizer via player_spawns path:
+        // parse_entity_lump gives full KV in file order)
+        let parsed = parse_entity_lump(entities_text);
+        w2_b069::reset_stub_hits();
+        let mut pfn_calls = 0usize;
+        let mut spawned = 0usize;
+        let mut inhibited = 0usize;
+        let mut worldspawn_classname = String::new();
+        let mut live_start_origin: Option<[f32; 3]> = None;
+
+        // worldspawn = EDICT_NUM(0) already init'd
+        {
+            let st = self.spawn_state.as_mut().expect("state");
+            st.init_edict_in_pool(0);
+            st.num_entities = st.num_entities.max(1);
+            let ent0 = unsafe { &mut *edict_at_mut(st, 0) };
+            // C SV_SpawnEntities presets before SV_LoadFromFile:
+            // model = sv.model_precache[1] (index 1), modelindex=1,
+            // solid=SOLID_BSP(4), movetype=MOVETYPE_PUSH(7)
+            let world_model_idx = st.precache_model("maps/world.bsp");
+            ent0.v.modelindex = 1;
+            ent0.v.model = st.alloc_string("maps/world.bsp");
+            ent0.v.solid = 4;
+            ent0.v.movetype = 7;
+            let _ = world_model_idx;
+        }
+
+        for ent_parsed in &parsed {
+            let idx = ent_parsed.index;
+            // alloc: worldspawn reuses 0; others SV_AllocEdict
+            let ent_ptr: *mut EdictFfi = {
+                let st = self.spawn_state.as_mut().expect("state");
+                if idx == 0 {
+                    edict_at_mut(st, 0)
+                } else {
+                    match st.alloc_edict() {
+                        Some(p) => p,
+                        None => {
+                            inhibited += 1;
+                            self.record(format!("spawn_live:no_free_edict:{}", ent_parsed.classname));
+                            continue;
+                        }
+                    }
+                }
+            };
+            // classname first (SV_AllocPrivateData sets it before spawn-fn)
+            {
+                let st = self.spawn_state.as_mut().expect("state");
+                let ent = unsafe { &mut *ent_ptr };
+                ent.v.classname = st.alloc_string(&ent_parsed.classname);
+            }
+            if idx == 0 {
+                worldspawn_classname = ent_parsed.classname.clone();
+            }
+
+            // per-class spawn-fn by classname symbol (C Com_GetProcAddress)
+            let class_spawn_addr = w3_b081::dlsym_native(dll_handle, &ent_parsed.classname);
+            if class_spawn_addr != 0 {
+                // SAFETY: classname — имя из entity-лампа карты; DLL
+                // экспортирует тела под этими именами (LINK_ENTITY_FUNC:
+                // void (*)(entvars_t*)). Вызов на entvars указатель.
+                let f: w2_b069::LinkEntityFn = unsafe { std::mem::transmute(class_spawn_addr) };
+                let var_ptr = unsafe { &mut (*ent_ptr).v as *mut EntVarsFfi as *mut std::ffi::c_void };
+                unsafe { f(var_ptr) };
+                self.record(format!("spawn_live:class_spawn:{}:idx={}", ent_parsed.classname, idx));
+                // C SV_ParseEdict:4984: invalid/FL_KILLME после AllocPrivateData
+                // -> KV и pfnSpawn не вызываются.
+                let (dead, flags_now) = {
+                    let st = self.spawn_state.as_ref().expect("state");
+                    let i = if idx == 0 { 0 } else { index_of_ptr(st, ent_ptr) };
+                    match st.edicts.get(i) {
+                        Some(e) => (e.free != 0, e.v.flags),
+                        None => (true, 0),
+                    }
+                };
+                if dead || ((flags_now as u32) & FL_KILLME) != 0 {
+                    inhibited += 1;
+                    self.record(format!("spawn_live:parse_rejected:idx={}:class={}", idx, ent_parsed.classname));
+                    continue;
+                }
+            }
+            // KV pairs -> pfnKeyValue (skipped if DLL has none)
+            if pfn_keyvalue_raw != 0 && !ent_parsed.key_values.is_empty() {
+                let kv_fn: w2_b069::KeyValueFn = unsafe { std::mem::transmute(pfn_keyvalue_raw) };
+                for (k, v) in &ent_parsed.key_values {
+                    if k.eq_ignore_ascii_case("classname") { continue; }
+                    if k.eq_ignore_ascii_case("wad") { continue; }
+                    if v.is_empty() || k.is_empty() { continue; }
+                    // C SV_ParseEdict rewrites before pfnKeyValue:
+                    let (k2, v2): (String, String) = if k.eq_ignore_ascii_case("angle") {
+                        let yaw: f32 = v.trim().parse().unwrap_or(0.0);
+                        let cur = unsafe { (*ent_ptr).v.angles };
+                        let s = if yaw >= 0.0 {
+                            format!("{} {} {}", cur[0], yaw, cur[2])
+                        } else if yaw == -1.0 {
+                            "-90 0 0".to_string()
+                        } else if yaw == -2.0 {
+                            "90 0 0".to_string()
+                        } else {
+                            "0 0 0".to_string()
+                        };
+                        ("angles".to_string(), s)
+                    } else if k.eq_ignore_ascii_case("light") {
+                        ("light_level".to_string(), v.clone())
+                    } else {
+                        (k.clone(), v.clone())
+                    };
+                    let mut kb = k2.as_bytes().to_vec(); kb.push(0);
+                    let mut vb = v2.as_bytes().to_vec(); vb.push(0);
+                    let mut cb = ent_parsed.classname.as_bytes().to_vec(); cb.push(0);
+                    let mut kv = w2_b069::KeyValueDataFfi {
+                        sz_class_name: cb.as_ptr(),
+                        sz_key_name: kb.as_mut_ptr(),
+                        sz_value: vb.as_mut_ptr(),
+                        f_handled: 0,
+                    };
+                    // SAFETY: ent — живой edict пула; строки из KV-пара
+                    // живут весь вызов.
+                    unsafe { kv_fn(ent_ptr as *mut std::ffi::c_void, &mut kv) };
+                }
+            }
+
+            // pfnSpawn(ent) — C:5076
+            let spawn_ret = if pfn_spawn_raw != 0 {
+                pfn_calls += 1;
+                // SAFETY: spawn-тела enginfuncs уже установлены выше.
+                unsafe { w2_b069::call_spawn_entry(pfn_spawn_raw, ent_ptr as *mut std::ffi::c_void) }
+            } else {
+                0
+            };
+            let (is_free, flags_now, origin_now) = {
+                let st = self.spawn_state.as_ref().expect("state");
+                let i = if idx == 0 { 0 } else { index_of_ptr(st, ent_ptr) };
+                match st.edicts.get(i) {
+                    Some(e) => (e.free != 0, e.v.flags, e.v.origin),
+                    None => (true, 0, [0.0, 0.0, 0.0]),
+                }
+            };
+            let killme = (flags_now as u32) & FL_KILLME != 0;
+            if spawn_ret == -1 && !killme {
+                // rejected: free (C SV_FreeEdict) + inhibited++
+                let st = self.spawn_state.as_mut().expect("state");
+                let i = if idx == 0 { 0 } else { index_of_ptr(st, ent_ptr) };
+                st.free_edict(i);
+                inhibited += 1;
+            } else if killme || is_free {
+                inhibited += 1;
+            } else {
+                spawned += 1;
+                if ent_parsed.classname.eq_ignore_ascii_case("info_player_start")
+                    && live_start_origin.is_none()
+                {
+                    live_start_origin = Some(origin_now);
+                }
+            }
+            self.record(format!(
+                "spawn_live:idx={}:class={}:ret={}:killme={}",
+                idx, ent_parsed.classname, spawn_ret, killme
+            ));
+        }
+
+        // C: reset world origin/angles after load
+        {
+            let st = self.spawn_state.as_mut().expect("state");
+            let w = unsafe { &mut *edict_at_mut(st, 0) };
+            w.v.origin = [0.0, 0.0, 0.0];
+            w.v.angles = [0.0, 0.0, 0.0];
+        }
+
+        self.pfn_spawn_calls = pfn_calls;
+        self.spawned_edict_count = spawned;
+        self.spawn_inhibited = inhibited;
+        self.spawned_worldspawn_classname = worldspawn_classname;
+        self.live_player_start_origin = live_start_origin;
+        self.record(format!(
+            "spawn_live_done:pfn_spawn={}:spawned={}:inhibited={}",
+            pfn_calls, spawned, inhibited
+        ));
     }
 
     fn record(&mut self, event: String) {
@@ -1369,8 +1744,7 @@ impl SvInitHost for RealSvInitHost {
         self.spawned_entities
             .push((map_name.to_string(), entities.map(|s| s.to_string())));
         // Реальный парсинг текста (как SV_LoadFromFile до pfnSpawn):
-        // точки спавна доступны интегратору сразу. Аллокация edict'ов и
-        // вызов pfnSpawn игровой DLL не выполняются — нет хендшейка.
+        // точки спавна доступны интегратору сразу.
         self.spawned_player_spawns = entities
             .map(player_spawns_from_entities)
             .unwrap_or_default();
@@ -1379,6 +1753,14 @@ impl SvInitHost for RealSvInitHost {
             map_name,
             self.spawned_player_spawns.len()
         ));
+        // PFNSPAWN LIVE: если игровая DLL хендшейкнута — живой спавн
+        // по C SV_SpawnEntities/SV_LoadFromFile (см. spawn_live_entities).
+        // Без хендшейка путь прежний (парсинг только, edict'ов не аллоцируем).
+        if self.game_handshake.is_some() {
+            if let Some(text) = entities {
+                self.spawn_live_entities(text);
+            }
+        }
     }
     fn load_game_state(&mut self, level: &str, create_players: bool) -> bool {
         // Сейв-подсистема вне периметра батча: без неё честный false —
@@ -1458,22 +1840,29 @@ impl SvInitHost for RealSvInitHost {
                 false
             }
             Ok(probe) => {
-                self.progs_loaded = false;
-                self.game_dll_handshake_complete = false;
-                self.library_error_text = format!(
-                    "SV_LoadProgs: dlopened \"{}\" (GiveFnptrsToDll={}, GetEntityAPI={}, GetEntityAPI2={}, GetNewDLLFunctions={}) but the enginefuncs/GlobalVars handshake (GiveFnptrsToDll -> GetEntityAPI/GetEntityAPI2 -> GetNewDLLFunctions -> pfnGameInit) is not implemented in w2_b070; integrator must complete it with a live EngineFuncs table before sv_init_game can succeed\n",
-                    probe.resolved_path,
-                    probe.give_fnptrs_to_dll,
-                    probe.get_entity_api,
-                    probe.get_entity_api2,
-                    probe.get_new_dll_functions
-                );
-                self.record("load_progs_dlopened_handshake_pending".to_string());
-                false
+                // PFNSPAWN LIVE: настоящий хендшейк на probe-хэндле
+                // (GiveFnptrsToDll -> GetEntityAPI2/GetEntityAPI ->
+                // GetNewDLLFunctions -> pfnGameInit). pfnGameInit зовётся
+                // здесь (C:5325) на нейтральных стабах handshake-таблицы —
+                // проверено живым cs_amd64.so (W2-B069). Spawn-тела
+                // патчатся позже, перед первым спавном.
+                let _ = &probe;
+                match self.handshake_live_game_dll(true) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        self.progs_loaded = false;
+                        self.library_error_text = e;
+                        false
+                    }
+                }
             }
         }
     }
     fn unload_progs(&mut self) {
+        // PFNSPAWN LIVE: таблицы handshake умирают до dlclose (DLL хранит
+        // указатели на gpEngfuncs/gpGlobals; dlclose раньше — UAF в DLL).
+        self.game_handshake = None;
+        self.spawn_state = None;
         self.progs_loaded = false;
         self.game_dll_handshake_complete = false;
         self.unload_progs_count += 1;
@@ -1710,6 +2099,24 @@ impl ParsedEntity {
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str())
     }
+}
+
+
+/// PFNSPAWN LIVE: указатель на edict пула по индексу (адрес стабилен —
+/// пул в `Box<[EdictFfi]>`, двигается только пересозданием SpawnState).
+fn edict_at_mut(st: &mut w2_b069::SpawnState, index: usize) -> *mut w2_b069::EdictFfi {
+    let base = st.edicts.as_mut_ptr();
+    unsafe { base.add(index) }
+}
+
+/// PFNSPAWN LIVE: индекс edict по указателю (для post-spawn чтения флагов).
+fn index_of_ptr(st: &w2_b069::SpawnState, ptr: *mut w2_b069::EdictFfi) -> usize {
+    let base = st.edicts.as_ptr() as *mut w2_b069::EdictFfi;
+    let size = core::mem::size_of::<w2_b069::EdictFfi>();
+    if size == 0 { return 0; }
+    let d = (ptr as usize).wrapping_sub(base as usize);
+    if d % size != 0 { return 0; }
+    d / size
 }
 
 /// Точка спавна игрока для клиентского интегратора (камера).

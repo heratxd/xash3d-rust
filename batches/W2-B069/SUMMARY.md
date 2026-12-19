@@ -179,3 +179,42 @@ let hs: GameDllHandshake = unsafe { handshake_game_dll(handle, /*call_game_init*
 - 144 host-bound слота: заменить стабы живыми телами поверх `ServerHostHooks` перед `call_game_init=true`; per-slot нейтральные возвраты стабов — только для пробы/`pfnGameInit` (Spawn/Think/ClientConnect получат 0-указатели тел).
 - `Globals`: `CGlobalVars` — byte-layout; прежняя проекция `GlobalVars` (dedup) остаётся для dispatch-логики батча — при интеграции свести (trace_ent ↔ `trace_ent_index` — реестр мира).
 - Пост-хендшейк C:5298-5328 (`Mod_InitStudioAPI`/`SV_InitPhysicsAPI`/`SV_InitSaveRestore`/`SV_AllocStringPool`/`SV_InitClientMove`) — батчам движка (W2-B070/W2-B046), здесь не делалось.
+
+## PFNSPAWN LIVE (W2-B069 сторона)
+
+Spawn-фаза поверх хендшейка: `SpawnState` (edict-пул `Box<[EdictFfi]>`,
+прекеш-реестры, cvar-реестр) + `install_spawn_enginefuncs` /
+`install_spawn_enginefuncs_with_dll_copy` (патчит host-таблицу И частную
+копию `g_engfuncs` в DLL — ReGameDLL копирует таблицу в GiveFnptrs) +
+`call_spawn_entry` (настоящий int-возврат `pfnSpawn`, C:5076) +
+`EntVarsFfi`/`EdictFfi` byte-faithful (entvars 720, edict v@144, size 864 —
+сверено с progdefs.h/edict.h, тест `spawn_phase_layout_and_install`).
+
+Ключевые фиксы поверх первого (упавшего) черновика, найдены gdb по живому
+`cs_amd64.so`:
+
+1. **String-pool — байт-оффсеты, не ординалы.** C: `string_t` =
+   `pStringBase + offset` (`SV_AllocString`:3219, `SV_GetString`:3275);
+   DLL делает `STRING(i)` арифметикой указателей. Черновик держал
+   HashMap-ординалы и не ставил `p_string_base` (=NULL) →
+   `STRING(79)=0x4f`, SIGSEGV в `CLadder::Spawn -> SET_MODEL`.
+   Теперь: неподвижная арена 128KiB (`Box<[u8]>`, plast с 1, офсфет 0 =
+   пустая строка), дедуп по значению, overflow = сброс plast как в C.
+   Тест `spawn_string_pool_is_byte_offset_into_base`.
+2. **«Pure»-слоты build_enginefuncs — Rust-ABI.** Тела вида
+   `make_vectors(&Vec3, &mut GlobalVars)` лежат в C-таблице адресом:
+   вызов из DLL даёт мусор во 2-м регистре (gdb: `globals=0x86ae…` в
+   `CBaseDoor::Spawn -> SetMovedir -> pfnMakeVectors`). Spawn-install
+   теперь заменяет слоты 9,10,12,13,19,20,86,87,88,89,107,108,118,157
+   настоящими `extern "C"` обёртками (VecToYaw/VecToAngles/ChangeYaw/
+   ChangePitch/MakeVectors(via `SpawnState.globals`)/AngleVectors/
+   CRC32×4/InfoKeyValue/SetKeyValue/Info_RemoveKey/CheckParm→0).
+3. `pfnSetModel` пишет `v.model`/`v.modelindex` (C `SV_SetModel`:134;
+   worldspawn не трогает); `call_spawn_entry` транслирует адрес в
+   `SpawnFn` (int), а не void.
+
+Проверка (baseline с черновиком предшественника → финал):
+baseline `15 passed; 0 failed` (+0 doc). Финал:
+`CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069spawn4 cargo test`
+— **16 passed; 0 failed** (+0 doc-tests), без warning. Живой спавн —
+в W2-B070 (313/313 сущностей awp_lego_2, см. там).

@@ -278,3 +278,62 @@ CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070spawn ca
 Baseline до фикса: `23 passed; 0 failed`. После фикса: lib 23 passed,
 интеграционный +1 passed (с картой — реальная загрузка; без env — skip).
 `Cargo.lock`/`target` в батче удалены (проверено `git status`).
+
+## PFNSPAWN LIVE
+
+Пункт «`pfnSpawn` НЕ вызывается» в «Остаточных заглушках» выше —
+**superseded** этим разделом.
+
+`RealSvInitHost::spawn_entities` после парсинга (если DLL хендшейкнута
+через `handshake_live_game_dll` в `load_progs`, W2-B069) зовёт живой
+`spawn_live_entities` по C `SV_SpawnEntities`/`SV_LoadFromFile`/
+`SV_ParseEdict` (sv_game.c:4930-5150):
+
+1. `SpawnState` пул (`max_edicts` хоста, мин. 16); ДО спавна выставляются
+   `globals.max_entities/max_clients/mapname/time` и
+   **`globals.p_string_base`** = арена пула (C `SV_AllocStringPool`;
+   без неё `STRING(i)` в DLL = NULL+i → краш, см. W2-B069 PFNSPAWN).
+2. Spawn-тела enginefuncs ставятся на host-таблицу И на DLL-копию
+   `g_engfuncs` (`install_spawn_enginefuncs_with_dll_copy`, dlsym
+   `g_engfuncs`), `SpawnState.globals` = та же `CGlobalVars`.
+3. Worldspawn первым, пресеты C:5130-5133 (`modelindex=1`,
+   `model=MAKE_STRING(world)`, `SOLID_BSP`, `MOVETYPE_PUSH`).
+4. Per-entity как C: alloc edict → `classname=ALLOC_STRING` →
+   per-class spawn по `dlsym(classname)` (`SV_AllocPrivateData`:984) →
+   если free/FL_KILLME — пропуск KV+pfnSpawn (C:4984) → пары через
+   `pfnKeyValue` (angle→angles, light→light_level, wad/classname skip)
+   → `pfnSpawn(ent)`; `-1` без FL_KILLME → free+inhibited (C:5076).
+   После всех: world origin/angles clear (C:5091-5092).
+   Счётчики на хосте: `pfn_spawn_calls`, `spawned_edict_count`,
+   `spawn_inhibited`, `spawned_worldspawn_classname`,
+   `live_player_start_origin`, доступ `live_edict(i)`/`live_edict_classname(i)`.
+
+Dep-edges: `w2_b069` добавлен в Cargo.toml (был только `w3_b081`).
+
+Тест `tests/pfnspawn_live_cs.rs` (живой): хендшейк →
+`sv_spawn_server`/`sv_level_init` на `awp_lego_2` (`CS16_DIR`, нет —
+skip) → assert pfnSpawn/pfnKeyValue/pfnGameInit != 0, edicts ≥ 2,
+worldspawn classname, `info_player_start` origin [-352,-992,64] в живых
+edict'ах, хиты precache_model/alloc_string > 0.
+
+Проверка (baseline с незакоммиченным черновиком предшественника →
+финал): baseline lib `23 passed; 0 failed`, live-тест — **SIGSEGV**
+(11) на func_ladder (ordinal string-pool, см. W2-B069 PFNSPAWN LIVE #1);
+после фикса pure-слотов — ещё SIGSEGV в `CBaseDoor::Spawn ->
+pfnMakeVectors` (W2-B069 #2). Финал:
+
+```
+CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070spawn4 cargo test
+# lib: 23 passed; 0 failed
+# tests/pfnspawn_live_cs: 1 passed — PFNSPAWN events:
+#   pfn_spawn_calls=313 spawned=313 inhibited=0 worldspawn="worldspawn"
+#   live_start=Some([-352.0, -992.0, 64.0])
+#   enginefuncs hits: precache_model=121 precache_sound=156
+#   cvar_register=0 alloc_string=51 sz_from_index=0
+# tests/server_spawn_awp_lego: 1 passed; doc-tests 0 — GREEN
+```
+
+`sz_from_index=0` при живых спавнах подтверждает: CS идёт через
+`pStringBase`-арифметику, не через `pfnSzFromIndex`. Без `CS16_DIR`
+live-тест скипается и проходит пустым. `Cargo.lock` в батче удалён;
+`target/` — внешний (`CARGO_TARGET_DIR` в /tmp/opencode).

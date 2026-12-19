@@ -25,7 +25,7 @@
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 
-use std::os::raw::{c_int, c_void};
+use std::os::raw::{c_int, c_long, c_void};
 
 // ============================== константы ==============================
 // dedup: значения из common/const.h, engine/common/protocol.h, server.h,
@@ -1381,6 +1381,7 @@ impl DllFunctionsRaw {
     pub fn filled_count(&self) -> usize { self.words.iter().filter(|w| **w != 0).count() }
     pub fn pfn_game_init(&self) -> usize { self.words[0] }
     pub fn pfn_spawn(&self) -> usize { self.words[1] }
+    pub fn pfn_key_value(&self) -> usize { self.words[6] }
     pub fn pfn_think(&self) -> usize { self.words[2] }
     pub fn pfn_client_connect(&self) -> usize { self.words[15] }
     pub fn pfn_get_game_description(&self) -> usize { self.words[28] }
@@ -2029,6 +2030,1069 @@ pub unsafe fn handshake_game_dll_at_path(
     }
 }
 
+// ============================== PFNSPAWN LIVE: typed spawn-phase enginefuncs ==============================
+//
+// `stub_enginefuncs_table()` keeps all 158 slots live for the handshake
+// probe (`pfnGameInit` reached on live cs_amd64.so). `pfnSpawn` and the
+// per-class spawn bodies, however, consume RETURN VALUES (CS checks
+// precache indices, reads cvars, allocates private data...). `SpawnState`
+// + `install_spawn_enginefuncs` therefore upgrade the SPAWN-PHASE slots of
+// a handshake table to typed, stateful bodies — without touching the 14
+// pure slots of `build_enginefuncs()` and without unlinking the neutral
+// stubs on the remaining engine/world/net slots. Patch the slots of the
+// `GameDllHandshake.enginefuncs` (already handed to the DLL via
+// `GiveFnptrsToDll`) BEFORE any per-class spawn / `pfnSpawn` call; keep the
+// `SpawnState` alive in the caller and call `install_spawn_enginefuncs`
+// with a fresh borrow for each spawn (the DLL bodies read it through a
+// single thread-local; it may be re-borrowed per `spawn_entities` call).
+//
+// Per-slot upgrades (indices per ENGINEFUNCS_NAMES):
+// 0 pfnPrecacheModel, 1 pfnPrecacheSound, 2 pfnSetModel, 3 pfnModelIndex,
+// 4 pfnModelFrames, 5 pfnSetSize, 28 pfnSetOrigin, 41 pfnClientCommand
+// (variadic: recorded verbatim), 56 pfnCVarRegister, 57 pfnCVarGetFloat,
+// 58 pfnCVarGetString, 59 pfnCVarSetFloat, 60 pfnCVarSetString,
+// 63 pfnPvAllocEntPrivateData, 64 pfnPvEntPrivateData,
+// 65 pfnFreeEntPrivateData, 66 pfnSzFromIndex, 67 pfnAllocString,
+// 68 pfnGetVarsOfEnt, 69 pfnPEntityOfEntOffset, 70 pfnEntOffsetOfPEntity,
+// 71 pfnIndexOfEdict, 72 pfnPEntityOfEntIndex, 73 pfnFindEntityByVars,
+// 90 pfnRandomLong, 91 pfnRandomFloat, 93 pfnTime, 99 pfnGetGameDir,
+// 100 pfnCvar_RegisterVariable, 105 pfnNumberOfEntities,
+// 106 pfnGetInfoKeyBuffer, 109 pfnSetClientKeyValue, 112 pfnPrecacheGeneric,
+// 115 pfnIsDedicatedServer, 116 pfnCVarGetPointer, 119 pfnGetPhysicsKeyValue,
+// 120 pfnSetPhysicsKeyValue, 121 pfnGetPhysicsInfoString, 122 pfnPrecacheEvent,
+// 137 pfnCvar_DirectSet. Everything else stays on the neutral stubs of
+// `stub_enginefuncs_table()` (traces/messages/PM/delta — documented NEEDS).
+
+/// `KeyValueData` (eiface.h:282): передаётся в `DLL_FUNCTIONS.pfnKeyValue`.
+/// `f_handled` — `long` (c_long).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct KeyValueDataFfi {
+    pub sz_class_name: *const u8,
+    pub sz_key_name: *mut u8,
+    pub sz_value: *mut u8,
+    pub f_handled: c_long,
+}
+
+/// `DLL_FUNCTIONS.pfnKeyValue(edict, &KeyValueData)`.
+pub type KeyValueFn = unsafe extern "C" fn(*mut c_void, *mut KeyValueDataFfi);
+/// Per-class spawn (`LINK_ENTITY_FUNC`): `spawn_fn(&mut entvars_t)`.
+pub type LinkEntityFn = unsafe extern "C" fn(*mut c_void);
+
+/// Живое состояние спавн-фазы: edict-пул, string-pool и реестр прекешей
+/// серверной карты. Владелец — интегратор (W2-B070 `RealSvInitHost` держит
+/// его в `spawn_state`); typed enginefuncs читают его через thread-local
+/// указатель, меняемый `install_spawn_enginefuncs` перед каждым spawn.
+/// `max_clients` клампится в `[1, 32]` в `new` (как `sv_maxclients` clamp).
+
+/// Byte-faithful минимум `entvars_t` (progdefs.h:55-220) для спавна:
+/// поля в C-порядке, `string_t = c_int`, vec3 = `[f32; 3]`, `qboolean`
+/// (`edict_s.free`) — `c_int` (FWGS `qboolean` = int). Хвост `iuser*`/
+/// `fuser*`/`vuser*`/`euser*` сохранён для byte-layout; полный assert
+/// размера/оффсетов — в тесте `entvars_layout_is_byte_faithful` (самые
+/// используемые поля spawn: classname@0, origin@8, angles@80,
+/// modelindex@180, model@184, movetype@264, solid@268, spawnflags@440,
+/// flags@444, team@452, target@480, pContainingEntity@544; size 720).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntVarsFfi {
+    pub classname: c_int,
+    pub globalname: c_int,
+    pub origin: [f32; 3],
+    pub oldorigin: [f32; 3],
+    pub velocity: [f32; 3],
+    pub basevelocity: [f32; 3],
+    pub clbasevelocity: [f32; 3],
+    pub movedir: [f32; 3],
+    pub angles: [f32; 3],
+    pub avelocity: [f32; 3],
+    pub punchangle: [f32; 3],
+    pub v_angle: [f32; 3],
+    pub endpos: [f32; 3],
+    pub startpos: [f32; 3],
+    pub impacttime: f32,
+    pub starttime: f32,
+    pub fixangle: c_int,
+    pub idealpitch: f32,
+    pub pitch_speed: f32,
+    pub ideal_yaw: f32,
+    pub yaw_speed: f32,
+    pub modelindex: c_int,
+    pub model: c_int,
+    pub viewmodel: c_int,
+    pub weaponmodel: c_int,
+    pub absmin: [f32; 3],
+    pub absmax: [f32; 3],
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+    pub size: [f32; 3],
+    pub ltime: f32,
+    pub nextthink: f32,
+    pub movetype: c_int,
+    pub solid: c_int,
+    pub skin: c_int,
+    pub body: c_int,
+    pub effects: c_int,
+    pub gravity: f32,
+    pub friction: f32,
+    pub light_level: c_int,
+    pub sequence: c_int,
+    pub gaitsequence: c_int,
+    pub frame: f32,
+    pub animtime: f32,
+    pub framerate: f32,
+    pub controller: [u8; 4],
+    pub blending: [u8; 2],
+    pub scale: f32,
+    pub rendermode: c_int,
+    pub renderamt: f32,
+    pub rendercolor: [f32; 3],
+    pub renderfx: c_int,
+    pub health: f32,
+    pub frags: f32,
+    pub weapons: c_int,
+    pub takedamage: f32,
+    pub deadflag: c_int,
+    pub view_ofs: [f32; 3],
+    pub button: c_int,
+    pub impulse: c_int,
+    pub chain: *mut EdictFfi,
+    pub dmg_inflictor: *mut EdictFfi,
+    pub enemy: *mut EdictFfi,
+    pub aiment: *mut EdictFfi,
+    pub owner: *mut EdictFfi,
+    pub groundentity: *mut EdictFfi,
+    pub spawnflags: c_int,
+    pub flags: c_int,
+    pub colormap: c_int,
+    pub team: c_int,
+    pub max_health: f32,
+    pub teleport_time: f32,
+    pub armortype: f32,
+    pub armorvalue: f32,
+    pub waterlevel: c_int,
+    pub watertype: c_int,
+    pub target: c_int,
+    pub targetname: c_int,
+    pub netname: c_int,
+    pub message: c_int,
+    pub dmg_take: f32,
+    pub dmg_save: f32,
+    pub dmg: f32,
+    pub dmgtime: f32,
+    pub noise: c_int,
+    pub noise1: c_int,
+    pub noise2: c_int,
+    pub noise3: c_int,
+    pub speed: f32,
+    pub air_finished: f32,
+    pub pain_finished: f32,
+    pub radsuit_finished: f32,
+    pub p_containing_entity: *mut EdictFfi,
+    pub playerclass: c_int,
+    pub maxspeed: f32,
+    pub fov: f32,
+    pub weaponanim: c_int,
+    pub pushmsec: c_int,
+    pub b_in_duck: c_int,
+    pub fl_time_step_sound: c_int,
+    pub fl_swim_time: c_int,
+    pub fl_duck_time: c_int,
+    pub i_step_left: c_int,
+    pub fl_fall_velocity: f32,
+    pub gamestate: c_int,
+    pub oldbuttons: c_int,
+    pub groupinfo: c_int,
+    pub iuser1: c_int,
+    pub iuser2: c_int,
+    pub iuser3: c_int,
+    pub iuser4: c_int,
+    pub fuser1: f32,
+    pub fuser2: f32,
+    pub fuser3: f32,
+    pub fuser4: f32,
+    pub vuser1: [f32; 3],
+    pub vuser2: [f32; 3],
+    pub vuser3: [f32; 3],
+    pub vuser4: [f32; 3],
+    pub euser1: *mut EdictFfi,
+    pub euser2: *mut EdictFfi,
+    pub euser3: *mut EdictFfi,
+    pub euser4: *mut EdictFfi,
+}
+impl Default for EntVarsFfi {
+    fn default() -> Self { unsafe { std::mem::zeroed() } }
+}
+
+/// Byte-faithful минимум `edict_t` (edict.h:23): free/serialnumber/area/
+/// headnode/num_leafs/leafnums/freetime/pvPrivateData + entvars. `link_t`
+/// = два указателя (prev/next). На 64-bit: size 864 (entvars @ 144).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdictFfi {
+    pub free: c_int,
+    pub serialnumber: c_int,
+    pub area_prev: *mut EdictFfi,
+    pub area_next: *mut EdictFfi,
+    pub headnode: c_int,
+    pub num_leafs: c_int,
+    pub leafnums: [i16; 48],
+    pub freetime: f32,
+    pub pv_private_data: *mut c_void,
+    pub v: EntVarsFfi,
+}
+impl Default for EdictFfi {
+    fn default() -> Self { unsafe { std::mem::zeroed() } }
+}
+
+pub struct SpawnState {
+    /// Все edict-и карты (0 = worldspawn, 1.. = spawn-блоки; опциональные
+    /// слоты могут оставаться free). Держится в `Box<[EdictFfi]>` — адреса
+    /// элементов стабильны на всё время жизни `SpawnState`.
+    pub edicts: Box<[EdictFfi]>,
+    /// Следующий never-used индекс edict (первый unused слот после
+    /// последнего аллоцированного; свободные в хвосте переиспользуются).
+    pub num_entities: usize,
+    /// `globals.maxEntities` под этот пул.
+    pub max_entities: c_int,
+    /// `globals.maxClients`.
+    pub max_clients: c_int,
+    /// String-pool по C `SV_AllocStringPool`/`SV_AllocString` (sv_game.c):
+    /// `string_t` — БАЙТ-оффсет от `pStringBase`, а не ординал: DLL делает
+    /// `STRING(i) = gpGlobals->pStringBase + i` напрямую, поэтому пул —
+    /// одна неподвижная арена (`Box<[u8]>`, адрес стабилен), `plast` —
+    /// следующий свободный офсфет (старт 1: офсфет 0 — пустая строка).
+    pub string_arena: Box<[u8]>,
+    /// Следующий свободный байт-оффсет арены (C `str64.plast`).
+    pub string_plast: usize,
+    /// Оффсет -> значение (зеркало арены для отладки/`cstr_of` фолбэка).
+    pub string_pool: std::collections::HashMap<c_int, String>,
+    /// Значение -> оффсет (дедуп как в C `SV_AllocString`).
+    pub string_by_value: std::collections::HashMap<String, c_int>,
+    /// Серверные инфо-ключи (serverinfo): `pfnGetInfoKeyBuffer`/`InfoKeyValue`.
+    pub info_string: String,
+    /// Клиентские physics-инфо по индексу edict (raw строка).
+    pub physics_info: std::collections::HashMap<c_int, String>,
+    /// Прекеш-реестры (`1..`-индексы, case-insensitive dedupe как в C).
+    pub model_precache: Vec<String>,
+    pub sound_precache: Vec<String>,
+    pub generic_precache: Vec<String>,
+    pub event_precache: Vec<String>,
+    /// Зарегистрированные DLL-cvars: name -> (string, flags).
+    pub dll_cvars: std::collections::HashMap<String, (String, c_int)>,
+    /// Адреса `cvar_t` DLL (стабильны), по имени (lower).
+    pub dll_cvar_ptrs: std::collections::HashMap<String, *mut c_void>,
+    /// Владельцы `cvar_t` (Box — адрес не двигается; DLL пишет value/string).
+    pub dll_cvar_owners: std::collections::HashMap<String, Box<DllCvarT>>,
+    /// CVar-значения хоста (fallback-lookup по имени, lower).
+    pub cvar_values: std::collections::HashMap<String, String>,
+    pub game_dir: String,
+    pub time: f32,
+    /// RNG-константа для RandomLong/RandomFloat (детерминированно).
+    pub rng_state: u64,
+    pub server_commands: Vec<String>,
+    pub client_command_lines: Vec<String>,
+    pub server_prints: Vec<String>,
+    /// `gpGlobals` DLL (`CGlobalVars` хендшейка): нужно телу
+    /// `pfnMakeVectors` (пишет v_forward/v_right/v_up). Ставит вызывающий
+    /// перед спавном (B070); NULL — MakeVectors только считает локально.
+    pub globals: *mut CGlobalVars,
+}
+
+/// `cvar_t` не объявлен в eiface.h (SDK: convar_t в typdefs.h). Минимум
+/// для тела DLL: layout совпадает с SDK-`cvar_t` (name, string, flags,
+/// value, next) — поля, которые pfnCVarRegister/pfnCVarGetPointer/
+/// pfnCVar_DirectSet реально трогают на spawn.
+#[repr(C)]
+pub struct DllCvarT {
+    pub name: *const u8,
+    pub string_: *mut u8,
+    pub flags: c_int,
+    pub value: f32,
+    pub next: *mut DllCvarT,
+}
+
+thread_local! {
+    static SPAWN_STATE_RAW: std::cell::Cell<*mut SpawnState> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+fn with_spawn_state<R>(f: impl FnOnce(&mut SpawnState) -> R) -> R {
+    SPAWN_STATE_RAW.with(|cell| {
+        let raw = cell.get();
+        assert!(!raw.is_null(), "pfnSpawn-phase enginefunc used before install_spawn_enginefuncs");
+        // SAFETY: caller holds `SpawnState` alive and borrowed for the
+        // whole spawn (same contract as the edict pool; see module doc).
+        unsafe { f(&mut *raw) }
+    })
+}
+
+/// Печать `CString`-строки из сырых байт как Cow (None при NULL/не-UTF8).
+fn fstr(ptr: *const u8) -> Option<String> {
+    if ptr.is_null() { return None; }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(ptr as *const i8).to_bytes() };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+impl SpawnState {
+    pub fn new(max_entities: c_int, max_clients: c_int) -> Self {
+        let max_entities = max_entities.max(1);
+        let mut edicts = Vec::with_capacity(max_entities as usize);
+        for _ in 0..max_entities { edicts.push(EdictFfi::default()); }
+        let mut s = SpawnState {
+            edicts: edicts.into_boxed_slice(),
+            num_entities: 0,
+            max_entities,
+            max_clients: max_clients.clamp(1, 32),
+            string_arena: vec![0u8; 128 * 1024].into_boxed_slice(),
+            string_plast: 1,
+            string_pool: std::collections::HashMap::new(),
+            string_by_value: std::collections::HashMap::new(),
+            info_string: String::new(),
+            physics_info: std::collections::HashMap::new(),
+            model_precache: Vec::new(),
+            sound_precache: Vec::new(),
+            generic_precache: Vec::new(),
+            event_precache: Vec::new(),
+            dll_cvars: std::collections::HashMap::new(),
+            dll_cvar_ptrs: std::collections::HashMap::new(),
+            dll_cvar_owners: std::collections::HashMap::new(),
+            cvar_values: std::collections::HashMap::new(),
+            game_dir: "cstrike".to_string(),
+            time: 0.0,
+            rng_state: 0x2545_F491_4F6C_DD1D,
+            server_commands: Vec::new(),
+            client_command_lines: Vec::new(),
+            server_prints: Vec::new(),
+            globals: std::ptr::null_mut(),
+        };
+        let _ = &mut s;
+        s
+    }
+
+    /// База пула для `globals.pStringBase` (C `SV_AllocStringPool`:3149).
+    pub fn string_base(&self) -> *const u8 {
+        self.string_arena.as_ptr()
+    }
+
+    fn alloc_string_bytes(&mut self, value: &str) -> c_int {
+        if value.is_empty() { return 0; }
+        if let Some(&idx) = self.string_by_value.get(value) {
+            return idx;
+        }
+        let need = value.len() + 1;
+        if self.string_plast + need > self.string_arena.len() {
+            // C overflow: plast сбрасывается к началу арены (sv_game.c:3198).
+            self.string_plast = 1;
+            self.string_pool.clear();
+            self.string_by_value.clear();
+            if need > self.string_arena.len() - 1 { return 0; }
+        }
+        let off = self.string_plast;
+        self.string_arena[off..off + value.len()].copy_from_slice(value.as_bytes());
+        self.string_arena[off + value.len()] = 0;
+        self.string_plast = off + need;
+        let idx = off as c_int;
+        self.string_pool.insert(idx, value.to_string());
+        self.string_by_value.insert(value.to_string(), idx);
+        idx
+    }
+
+    /// `MAKE_STRING`/`pfnAllocString` (SV_AllocString): пустая строка -> 0.
+    pub fn alloc_string(&mut self, value: &str) -> c_int {
+        self.alloc_string_bytes(value)
+    }
+
+    /// `STRING(index)` = `pStringBase + index` (C `SV_GetString`:3275):
+    /// офсфет 0 — указатель на пустую строку арены, НЕ null.
+    pub fn string_at(&self, index: c_int) -> *const u8 {
+        if index < 0 || (index as usize) >= self.string_arena.len() {
+            return std::ptr::null();
+        }
+        unsafe { self.string_arena.as_ptr().add(index as usize) }
+    }
+
+    pub fn cstr_of(&self, index: c_int) -> String {
+        if index == 0 { return String::new(); }
+        if index > 0 && (index as usize) < self.string_arena.len() {
+            let start = index as usize;
+            let mut end = start;
+            while end < self.string_arena.len() && self.string_arena[end] != 0 { end += 1; }
+            return String::from_utf8_lossy(&self.string_arena[start..end]).into_owned();
+        }
+        self.string_pool.get(&index).cloned().unwrap_or_default()
+    }
+
+    fn precache_into(registry: &mut Vec<String>, name: &str) -> c_int {
+        if name.is_empty() { return (registry.len() + 1) as c_int; }
+        if let Some(pos) = registry.iter().position(|n| n.eq_ignore_ascii_case(name)) {
+            return (pos + 1) as c_int;
+        }
+        registry.push(name.to_string());
+        registry.len() as c_int
+    }
+
+    pub fn precache_model(&mut self, name: &str) -> c_int { Self::precache_into(&mut self.model_precache, name) }
+    pub fn precache_sound(&mut self, name: &str) -> c_int { Self::precache_into(&mut self.sound_precache, name) }
+    pub fn precache_generic(&mut self, name: &str) -> c_int { Self::precache_into(&mut self.generic_precache, name) }
+    pub fn precache_event(&mut self, name: &str) -> c_int { Self::precache_into(&mut self.event_precache, name) }
+
+    pub fn model_index(&self, name: &str) -> c_int {
+        self.model_precache.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| (i + 1) as c_int).unwrap_or(0)
+    }
+    pub fn sound_index(&self, name: &str) -> c_int {
+        self.sound_precache.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| (i + 1) as c_int).unwrap_or(0)
+    }
+    pub fn generic_index(&self, name: &str) -> c_int {
+        self.generic_precache.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| (i + 1) as c_int).unwrap_or(0)
+    }
+    pub fn event_index(&self, name: &str) -> c_int {
+        self.event_precache.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| (i + 1) as c_int).unwrap_or(0)
+    }
+
+    pub fn cvar_string_of(&self, name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if let Some((s, _)) = self.dll_cvars.get(&key) { return s.clone(); }
+        self.cvar_values.get(&key).cloned().unwrap_or_default()
+    }
+    pub fn cvar_float_of(&self, name: &str) -> f32 {
+        self.cvar_string_of(name).trim().parse::<f32>().unwrap_or(0.0)
+    }
+
+    fn rng_next(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    /// `SV_InitEdict` (sv_game.c:857): memset v, controller[4]=0x7F, free=false.
+    pub fn init_edict_in_pool(&mut self, index: usize) {
+        let ent_ptr = edict_ptr_in(self, index);
+        unsafe {
+            std::ptr::write_bytes(&mut (*ent_ptr).v as *mut EntVarsFfi, 0u8, 1);
+            (*ent_ptr).v.controller = [0x7F, 0x7F, 0x7F, 0x7F];
+            (*ent_ptr).v.p_containing_entity = ent_ptr;
+            (*ent_ptr).free = 0;
+            (*ent_ptr).freetime = self.time;
+        }
+    }
+
+    /// `SV_AllocEdict` (sv_game.c:919): reuse free slot past max_clients,
+    /// else append; `num_entities` растёт только при append. None при полном пуле.
+    pub fn alloc_edict(&mut self) -> Option<*mut EdictFfi> {
+        for i in (self.max_clients as usize + 1)..self.edicts.len() {
+            if self.edicts[i].free != 0 { self.init_edict_in_pool(i); return Some(edict_ptr_in(self, i)); }
+        }
+        if self.num_entities >= self.edicts.len() { return None; }
+        let idx = self.num_entities;
+        self.num_entities += 1;
+        self.init_edict_in_pool(idx);
+        Some(edict_ptr_in(self, idx))
+    }
+
+    /// `SV_FreeEdict`-минимум (sv_game.c:874): free=true, solid=NOT, flags=0,
+    /// model=0, modelindex=0, nextthink=-1, origin/angles clear. Глобальные
+    /// (globalname) сущности не убиваются (C: dotted — SOLID_NOT/EF_NODRAW).
+    pub fn free_edict(&mut self, index: usize) {
+        let Some(ent) = self.edicts.get_mut(index) else { return };
+        if ent.v.globalname != 0 && self.time > 0.0 {
+            ent.v.solid = 0; ent.v.flags &= !FL_KILLME; ent.v.effects |= EF_NODRAW;
+            ent.v.movetype = 0; ent.v.modelindex = 0; ent.v.nextthink = -1.0;
+            return;
+        }
+        ent.free = 1;
+        ent.freetime = self.time;
+        ent.serialnumber = ent.serialnumber.wrapping_add(1);
+        ent.v.solid = 0; ent.v.flags = 0; ent.v.model = 0; ent.v.takedamage = 0.0;
+        ent.v.modelindex = 0; ent.v.nextthink = -1.0;
+        ent.v.colormap = 0; ent.v.frame = 0.0; ent.v.scale = 0.0; ent.v.gravity = 0.0;
+        ent.v.angles = [0.0, 0.0, 0.0]; ent.v.origin = [0.0, 0.0, 0.0];
+    }
+}
+
+fn edict_ptr_in(state: &SpawnState, index: usize) -> *mut EdictFfi {
+    // EdictFfi — #[repr(C)] массив в Box; адрес элемента стабилен.
+    let base = state.edicts.as_ptr() as *mut EdictFfi;
+    unsafe { base.add(index) }
+}
+
+/// Вызвать `pfnSpawn(ent)` из сырого адреса (C `SV_LoadFromFile`:5076):
+/// возврат int значим (-1 = игра отклонила спавн), поэтому трансмьютим в
+/// `SpawnFn`, а не в void `LinkEntityFn`.
+pub unsafe fn call_spawn_entry(addr: usize, ent: *mut c_void) -> c_int {
+    if addr == 0 { return -1; }
+    let f: SpawnFn = std::mem::transmute(addr);
+    f(ent)
+}
+
+/// Тела spawn-фазы (typed; индекс слота ENGINEFUNCS_NAMES = счётчик STUB_HITS).
+mod spawn_bodies {
+    use super::*;
+    use std::os::raw::c_int as Ci;
+
+    extern "C" fn precache_model(s: *mut u8) -> Ci {
+        hit(0);
+        let name = fstr(s as *const u8).unwrap_or_default();
+        with_spawn_state(|st| if name.is_empty() { 0 } else { st.precache_model(&name) })
+    }
+    extern "C" fn precache_sound(s: *mut u8) -> Ci {
+        hit(1);
+        let name = fstr(s as *const u8).unwrap_or_default();
+        with_spawn_state(|st| if name.is_empty() { 0 } else { st.precache_sound(&name) })
+    }
+    extern "C" fn set_model(pent: *mut c_void, name: *mut u8) {
+        hit(2);
+        // C `SV_SetModel` (sv_game.c:134): modelindex = SV_ModelIndex(name)
+        // (0 -> return), ent->v.model = MAKE_STRING(precached name),
+        // modelindex = i. Bounds берём нулевые (минимум без BSP submodel-
+        // таблиц); worldspawn (index 0) модель не трогаем (C:1164).
+        if pent.is_null() { return; }
+        let name = fstr(name as *const u8).unwrap_or_default();
+        if name.is_empty() { return; }
+        with_spawn_state(|st| {
+            let idx = st.precache_model(&name);
+            let ent = unsafe { &mut *(pent as *mut EdictFfi) };
+            let self_idx = index_of_ptr(st, pent as *mut EdictFfi);
+            if self_idx == 0 { return; }
+            ent.v.modelindex = idx;
+            ent.v.model = st.alloc_string(&name);
+        });
+    }
+    extern "C" fn model_index(m: *const u8) -> Ci {
+        hit(3);
+        let name = fstr(m).unwrap_or_default();
+        with_spawn_state(|st| if name.is_empty() { 0 } else { st.model_index(&name) })
+    }
+    extern "C" fn model_frames(_pent: *mut c_void) -> Ci { hit(4); 0 }
+    extern "C" fn set_size(pent: *mut c_void, mins: *const f32, maxs: *const f32) {
+        hit(5);
+        if pent.is_null() || mins.is_null() || maxs.is_null() { return; }
+        // SAFETY: DLL прошла валидные векторы (C SV_SetMinMaxSize); TOCTOU-
+        // защита `if (mins > maxs) return` повторена телами C.
+        unsafe {
+            let ent = &mut *(pent as *mut EdictFfi);
+            for i in 0..3 {
+                let lo = *mins.add(i); let hi = *maxs.add(i);
+                if lo > hi { return; }
+                ent.v.mins[i] = lo; ent.v.maxs[i] = hi;
+            }
+            ent.v.size = [ent.v.maxs[0] - ent.v.mins[0], ent.v.maxs[1] - ent.v.mins[1], ent.v.maxs[2] - ent.v.mins[2]];
+        }
+    }
+    extern "C" fn set_origin(pent: *mut c_void, org: *const f32) {
+        hit(28);
+        if pent.is_null() || org.is_null() { return; }
+        unsafe {
+            let ent = &mut *(pent as *mut EdictFfi);
+            ent.v.origin = [*org, *org.add(1), *org.add(2)];
+            ent.v.oldorigin = ent.v.origin;
+        }
+    }
+    extern "C" fn client_command(ent: *mut c_void, fmt: *const u8) {
+        hit(41);
+        let _ = ent;
+        let raw = fstr(fmt).unwrap_or_default();
+        // Variadic формат C (`pfnClientCommand(edict, const char*, ...)`)
+        // при статическом слоте не распечатывается: пишем сырой format.
+        with_spawn_state(|st| st.client_command_lines.push(raw));
+    }
+    extern "C" fn cvar_register(p: *mut DllCvarT) {
+        hit(56);
+        if p.is_null() { return; }
+        let name = fstr(unsafe { (*p).name }).unwrap_or_default();
+        let mut def = fstr(unsafe { (*p).string_ }).unwrap_or_default();
+        let flags = unsafe { (*p).flags };
+        if name.is_empty() { return; }
+        let key = name.to_ascii_lowercase();
+        with_spawn_state(|st| {
+            let cur = st.dll_cvars.get(&key).map(|(s, _)| s.clone());
+            let (string, fl) = match cur {
+                Some(existing) => (existing, flags),
+                None => {
+                    let v = if def.is_empty() { "0".to_string() } else { def.clone() };
+                    st.dll_cvars.insert(key.clone(), (v.clone(), flags));
+                    (v, flags)
+                }
+            };
+            // DLL читает name/string через cvar_t указатели: держим
+            // стабильные байты в SpawnState (string_pool) и НИКОГДА не
+            // освобождаем до смерти SpawnState. Сам cvar_t принадлежит DLL
+            // (она передала указатель) — пишем string/value/flags в него;
+            // next не трогаем (DLL может держать свою цепочку).
+            let string_idx = st.alloc_string(&string);
+            let name_idx = st.alloc_string(&key);
+            unsafe {
+                (*p).name = st.string_at(name_idx) as *const u8;
+                (*p).string_ = st.string_at(string_idx) as *mut u8;
+                (*p).flags = fl;
+                (*p).value = string.trim().parse::<f32>().unwrap_or(0.0);
+            }
+            st.dll_cvar_ptrs.insert(key.clone(), p as *mut c_void);
+            let _ = &mut def;
+        });
+    }
+    extern "C" fn cvar_get_float(name: *const u8) -> f32 {
+        hit(57);
+        let n = fstr(name).unwrap_or_default();
+        with_spawn_state(|st| st.cvar_float_of(&n))
+    }
+    extern "C" fn cvar_get_string(name: *const u8) -> *const u8 {
+        hit(58);
+        let n = fstr(name).unwrap_or_default();
+        let v = with_spawn_state(|st| st.cvar_string_of(&n));
+        let cap = v.len() + 1;
+        let mut boxed = vec![0u8; cap];
+        boxed[..v.len()].copy_from_slice(v.as_bytes());
+        Box::leak(boxed.into_boxed_slice()).as_ptr()
+    }
+    extern "C" fn cvar_set_float(name: *const u8, value: f32) {
+        hit(59);
+        let n = fstr(name).unwrap_or_default();
+        let key = n.to_ascii_lowercase();
+        let s = format!("{}", value);
+        with_spawn_state(|st| {
+            st.cvar_values.insert(key.clone(), s.clone());
+            if let Some((sv, _)) = st.dll_cvars.get_mut(&key) { *sv = s; }
+        });
+    }
+    extern "C" fn cvar_set_string(name: *const u8, value: *const u8) {
+        hit(60);
+        let n = fstr(name).unwrap_or_default();
+        let v = fstr(value).unwrap_or_default();
+        let key = n.to_ascii_lowercase();
+        with_spawn_state(|st| {
+            st.cvar_values.insert(key.clone(), v.clone());
+            if let Some((sv, _)) = st.dll_cvars.get_mut(&key) { *sv = v; }
+        });
+    }
+    extern "C" fn alloc_ent_private_data(a: *mut c_void, b: c_long, _c: usize, _d: usize, _e: usize, _f: usize, _g: usize, _h: usize) -> usize {
+        hit(63);
+        let pent = a; let size = b;
+        if ent_is_null(pent) { return 0; }
+        let n = size.max(8) as usize;
+        // SAFETY: n>=8; alloc_zeroed via Layout (non-null checked by DLL
+        // via `if (!pv) return` patterns in C-derived code) — при OOM
+        // возвращаем NULL как calloc.
+        let layout = std::alloc::Layout::from_size_align(n, 8).unwrap_or(std::alloc::Layout::new::<usize>());
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        unsafe { (*(pent as *mut EdictFfi)).pv_private_data = ptr as *mut c_void; }
+        ptr as usize
+    }
+    extern "C" fn ent_private_data(pent: *mut c_void, _class_name: *const u8) -> *mut c_void {
+        hit(64);
+        if ent_is_null(pent) { return std::ptr::null_mut(); }
+        unsafe { (*(pent as *mut EdictFfi)).pv_private_data }
+    }
+    extern "C" fn free_ent_private_data(pent: *mut c_void) {
+        hit(65);
+        if ent_is_null(pent) { return; }
+        unsafe { (*(pent as *mut EdictFfi)).pv_private_data = std::ptr::null_mut(); }
+    }
+    fn ent_is_null(p: *mut c_void) -> bool { p.is_null() }
+    extern "C" fn sz_from_index(index: c_int) -> *const u8 {
+        hit(66);
+        with_spawn_state(|st| st.string_at(index))
+    }
+    extern "C" fn alloc_string(s: *const u8) -> Ci {
+        hit(67);
+        let v = fstr(s).unwrap_or_default();
+        with_spawn_state(|st| st.alloc_string(&v))
+    }
+    extern "C" fn get_vars_of_ent(pent: *mut c_void) -> *mut EntVarsFfi {
+        hit(68);
+        if pent.is_null() { return std::ptr::null_mut(); }
+        unsafe { &mut (*(pent as *mut EdictFfi)).v as *mut EntVarsFfi }
+    }
+    extern "C" fn pentity_of_ent_offset(offset: Ci) -> *mut EdictFfi {
+        hit(69);
+        with_spawn_state(|st| {
+            let i = offset as usize;
+            if i < st.edicts.len() { edict_ptr_in(st, i) } else { std::ptr::null_mut() }
+        })
+    }
+    extern "C" fn ent_offset_of_pentity(pent: *mut c_void) -> Ci {
+        hit(70);
+        if pent.is_null() { return -1; }
+        with_spawn_state(|st| index_of_ptr(st, pent as *mut EdictFfi))
+    }
+    extern "C" fn index_of_edict(pent: *mut c_void) -> Ci {
+        hit(71);
+        if pent.is_null() { return -1; }
+        with_spawn_state(|st| index_of_ptr(st, pent as *mut EdictFfi))
+    }
+    extern "C" fn pentity_of_ent_index(index: Ci) -> *mut EdictFfi {
+        hit(72);
+        with_spawn_state(|st| {
+            let i = index as usize;
+            if i < st.edicts.len() { edict_ptr_in(st, i) } else { std::ptr::null_mut() }
+        })
+    }
+    extern "C" fn find_entity_by_vars(pvars: *mut EntVarsFfi) -> *mut EdictFfi {
+        hit(73);
+        if pvars.is_null() { return std::ptr::null_mut(); }
+        with_spawn_state(|st| {
+            for i in 0..st.edicts.len() {
+                let e = edict_ptr_in(st, i);
+                if unsafe { &(*e).v as *const _ == pvars } { return e; }
+            }
+            std::ptr::null_mut()
+        })
+    }
+    extern "C" fn random_long(low: c_long, high: c_long) -> c_long {
+        hit(90);
+        if low >= high { return low; }
+        with_spawn_state(|st| {
+            let span = (high - low + 1) as u64;
+            let r = st.rng_next();
+            (low as i64 + (r % span) as i64) as c_long
+        })
+    }
+    extern "C" fn random_float(low: f32, high: f32) -> f32 {
+        hit(91);
+        if low >= high { return low; }
+        with_spawn_state(|st| {
+            let r = st.rng_next() as f64 / u64::MAX as f64;
+            (low as f64 + (high - low) as f64 * r) as f32
+        })
+    }
+    extern "C" fn time_fn() -> f32 { hit(93); with_spawn_state(|st| st.time) }
+    extern "C" fn get_game_dir(buf: *mut u8) {
+        hit(99);
+        if buf.is_null() { return; }
+        let s = with_spawn_state(|st| st.game_dir.clone());
+        unsafe {
+            let mut i = 0usize;
+            for b in s.bytes() { if i < 255 { *buf.add(i) = b; i += 1; } }
+            *buf.add(i) = 0;
+        }
+    }
+    extern "C" fn cvar_register_variable(p: *mut DllCvarT) {
+        hit(100);
+        cvar_register(p);
+    }
+    extern "C" fn number_of_entities() -> Ci {
+        hit(105);
+        with_spawn_state(|st| st.num_entities.max(1) as Ci)
+    }
+    extern "C" fn get_info_key_buffer(pent: *mut c_void) -> *mut u8 {
+        hit(106);
+        let _ = pent;
+        with_spawn_state(|st| {
+            let s = st.info_string.clone();
+            let bytes = s.as_bytes();
+            let mut guard = INFO_KEY_BUF.lock().unwrap();
+            let n = bytes.len().min(guard.len() - 1);
+            guard[..n].copy_from_slice(&bytes[..n]);
+            guard[n] = 0;
+            guard.as_mut_ptr()
+        })
+    }
+    extern "C" fn set_client_key_value(_pent: *mut c_void, _name: *const u8, _value: *const u8) { hit(109); }
+    extern "C" fn precache_generic(s: *mut u8) -> Ci {
+        hit(112);
+        let name = fstr(s as *const u8).unwrap_or_default();
+        with_spawn_state(|st| if name.is_empty() { 0 } else { st.precache_generic(&name) })
+    }
+    extern "C" fn is_dedicated_server() -> Ci { hit(115); 0 }
+    extern "C" fn cvar_get_pointer(name: *const u8) -> *mut c_void {
+        hit(116);
+        let n = fstr(name).unwrap_or_default();
+        let key = n.to_ascii_lowercase();
+        with_spawn_state(|st| st.dll_cvar_ptrs.get(&key).copied().unwrap_or(std::ptr::null_mut()))
+    }
+    extern "C" fn get_physics_key_value(pent: *mut c_void, key: *const u8) -> *const u8 {
+        hit(119);
+        let idx = if pent.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, pent as *mut EdictFfi)) };
+        let k = fstr(key).unwrap_or_default();
+        let v = if idx >= 0 {
+            with_spawn_state(|st| st.physics_info.get(&idx).cloned().unwrap_or_default())
+        } else { String::new() };
+        let _ = k;
+        let mut boxed = v.into_bytes(); boxed.push(0);
+        Box::leak(boxed.into_boxed_slice()).as_ptr()
+    }
+    extern "C" fn set_physics_key_value(pent: *mut c_void, key: *const u8, value: *const u8) {
+        hit(120);
+        if pent.is_null() { return; }
+        let k = fstr(key).unwrap_or_default();
+        let v = fstr(value).unwrap_or_default();
+        let idx = with_spawn_state(|st| index_of_ptr(st, pent as *mut EdictFfi));
+        if idx >= 0 {
+            with_spawn_state(|st| { st.physics_info.insert(idx, format!("\\{}\\{}\\", k, v)); });
+        }
+    }
+    extern "C" fn get_physics_info_string(pent: *mut c_void) -> *const u8 {
+        hit(121);
+        let idx = if pent.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, pent as *mut EdictFfi)) };
+        let v = if idx >= 0 {
+            with_spawn_state(|st| st.physics_info.get(&idx).cloned().unwrap_or_default())
+        } else { String::new() };
+        let mut boxed = v.into_bytes(); boxed.push(0);
+        Box::leak(boxed.into_boxed_slice()).as_ptr()
+    }
+    extern "C" fn precache_event(_type: Ci, psz: *const u8) -> u16 {
+        hit(122);
+        let name = fstr(psz).unwrap_or_default();
+        let idx = with_spawn_state(|st| if name.is_empty() { 0 } else { st.precache_event(&name) });
+        idx as u16
+    }
+    extern "C" fn cvar_direct_set(name: *const u8, value: *const u8) {
+        hit(137);
+        let n = fstr(name).unwrap_or_default();
+        let v = fstr(value).unwrap_or_default();
+        let key = n.to_ascii_lowercase();
+        with_spawn_state(|st| {
+            st.cvar_values.insert(key.clone(), v.clone());
+            if let Some((sv, _)) = st.dll_cvars.get_mut(&key) { *sv = v; }
+        });
+    }
+
+    fn index_of_ptr(st: &SpawnState, ptr: *mut EdictFfi) -> Ci {
+        let base = st.edicts.as_ptr() as *mut EdictFfi;
+        let off = (ptr as usize).wrapping_sub(base as usize);
+        let size = std::mem::size_of::<EdictFfi>();
+        if size == 0 || off % size != 0 { return -1; }
+        let idx = off / size;
+        if idx < st.edicts.len() { idx as Ci } else { -1 }
+    }
+
+
+    extern "C" fn server_command(cmd: *const u8) {
+        hit(39);
+        let v = fstr(cmd).unwrap_or_default();
+        with_spawn_state(|st| st.server_commands.push(v));
+    }
+    extern "C" fn server_execute() {
+        hit(40);
+        with_spawn_state(|st| { let _ = &mut st.server_commands; });
+    }
+
+    // --- FFI-обёртки над «pure»-слотами build_enginefuncs (eiface.h) ---
+    // Сами pure-тела в build_enginefuncs — Rust-ABI fn(&Vec3, &mut GlobalVars)
+    // и т.п., засунутые адресом в C-таблицу: вызов из DLL даёт мусор в
+    // лишних регистрах (gdb: make_vectors globals=0x86ae... в CBaseDoor::
+    // Spawn->SetMovedir). Spawn-install заменяет их настоящими extern "C".
+    fn read_vec3(p: *const f32) -> Vec3 {
+        if p.is_null() { return [0.0, 0.0, 0.0]; }
+        unsafe { [*p, *p.add(1), *p.add(2)] }
+    }
+    fn write_vec3(p: *mut f32, v: &Vec3) {
+        if p.is_null() { return; }
+        unsafe { *p = v[0]; *p.add(1) = v[1]; *p.add(2) = v[2]; }
+    }
+    extern "C" fn vec_to_yaw(v: *const f32) -> f32 {
+        hit(9);
+        let a = read_vec3(v);
+        sv_vec_to_yaw(&a)
+    }
+    extern "C" fn vec_to_angles(input: *const f32, out: *mut f32) {
+        hit(10);
+        let a = read_vec3(input);
+        write_vec3(out, &vector_angles(&a));
+    }
+    extern "C" fn change_yaw_c(ent: *mut c_void) {
+        hit(12);
+        if ent.is_null() { return; }
+        let e = unsafe { &mut *(ent as *mut EdictFfi) };
+        e.v.angles[YAW_IDX] = sv_angle_mod(e.v.ideal_yaw, e.v.angles[YAW_IDX], e.v.yaw_speed);
+    }
+    extern "C" fn change_pitch_c(ent: *mut c_void) {
+        hit(13);
+        if ent.is_null() { return; }
+        let e = unsafe { &mut *(ent as *mut EdictFfi) };
+        e.v.angles[PITCH_IDX] = sv_angle_mod(e.v.idealpitch, e.v.angles[PITCH_IDX], e.v.pitch_speed);
+    }
+    extern "C" fn make_vectors_c(angles: *const f32) {
+        hit(19);
+        let a = read_vec3(angles);
+        let (forward, right, up) = angle_vectors(&a);
+        with_spawn_state(|st| {
+            if !st.globals.is_null() {
+                let g = unsafe { &mut *st.globals };
+                g.v_forward = forward;
+                g.v_right = right;
+                g.v_up = up;
+            }
+        });
+    }
+    extern "C" fn angle_vectors_c(angles: *const f32, forward: *mut f32, right: *mut f32, up: *mut f32) {
+        hit(20);
+        let a = read_vec3(angles);
+        let (f, r, u) = angle_vectors(&a);
+        write_vec3(forward, &f);
+        write_vec3(right, &r);
+        write_vec3(up, &u);
+    }
+    extern "C" fn crc32_init_c(pul_crc: *mut u32) {
+        hit(86);
+        if pul_crc.is_null() { return; }
+        crc32_init(unsafe { &mut *pul_crc });
+    }
+    extern "C" fn crc32_process_buffer_c(pul_crc: *mut u32, buf: *const c_void, len: Ci) {
+        hit(87);
+        if pul_crc.is_null() || buf.is_null() || len <= 0 { return; }
+        let data = unsafe { std::slice::from_raw_parts(buf as *const u8, len as usize) };
+        crc32_process_buffer(unsafe { &mut *pul_crc }, data);
+    }
+    extern "C" fn crc32_process_byte_c(pul_crc: *mut u32, ch: u8) {
+        hit(88);
+        if pul_crc.is_null() { return; }
+        crc32_process_byte(unsafe { &mut *pul_crc }, ch);
+    }
+    extern "C" fn crc32_final_c(pul_crc: u32) -> u32 {
+        hit(89);
+        crc32_final(pul_crc)
+    }
+    extern "C" fn info_key_value_c(buf: *mut u8, key: *mut u8) -> *mut u8 {
+        hit(107);
+        static EMPTY: [u8; 1] = [0];
+        if buf.is_null() || key.is_null() { return EMPTY.as_ptr() as *mut u8; }
+        let key_s = fstr(key as *const u8).unwrap_or_default();
+        let cur = fstr(buf as *const u8).unwrap_or_default();
+        // значение лежит в самом буфере сразу после "\key\"
+        let needle = format!("\\{}\\", key_s);
+        let bytes = cur.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i + needle.len() <= bytes.len() && &cur[i..i + needle.len()] == needle.as_str() {
+                return unsafe { buf.add(i + needle.len()) };
+            }
+            i += 1;
+        }
+        EMPTY.as_ptr() as *mut u8
+    }
+    extern "C" fn set_key_value_c(buf: *mut u8, key: *mut u8, value: *mut u8) {
+        hit(108);
+        if buf.is_null() || key.is_null() { return; }
+        let cur = fstr(buf as *const u8).unwrap_or_default();
+        let k = fstr(key as *const u8).unwrap_or_default();
+        let v = fstr(value as *const u8).unwrap_or_default();
+        let new = info_set_key_value(&cur, &k, &v);
+        write_cstr_inplace(buf, &new);
+    }
+    extern "C" fn info_remove_key_c(buf: *mut u8, key: *mut u8) {
+        hit(118);
+        if buf.is_null() || key.is_null() { return; }
+        let cur = fstr(buf as *const u8).unwrap_or_default();
+        let k = fstr(key as *const u8).unwrap_or_default();
+        if let Some(new) = info_remove_key(&cur, &k) {
+            write_cstr_inplace(buf, &new);
+        }
+    }
+    fn write_cstr_inplace(buf: *mut u8, s: &str) {
+        unsafe {
+            let bytes = s.as_bytes();
+            for (i, b) in bytes.iter().enumerate() { *buf.add(i) = *b; }
+            *buf.add(bytes.len()) = 0;
+        }
+    }
+    extern "C" fn check_parm_c(_parm: *mut u8, ppnext: *mut *mut u8) -> Ci {
+        hit(157);
+        // cmdline хоста в SpawnState нет: честный «не найдено» (0/NULL).
+        if !ppnext.is_null() { unsafe { *ppnext = std::ptr::null_mut(); } }
+        0
+    }
+
+    pub(super) fn install(table: &mut EngineFuncs) {
+        let mut put = |idx: usize, addr: usize| { table.words[idx] = addr; };
+        put(0, precache_model as *const () as usize);
+        put(1, precache_sound as *const () as usize);
+        put(2, set_model as *const () as usize);
+        put(3, model_index as *const () as usize);
+        put(4, model_frames as *const () as usize);
+        put(5, set_size as *const () as usize);
+        put(28, set_origin as *const () as usize);
+        put(41, client_command as *const () as usize);
+        put(56, cvar_register as *const () as usize);
+        put(57, cvar_get_float as *const () as usize);
+        put(58, cvar_get_string as *const () as usize);
+        put(59, cvar_set_float as *const () as usize);
+        put(60, cvar_set_string as *const () as usize);
+        put(63, alloc_ent_private_data as *const () as usize);
+        put(64, ent_private_data as *const () as usize);
+        put(65, free_ent_private_data as *const () as usize);
+        put(66, sz_from_index as *const () as usize);
+        put(67, alloc_string as *const () as usize);
+        put(68, get_vars_of_ent as *const () as usize);
+        put(69, pentity_of_ent_offset as *const () as usize);
+        put(70, ent_offset_of_pentity as *const () as usize);
+        put(71, index_of_edict as *const () as usize);
+        put(72, pentity_of_ent_index as *const () as usize);
+        put(73, find_entity_by_vars as *const () as usize);
+        put(90, random_long as *const () as usize);
+        put(91, random_float as *const () as usize);
+        put(93, time_fn as *const () as usize);
+        put(99, get_game_dir as *const () as usize);
+        put(100, cvar_register_variable as *const () as usize);
+        put(105, number_of_entities as *const () as usize);
+        put(106, get_info_key_buffer as *const () as usize);
+        put(109, set_client_key_value as *const () as usize);
+        put(112, precache_generic as *const () as usize);
+        put(115, is_dedicated_server as *const () as usize);
+        put(116, cvar_get_pointer as *const () as usize);
+        put(119, get_physics_key_value as *const () as usize);
+        put(120, set_physics_key_value as *const () as usize);
+        put(121, get_physics_info_string as *const () as usize);
+        put(122, precache_event as *const () as usize);
+        put(137, cvar_direct_set as *const () as usize);
+        put(39, server_command as *const () as usize);
+        put(40, server_execute as *const () as usize);
+        // pure-слоты build_enginefuncs: Rust-ABI тела несовместимы с FFI
+        // (см. make_vectors_c) — spawn-install заменяет их C-обёртками.
+        put(9, vec_to_yaw as *const () as usize);
+        put(10, vec_to_angles as *const () as usize);
+        put(12, change_yaw_c as *const () as usize);
+        put(13, change_pitch_c as *const () as usize);
+        put(19, make_vectors_c as *const () as usize);
+        put(20, angle_vectors_c as *const () as usize);
+        put(86, crc32_init_c as *const () as usize);
+        put(87, crc32_process_buffer_c as *const () as usize);
+        put(88, crc32_process_byte_c as *const () as usize);
+        put(89, crc32_final_c as *const () as usize);
+        put(107, info_key_value_c as *const () as usize);
+        put(108, set_key_value_c as *const () as usize);
+        put(118, info_remove_key_c as *const () as usize);
+        put(157, check_parm_c as *const () as usize);
+    }
+}
+
+static INFO_KEY_BUF: std::sync::Mutex<[u8; 1024]> = std::sync::Mutex::new([0; 1024]);
+
+/// Патч spawn-фазных слотов таблицы `GameDllHandshake.enginefuncs` typed
+/// телами поверх `state` (остальные слоты — нейтральные стабы handshake).
+/// Вызывать ПОСЛЕ `handshake_game_dll` и ПЕРЕД первым per-class spawn /
+/// `pfnSpawn`. Идемпотентно; «pure»-слоты `build_enginefuncs()` при этом
+/// заменяются extern "C" обёртками (их Rust-ABI тела из DLL невалидны).
+/// `state` обязан жить весь spawn; для следующего
+/// `spawn_entities` вызовите снова с тем же или новым состоянием.
+pub fn install_spawn_enginefuncs(table: &mut EngineFuncs, state: *mut SpawnState) {
+    install_spawn_enginefuncs_with_dll_copy(table, state, 0);
+}
+
+/// Как [`install_spawn_enginefuncs`], но дополнительно патчит **частную
+/// копию** enginefuncs внутри DLL (ReGameDLL: `memcpy(g_engfuncs, table,
+/// 0x4f0)` в GiveFnptrsToDll — патч только host-таблицы DLL не видит).
+/// `dll_copy` — адрес DLL-`g_engfuncs` (symbol, из `w3_b081::dlsym_native`);
+/// 0 = не патчить копию (только host-таблицу).
+pub fn install_spawn_enginefuncs_with_dll_copy(table: &mut EngineFuncs, state: *mut SpawnState, dll_copy: usize) {
+    SPAWN_STATE_RAW.with(|c| c.set(state));
+    spawn_bodies::install(table);
+    if dll_copy != 0 {
+        let copy = unsafe { &mut *(dll_copy as *mut EngineFuncs) };
+        spawn_bodies::install(copy);
+    }
+}
+
+/// Сброс счётчиков STUB_HITS перед spawn-фазой (для аудита хитов на spawn).
+pub fn reset_stub_hits() {
+    let _ = take_stub_hits();
+}
+
+/// Снапшот STUB_HITS (index -> hits) после spawn-фазы.
+pub fn stub_hits_snapshot() -> [u32; ENGINEFUNCS_COUNT] {
+    STUB_HITS.with(|h| *h.borrow())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2273,6 +3337,70 @@ mod tests {
         assert_eq!(g.trace_plane_dist, 4.5);
         assert_eq!(g.trace_ent_index, 7);
         assert_eq!(g.trace_hitgroup, 2);
+    }
+
+    #[test]
+    fn spawn_phase_layout_and_install() {
+        // byte-faithful offsets (progdefs.h, проверено компиляцией C-версии
+        // /tmp/opencode/off.c: entvars size=720 classname=0 origin=8 angles=80
+        // modelindex=180 model=184 movetype=264 solid=268 spawnflags=440
+        // flags=444 team=452 target=480 pContainingEntity=544; edict v@144)
+        assert_eq!(core::mem::size_of::<EntVarsFfi>(), 720);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, classname), 0);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, origin), 8);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, angles), 80);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, modelindex), 180);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, model), 184);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, movetype), 264);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, solid), 268);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, spawnflags), 440);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, flags), 444);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, team), 452);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, target), 480);
+        assert_eq!(core::mem::offset_of!(EntVarsFfi, p_containing_entity), 544);
+        assert_eq!(core::mem::offset_of!(EdictFfi, v), 144);
+        assert_eq!(core::mem::size_of::<EdictFfi>(), 864);
+        assert_eq!(core::mem::size_of::<KeyValueDataFfi>(), 32);
+
+        // SpawnState: edict pool stable + install patches only spawn slots.
+        let mut st = SpawnState::new(8, 4);
+        assert_eq!(st.precache_model("models/w.mdl"), 1);
+        assert_eq!(st.precache_model("MODELS/W.MDL"), 1);
+        let mut hs_table = stub_enginefuncs_table();
+        let before = hs_table.words;
+        install_spawn_enginefuncs(&mut hs_table, &mut st);
+        for i in 0..ENGINEFUNCS_COUNT {
+            if [9usize, 10, 12, 13, 19, 20, 86, 87, 88, 89, 107, 108, 118, 157].contains(&i) {
+                // pure-тела build_enginefuncs — Rust-ABI, из DLL их зовут
+                // по C-конвенции: install обязан заменить их C-обёртками.
+                assert_ne!(hs_table.words[i], before[i], "pure slot {i} must be FFI-wrapped by install");
+            }
+        }
+        assert_ne!(hs_table.words[0], before[0]);
+        assert_ne!(hs_table.words[39], before[39], "pfnServerCommand must be patched (records)");
+        assert_ne!(hs_table.words[40], before[40], "pfnServerExecute must be patched");
+    }
+
+    #[test]
+    fn spawn_string_pool_is_byte_offset_into_base() {
+        // C: string_t = байт-оффсет от pStringBase (SV_AllocString:3219,
+        // SV_GetString:3275). Регрессия: ординальные индексы + NULL-база
+        // давали STRING(79)=0x4f и краш в CLadder::Spawn->SET_MODEL.
+        let mut st = SpawnState::new(8, 4);
+        assert_eq!(st.alloc_string(""), 0);
+        assert!(!st.string_at(0).is_null(), "STRING(0) must be base+0 (empty), not NULL");
+        let a = st.alloc_string("worldspawn");
+        assert_eq!(a, 1, "первая строка пишется с офсфета 1 (plast=base+1)");
+        assert_eq!(a as usize, st.string_at(a) as usize - st.string_base() as usize);
+        assert_eq!(st.cstr_of(a), "worldspawn");
+        assert_eq!(st.alloc_string("worldspawn"), a, "dedupe: тот же офсфет");
+        let b = st.alloc_string("info_player_start");
+        assert_eq!(b, a + "worldspawn".len() as c_int + 1, "офсфет второй строки = конец первой + NUL");
+        assert_eq!(st.cstr_of(b), "info_player_start");
+        // CGlobalVars.p_string_base по офсфету 160 (max_entities 156 + 4 pad)
+        let g = CGlobalVars::default();
+        let base = &g as *const CGlobalVars as usize;
+        assert_eq!(std::ptr::addr_of!(g.p_string_base) as *const _ as usize - base, 160);
     }
 
     #[test]
