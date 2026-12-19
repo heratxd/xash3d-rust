@@ -516,7 +516,6 @@ pub struct SvClient {
     pub fakeclient: bool,
     pub hltv_proxy: bool,
     pub frames: Vec<ClientFrame>,
-    pub inwater: bool,
     // netchan subset
     pub remote: NetAddr,
     pub qport: i32,
@@ -2227,7 +2226,7 @@ pub trait EngineHooks {
     // trace. Neutral default: unimpeded straight line (`endpos == to`, no
     // hit), i.e. C with an empty world; never panics.
     fn trace_move(&mut self, _from: Vec3, to: Vec3, _ignore: usize) -> TraceRes {
-        TraceRes { ent: None, endpos: to }
+        TraceRes { ent: None, endpos: to, inwater: false }
     }
     /// Entity-AABB source for the local point trace used by
     /// `sv_get_cross_ent` when the hook trace above reports no hit.
@@ -2240,6 +2239,12 @@ pub trait EngineHooks {
     /// returned here — the BSP/world trace belongs to the integrator's
     /// `trace_move` override.
     fn trace_ents(&self) -> Vec<(bool, bool, Vec3, Vec3, i32, Option<usize>)> { Vec::new() }
+    /// Downcast к BSP-хуку для hull/box world-половин TraceModel/
+    /// MonsterHull (нейтральные хуки отвечают `trace_move`).
+    fn as_bsp_hook(&mut self) -> Option<&BspTraceHook> { None }
+    /// `SV_PointContents` для inwater-обогащения entity-хитов
+    /// (нейтраль: пустой мир — не вода).
+    fn point_contents(&mut self, _pos: Vec3) -> i32 { CONTENTS_EMPTY }
     /// Active delta fields for `table` (`"usercmd_t"`, `"movevars_t"`,
     /// `"entity_state_t"`, `"entity_state_player_t"`, `"custom_entity_state_t"`,
     /// `"event_t"`, `"clientdata_t"`, `"weapon_data_t"`).
@@ -2410,11 +2415,14 @@ pub trait EngineHooks {
 /// BSP загружен.
 pub struct BspTraceHook {
     pub world: w2_b074::BspHullWorld,
+    /// Hull1 мира (бокс игрока) — для `trace_hull(1)`; `None` у
+    /// point-хука из `new` (hull1 == hull0-точка отдельно не несём).
+    pub world_hull1: Option<w2_b074::BspHullWorld>,
 }
 impl BspTraceHook {
     /// Точка = hull0 с нулевым боксом (mins=maxs=0, origin мира).
     pub fn new(hull0: w2_b074::BspHullData) -> Self {
-        Self { world: w2_b074::BspHullWorld::new(hull0, [0.0; 3], [0.0; 3], [0.0; 3]) }
+        Self { world: w2_b074::BspHullWorld::new(hull0, [0.0; 3], [0.0; 3], [0.0; 3]), world_hull1: None }
     }
     /// Hull0 из загруженного `BrushModel` (W2-B054 public API):
     /// clipnodes hull0 (Mod_MakeHull0 в B054), firstclipnode =
@@ -2433,14 +2441,61 @@ impl BspTraceHook {
             .collect();
         let last = clipnodes.len() as i32 - 1;
         let first = model.submodels.first().map(|s| s.headnode[0]).unwrap_or(0);
-        Self::new(w2_b074::BspHullData {
-            planes,
-            clipnodes,
+        let hulls = |k: usize, cmins: Vec3, cmaxs: Vec3| -> w2_b074::BspHullData {
+            let cn: Vec<w2_b074::HullClipNode> = model.hulls[k]
+                .clipnodes
+                .iter()
+                .map(|c| w2_b074::HullClipNode { planenum: c.planenum, children: c.children })
+                .collect();
+            let l = cn.len() as i32 - 1;
+            let f = model.submodels.first().map(|s| s.headnode[k]).unwrap_or(0);
+            w2_b074::BspHullData { planes: planes.clone(), clipnodes: cn, firstclipnode: f, lastclipnode: l, clip_mins: cmins, clip_maxs: cmaxs }
+        };
+        let mut hook = Self::new(w2_b074::BspHullData {
+            planes: planes.clone(),
+            clipnodes: clipnodes.clone(),
             firstclipnode: first,
             lastclipnode: last,
             clip_mins: [0.0; 3],
             clip_maxs: [0.0; 3],
-        })
+        });
+        // Hull1: бокс игрока GI [-16,-16,-36..16,16,36] (как B069; B054
+        // hull1 clip_mins стоит на C-hull3-ссдвиге — перебиваем).
+        let h1 = hulls(1, [-16.0, -16.0, -36.0], [16.0, 16.0, 36.0]);
+        hook.world_hull1 = Some(w2_b074::BspHullWorld::new(h1, [-16.0, -16.0, -36.0], [16.0, 16.0, 36.0], [0.0; 3]));
+        hook
+    }
+
+    /// Трейс свип-боксом mins/maxs по hull0 мира (TraceHull/MonsterHull
+    /// world-половина): `TraceRes` + inwater по концу.
+    pub fn trace_box(&self, from: Vec3, to: Vec3, mins: Vec3, maxs: Vec3) -> TraceRes {
+        use w2_b074::PlayerHullWorld;
+        let w = if mins == [0.0; 3] && maxs == [0.0; 3] {
+            self.world.clone()
+        } else {
+            w2_b074::BspHullWorld::new(self.world_hull_data(), mins, maxs, [0.0; 3])
+        };
+        let tr = w.player_hull_trace(from, to);
+        let ent = if tr.fraction < 1.0 || tr.startsolid { Some(0) } else { None };
+        TraceRes { ent, endpos: tr.endpos, inwater: is_water_contents(self.point_contents(tr.endpos)) }
+    }
+
+    /// Трейс халлом k: 1 → hull1 (если загружен), иначе hull0-точка
+    /// (hull2/hull3 отдельно не трейсятся — как прежде).
+    pub fn trace_hull(&self, from: Vec3, to: Vec3, hull_number: i32) -> TraceRes {
+        use w2_b074::PlayerHullWorld;
+        let w = if hull_number == 1 {
+            match &self.world_hull1 { Some(h) => h.clone(), None => self.world.clone() }
+        } else {
+            self.world.clone()
+        };
+        let tr = w.player_hull_trace(from, to);
+        let ent = if tr.fraction < 1.0 || tr.startsolid { Some(0) } else { None };
+        TraceRes { ent, endpos: tr.endpos, inwater: is_water_contents(self.point_contents(tr.endpos)) }
+    }
+
+    fn world_hull_data(&self) -> w2_b074::BspHullData {
+        self.world.hull.clone()
     }
     /// `SV_PointContents` по hull0 (листовой contents узла).
     pub fn point_contents(&self, pos: Vec3) -> i32 {
@@ -2450,10 +2505,12 @@ impl BspTraceHook {
 }
 impl EngineHooks for BspTraceHook {
     fn trace_move(&mut self, from: Vec3, to: Vec3, _ignore: usize) -> TraceRes {
+        self.trace_hull(from, to, 0)
+    }
+    fn as_bsp_hook(&mut self) -> Option<&BspTraceHook> { Some(self) }
+    fn point_contents(&mut self, pos: Vec3) -> i32 {
         use w2_b074::PlayerHullWorld;
-        let tr = self.world.player_hull_trace(from, to);
-        let ent = if tr.fraction < 1.0 || tr.startsolid { Some(0) } else { None };
-        TraceRes { ent, endpos: tr.endpos }
+        self.world.player_hull_contents(pos)
     }
 }
 
@@ -4161,7 +4218,24 @@ impl Server {
     /// is never extended by the local clip.
     fn combine_trace(&self, hooks: &mut dyn EngineHooks, from: Vec3, to: Vec3,
                      ignore: usize, hook: TraceRes) -> TraceRes {
-        let local = self.trace_move_local(hooks, from, to, ignore);
+        self.combine_trace_box(hooks, from, to, ignore, [0.0; 3], [0.0; 3], None, hook)
+    }
+
+    /// Combine with an explicit sweep box (TraceModel/MonsterHull):
+    /// nearer hit wins; tie → hook (world) hit, as in C (entities only
+    /// shorten the trace). Winner's `inwater` is refreshed from the
+    /// hook's `point_contents` when available (BSP hooks carry it in
+    /// their `TraceRes` already; local wins keep `false` unless the
+    /// hook reports water at the local endpos — checked via
+    /// `trace_move` contents through `point_contents` below).
+    fn combine_trace_box(&self, hooks: &mut dyn EngineHooks, from: Vec3, to: Vec3,
+                         ignore: usize, sweep_mins: Vec3, sweep_maxs: Vec3,
+                         only: Option<usize>, hook: TraceRes) -> TraceRes {
+        let mut local = self.trace_move_local_box(hooks, from, to, ignore, sweep_mins, sweep_maxs, only);
+        // fInWater по точке конца entity-хита (hull0 contents хука).
+        if local.ent.is_some() {
+            local.inwater = is_water_contents(hooks.point_contents(local.endpos));
+        }
         match (hook.ent, local.ent) {
             (Some(_), Some(_)) => {
                 let dh = vec_len(vec_sub(hook.endpos, from));
@@ -4175,21 +4249,74 @@ impl Server {
         }
     }
 
+    /// `pfnTraceModel` минимум (world + entity AABB одной сущности):
+    /// `world` — результат BSP-хука (`BspTraceHook::trace_hull`);
+    /// entity-половина клипит только `ent_index` (tie → world).
+    /// Студии/brush-точные халлы — периметр интегратора.
+    pub fn trace_model(&self, hooks: &mut dyn EngineHooks, from: Vec3, to: Vec3,
+                       hull_number: i32, ent_index: usize, world: TraceRes) -> TraceRes {
+        let (smins, smaxs) = if hull_number == 1 {
+            ([-16.0, -16.0, -36.0], [16.0, 16.0, 36.0])
+        } else { ([0.0; 3], [0.0; 3]) };
+        self.combine_trace_box(hooks, from, to, ent_index, smins, smaxs, Some(ent_index), world)
+    }
+
+    /// `pfnTraceMonsterHull` минимум (world + entity AABB): свип-бокс
+    /// сущности `ent_index` (её mins/maxs из `self.ents`), клип по всем
+    /// solid-сущностям кроме ignore=`ent_index` (tie → world).
+    pub fn trace_monster_hull(&self, hooks: &mut dyn EngineHooks, from: Vec3, to: Vec3,
+                              ent_index: usize, skip: Option<usize>, world: TraceRes) -> TraceRes {
+        let (mins, maxs) = self.ents.get(ent_index)
+            .map(|e| (e.mins, e.maxs)).unwrap_or(([0.0; 3], [0.0; 3]));
+        let _ = skip;
+        self.combine_trace_box(hooks, from, to, ent_index, mins, maxs, None, world)
+    }
+
+    /// Hull-свип для world-половины TraceModel/MonsterHull через хук:
+    /// `BspTraceHook` отвечает своими `trace_hull/trace_box`; прочие
+    /// хуки — нейтральный point-трейс (как прежний `trace_move`).
+    pub fn hook_trace_hull(&self, hooks: &mut dyn EngineHooks, from: Vec3, to: Vec3, hull_number: i32) -> TraceRes {
+        if let Some(h) = hooks.as_bsp_hook() {
+            return h.trace_hull(from, to, hull_number);
+        }
+        hooks.trace_move(from, to, 0)
+    }
+    /// Box-свип для world-половины TraceMonsterHull (см. выше).
+    pub fn hook_trace_box(&self, hooks: &mut dyn EngineHooks, from: Vec3, to: Vec3, mins: Vec3, maxs: Vec3) -> TraceRes {
+        if let Some(h) = hooks.as_bsp_hook() {
+            return h.trace_box(from, to, mins, maxs);
+        }
+        hooks.trace_move(from, to, 0)
+    }
+
     /// Local point trace `from → to` against entity AABBs (the
     /// `SV_ClipToLinks` half of `SV_Move`): nearest entry wins; start
     /// inside a box (`t == 0`) does not count as a hit (C fraction-0
     /// semantics: `SV_Move` proceeds only when fraction != 0).
     fn trace_move_local(&self, hooks: &dyn EngineHooks, from: Vec3, to: Vec3,
                         ignore: usize) -> TraceRes {
+        self.trace_move_local_box(hooks, from, to, ignore, [0.0; 3], [0.0; 3], None)
+    }
+
+    /// `trace_move_local` со свип-боксом и опциональным фильтром
+    /// «только эта сущность» (TraceModel). Свип расширяет AABB цели
+    /// (Минковский): центр пути в `[absmin-maxs, absmax-mins]`.
+    /// Пустой свип (0,0) = прежнее point-поведение (sized passer из
+    /// `ents[ignore].size` скипает zero-size touch, как раньше).
+    fn trace_move_local_box(&self, hooks: &dyn EngineHooks, from: Vec3, to: Vec3,
+                            ignore: usize, sweep_mins: Vec3, sweep_maxs: Vec3,
+                            only: Option<usize>) -> TraceRes {
         let passed_size = self.ents.get(ignore).map(|e| e.size).unwrap_or([0.0; 3]);
         let passed_owner = self.ents.get(ignore).and_then(|e| e.owner);
         let mut cands = hooks.trace_ents();
         if cands.is_empty() {
             cands = self.ents.iter().map(|e| (e.valid, e.free, e.absmin, e.absmax, e.solid, e.owner)).collect();
         }
+        let sweep_sized = sweep_mins != sweep_maxs;
         let mut best: Option<(usize, f32, Vec3)> = None;
         for (idx, (valid, free, absmin, absmax, solid, owner)) in cands.iter().enumerate() {
             if idx == 0 { continue; } // worldspawn — не здесь (BSP у интегратора)
+            if let Some(o) = only { if idx != o { continue; } }
             if !*valid || *free { continue; }
             if idx == ignore { continue; }
             if *solid == SOLID_NOT || *solid == SOLID_TRIGGER { continue; }
@@ -4198,8 +4325,12 @@ impl Server {
             if let Some(o) = owner { if *o == ignore { continue; } }
             // точки не взаимодействуют (C: sized passer vs zero-size touch)
             let touch_size: Vec3 = [absmax[0] - absmin[0], absmax[1] - absmin[1], absmax[2] - absmin[2]];
-            if vec_len(passed_size) > 0.0 && vec_len(touch_size) == 0.0 { continue; }
-            if let Some(t) = seg_aabb_entry(from, to, *absmin, *absmax) {
+            if sweep_sized {
+                if vec_len(touch_size) == 0.0 { continue; }
+            } else if vec_len(passed_size) > 0.0 && vec_len(touch_size) == 0.0 { continue; }
+            let lo = [absmin[0] - sweep_maxs[0], absmin[1] - sweep_maxs[1], absmin[2] - sweep_maxs[2]];
+            let hi = [absmax[0] - sweep_mins[0], absmax[1] - sweep_mins[1], absmax[2] - sweep_mins[2]];
+            if let Some(t) = seg_aabb_entry(from, to, lo, hi) {
                 if t <= 0.0 || t >= 1.0 { continue; }
                 let better = match &best { None => true, Some((_, bt, _)) => t < *bt };
                 if better {
@@ -4208,8 +4339,8 @@ impl Server {
             }
         }
         match best {
-            Some((ent, _, endpos)) => TraceRes { ent: Some(ent), endpos },
-            None => TraceRes { ent: None, endpos: to },
+            Some((ent, _, endpos)) => TraceRes { ent: Some(ent), endpos, inwater: false },
+            None => TraceRes { ent: None, endpos: to, inwater: false },
         }
     }
     /// `SV_EntList_f`.
@@ -5834,6 +5965,67 @@ event_t none
         // PointContents по hull0.
         assert_eq!(h.point_contents([0.0, 0.0, -5.0]), -2);
         assert_eq!(h.point_contents([0.0, 0.0, 5.0]), -1);
+    }
+
+    fn water_hook() -> BspTraceHook {
+        // hull0: front (z>=0) WATER, back SOLID (как B069 inwater-тест).
+        BspTraceHook::new(w2_b074::BspHullData {
+            planes: vec![w2_b074::HullPlane { normal: [0.0, 0.0, 1.0], dist: 0.0, typ: 2 }],
+            clipnodes: vec![w2_b074::HullClipNode { planenum: 0, children: [-3, -2] }],
+            firstclipnode: 0, lastclipnode: 0,
+            clip_mins: [0.0; 3], clip_maxs: [0.0; 3],
+        })
+    }
+
+    #[test]
+    fn bsp_hook_trace_model_monster_hull_entity_nearer_than_wall() {
+        // World: пустой (пол z=0 далеко внизу); ent2 AABB на оси x.
+        // TraceModel (только ent2) и TraceMonsterHull (все, ignore=1)
+        // обязаны бить ent2 раньше свободного конца; мимо — промах.
+        let mut s = server(2);
+        s.ensure_ent(2);
+        s.ents[1].size = [32.0, 32.0, 56.0];
+        s.ents[2].valid = true; s.ents[2].free = false; s.ents[2].solid = SOLID_BBOX;
+        s.ents[2].absmin = [50.0, -10.0, 40.0]; s.ents[2].absmax = [60.0, 10.0, 60.0];
+        let mut h = flat_floor_hook();
+        // World-половина: hull0 горизонтально на z=50 — промах (fraction=1).
+        let world_miss = s.hook_trace_hull(&mut h, [0.0, 0.0, 50.0], [200.0, 0.0, 50.0], 0);
+        assert_eq!(world_miss.ent, None);
+        let m = s.trace_model(&mut h, [0.0, 0.0, 50.0], [200.0, 0.0, 50.0], 0, 2, world_miss.clone());
+        assert_eq!(m.ent, Some(2), "entity-хит обязан выиграть: {:?}", m.endpos);
+        assert!(m.endpos[0] > 49.0 && m.endpos[0] < 51.0, "endpos={:?}", m.endpos);
+        // Мимо бокса по z — только world (tie/промах).
+        let miss = s.trace_model(&mut h, [0.0, 0.0, 90.0], [200.0, 0.0, 90.0], 0, 2, world_miss);
+        assert_eq!(miss.ent, None);
+        // Monster hull: свип ent2-игрока (ignore=1) находит ent2.
+        let world_box = s.hook_trace_box(&mut h, [0.0, 0.0, 50.0], [200.0, 0.0, 50.0],
+            s.ents[2].mins, s.ents[2].maxs);
+        let mh = s.trace_monster_hull(&mut h, [0.0, 0.0, 50.0], [200.0, 0.0, 50.0], 1, None, world_box);
+        assert_eq!(mh.ent, Some(2), "monster hull обязан бить entity: {:?}", mh.endpos);
+        // Tie -> world: энтити-бокс точно на границе world-хита
+        // (пол z=0): вертикальный трейс вниз, ent2 перенесён на ось.
+        s.ents[2].absmin = [-10.0, -10.0, -5.0]; s.ents[2].absmax = [10.0, 10.0, 0.0];
+        let world_down = s.hook_trace_hull(&mut h, [0.0, 0.0, 100.0], [0.0, 0.0, -100.0], 0);
+        assert_eq!(world_down.ent, Some(0));
+        let tie = s.trace_model(&mut h, [0.0, 0.0, 100.0], [0.0, 0.0, -100.0], 0, 2, world_down.clone());
+        // t энтити = 0.5 (z=0) == world fraction ~0.5; строго ближе нет ->
+        // tie/world (endpos на полу, ent=world).
+        assert_eq!(tie.ent, Some(0), "tie обязан держать world: {:?}", tie.endpos);
+    }
+
+    #[test]
+    fn bsp_hook_inwater_from_end_contents() {
+        assert!(is_water_contents(-3) && is_water_contents(-4) && is_water_contents(-5));
+        assert!(!is_water_contents(-1) && !is_water_contents(-2));
+        let mut h = water_hook();
+        // Конец в воде (z=50): fraction=1 (world не бьёт), inwater=true.
+        let wet = h.trace_move([0.0, 0.0, 100.0], [0.0, 0.0, 50.0], 1);
+        assert_eq!(wet.ent, None);
+        assert!(wet.inwater, "endpos в воде обязан ставить inwater");
+        // Старт в твёрдом: endpos=start, не вода.
+        let inside = h.trace_move([0.0, 0.0, -50.0], [0.0, 0.0, 100.0], 1);
+        assert!(!inside.inwater);
+        assert_eq!(h.point_contents([0.0, 0.0, 5.0]), -3);
     }
 
     #[test]
