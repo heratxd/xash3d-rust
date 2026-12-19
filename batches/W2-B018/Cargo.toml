@@ -4,3 +4,5 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+w3_b023 = { path = "../W3-B023" }
+w3_b021 = { path = "../W3-B021" }

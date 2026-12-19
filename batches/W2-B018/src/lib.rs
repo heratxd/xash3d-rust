@@ -92,6 +92,13 @@ pub const kRenderTransAlpha: i32 = 4;
 pub const kRenderTransAdd: i32 = 5;
 pub const kRenderWorldGlow: i32 = 6;
 
+// Источник: const.h (`enum entitytype_t` / `ET_*`, dedup для адаптеров)
+pub const ET_NORMAL: i32 = 0;
+pub const ET_PLAYER: i32 = 1;
+pub const ET_BEAM: i32 = 2;
+pub const ET_TEMPENTITY: i32 = 3;
+pub const ET_STATICENTITY: i32 = 4;
+
 // Источник: shake.h (FFADE_*)
 pub const FFADE_IN: i32 = 0x0000;
 pub const FFADE_OUT: i32 = 0x0001;
@@ -305,8 +312,16 @@ pub struct PlayerInfo {
     pub bottomcolor: i32,
 }
 
-/// dedup: обрезанный `cl_entity_t` — только поля, читаемые/пишущие cl_game.c.
-/// `index == 0` — world/temp-энтити (важно для `CL_AddEntity`).
+/// dedup: обрезанный `cl_entity_t` — поля, читаемые/пишущие cl_game.c,
+/// плюс curstate-поля `entity_state_t` (`origin/angles/sequence/frame/…`),
+/// нужные entity-рендеру (W2-B018 ENTITY RENDER). `index == 0` —
+/// world/temp-энтити (важно для `CL_AddEntity`); `active == false` —
+/// слот не содержит живой сущности (см. `ClGame::edict_upsert`).
+///
+/// Latched-поля (`prevorigin/prevangles/prevanimtime/prevframe/
+/// prevsequence/prevcontroller/prevblending`) — снапшот предыдущего
+/// апдейта: двигает `edict_upsert`, читают студийные/спрайтовые пути
+/// при интерполяции (MOVETYPE_STEP и т.п.).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClEntity {
     pub index: i32,
@@ -316,6 +331,48 @@ pub struct ClEntity {
     pub modelindex: i32,
     pub solid: i32,
     pub rendermode: i32,
+    // --- curstate (entity_state_t) ---
+    /// `entityType` (ET_NORMAL/ET_PLAYER/ET_BEAM/…; см. константы ниже).
+    pub entity_type: i32,
+    /// `number` — сетевой номер сущности (= индекс слота).
+    pub number: i32,
+    pub origin: vec3_t,
+    pub angles: vec3_t,
+    pub sequence: i32,
+    pub frame: f32,
+    pub colormap: i32,
+    pub skin: i32,
+    /// `scale`: 0 в C — «не задана», рендеры трактуют как 1.0 (см. адаптеры).
+    pub scale: f32,
+    pub eflags: u8,
+    pub renderamt: i32,
+    pub rendercolor: [u8; 3],
+    pub renderfx: i32,
+    pub animtime: f32,
+    pub framerate: f32,
+    pub body: i32,
+    pub controller: [u8; 4],
+    pub blending: [u8; 4],
+    pub velocity: vec3_t,
+    pub mins: vec3_t,
+    pub maxs: vec3_t,
+    pub aiment: i32,
+    pub weaponmodel: i32,
+    // --- latched ---
+    pub prevorigin: vec3_t,
+    pub prevangles: vec3_t,
+    pub prevanimtime: f32,
+    pub prevframe: f32,
+    pub prevsequence: i32,
+    pub prevcontroller: [u8; 4],
+    pub prevblending: [u8; 4],
+    pub sequencetime: f32,
+    /// `true`, если слот держит живую сущность (см. `is_active`).
+    pub active: bool,
+    pub is_player: bool,
+    pub is_viewent: bool,
+    /// Игровые данные (gaitsequence) для студийного пути; None = не игрок.
+    pub gaitsequence: i32,
 }
 
 /// dedup: `center_print_t` (client.h) — `message[2048]` как String с обрезкой.
@@ -1222,6 +1279,165 @@ impl ClGame {
         (y_pos as f32 * scale) as i32
     }
 
+    /// SPR_DrawGeneric с рендером через хост.
+    pub fn SPR_DrawGeneric(&mut self, host: &mut dyn EngineHost, frame: i32,
+                           mut x: f32, mut y: f32, width_in: f32, height_in: f32, prc: Option<&wrect_t>) {
+        let (mut width, mut height, mut s1, mut t1, mut s2, mut t2) =
+            if width_in == -1.0 && height_in == -1.0 {
+                let (w, h, _) = host.get_sprite_parms(self.ds.p_sprite, frame);
+                Self::spr_draw_generic_quad(width_in, height_in, prc, w, h)
+            } else {
+                Self::spr_draw_generic_quad(width_in, height_in, prc, 0, 0)
+            };
+        if self.ds.scissor_test && !Self::spr_scissor(&self.ds.clone(), &mut x, &mut y, &mut width, &mut height, &mut s1, &mut t1, &mut s2, &mut t2) {
+            return;
+        }
+        self.SPR_AdjustSize(Some(&mut x), Some(&mut y), Some(&mut width), Some(&mut height));
+        let texnum = host.get_sprite_texture(self.ds.p_sprite, frame);
+        let c = self.ds.sprite_color;
+        host.color4ub(c[0], c[1], c[2], c[3]);
+        host.draw_stretch_pic(x, y, width, height, s1, t1, s2, t2, texnum);
+    }
+}
+
+// ============ ENTITY RENDER: активный список сущностей ============
+
+impl ClEntity {
+    /// Живая сущность для рендера: слот помечен active и у него есть
+    /// модель (modelindex > 0). Мир (index 0, modelindex 1 после
+    /// CL_ClearWorld) сюда не попадает — его рисует brush-путь;
+    /// spot-check `active && modelindex > 0 && index != 0` — у
+    /// `ClGame::active_render_entities`.
+    pub fn is_active(&self) -> bool { self.active && self.modelindex > 0 }
+}
+
+impl ClGame {
+    /// Гарантировать размер `entities` под слот `n` (C: realloc/packet-
+    /// entities при CL_InitEdicts; здесь — ленивое расширение, значения
+    /// по умолчанию; max_entities не трогаем — его ставит CL_InitEdicts).
+    fn ensure_entities_slot(&mut self, n: usize) {
+        if self.entities.len() <= n {
+            self.entities.resize_with(n + 1, ClEntity::default);
+            if !self.entities_present { self.entities_present = true; }
+        }
+    }
+
+    /// ENTITY RENDER (минимальный реальный `CL_AddEntity`-эквивалент):
+    /// upsert сущности по `ent.number` — предыдущие curstate-поля
+    /// сдвигаются в latched, новый стейт кладётся curstate'ом. Доспека C:
+    /// `CL_AddEntity` (cl_game.c:2437): NULL → false; temp (index==0) →
+    /// `effects = 0`; иначе `CL_AddVisibleEntity` принимает/отклоняет по
+    /// frustum/PVS — vis-гейт здесь сознательно пропущен (его делает
+    /// интегратор через `is_active`/рендер-хуки; звать `CL_AddVisibleEntity`
+    /// из `EngineHost::add_visible_entity` можно снаружи, если надо).
+    ///
+    /// Возвращает `Some(slot)`, если сущность принята (slot == number),
+    /// `None` при отказе (number < 0 — dll user entity, слотового пути
+    /// нет; для temp-пути см. `edict_push`). `entity_type` принимается
+    /// всегда: ET_BEAM/TEMPENTITY интегратор отсекает по
+    /// `active_render_entities`/своим фильтрам — список должен быть
+    /// полным источником правды, не фильтруем тип здесь.
+    pub fn edict_upsert(&mut self, mut ent: ClEntity) -> Option<usize> {
+        if ent.number < 0 {
+            // C: negative number — dll user entity; слотового пути нет.
+            return None;
+        }
+        let slot = ent.number as usize;
+        // temp-мир (index==0): C очищает effects у всех temp-энтити.
+        if ent.index == 0 { ent.effects = 0; }
+        self.ensure_entities_slot(slot);
+        let prev = {
+            let cur = &self.entities[slot];
+            if cur.active {
+                (cur.origin, cur.angles, cur.animtime, cur.frame,
+                 cur.sequence, cur.controller, cur.blending)
+            } else {
+                (ent.origin, ent.angles, ent.animtime, ent.frame,
+                 ent.sequence, ent.controller, ent.blending)
+            }
+        };
+        let cur = &mut self.entities[slot];
+        *cur = ent;
+        cur.prevorigin = prev.0;
+        cur.prevangles = prev.1;
+        cur.prevanimtime = prev.2;
+        cur.prevframe = prev.3;
+        cur.prevsequence = prev.4;
+        cur.prevcontroller = prev.5;
+        cur.prevblending = prev.6;
+        cur.sequencetime = cur.animtime;
+        cur.active = true;
+        if cur.index == 0 && slot != 0 { cur.index = slot as i32; }
+        if cur.number == 0 { cur.number = slot as i32; }
+        Some(slot)
+    }
+
+    /// Добавить temp/позиционную сущность (number<0 в сети или вызывающий
+    /// не знает номера): append в конец списка, возврат слота. prev-поля
+    /// инициализируются из самого стейта (без рывка интерполяции).
+    pub fn edict_push(&mut self, mut ent: ClEntity) -> usize {
+        if ent.index == 0 { ent.effects = 0; }
+        ent.prevorigin = ent.origin;
+        ent.prevangles = ent.angles;
+        ent.prevanimtime = ent.animtime;
+        ent.prevframe = ent.frame;
+        ent.prevsequence = ent.sequence;
+        ent.prevcontroller = ent.controller;
+        ent.prevblending = ent.blending;
+        ent.sequencetime = ent.animtime;
+        ent.active = true;
+        let slot = self.entities.len();
+        if ent.number < 0 { ent.number = slot as i32; }
+        // index==0 (temp) НЕ трогаем: C держит temp-энтити с index 0,
+        // active_render_entities их отсекает именно по этому.
+        self.entities.push(ent);
+        if !self.entities_present && !self.entities.is_empty() { self.entities_present = true; }
+        slot
+    }
+
+    /// Удалить сущность: слот помечается inactive и зануляется
+    /// (как CL_FreeEntity + memset в C; host-хуки remove_efrags/
+    /// kill_dead_beams звать снаружи до/после — список это не делает).
+    pub fn edict_remove(&mut self, number: i32) -> bool {
+        if number < 0 { return false; }
+        let slot = number as usize;
+        match self.entities.get_mut(slot) {
+            Some(e) => { *e = ClEntity::default(); true }
+            None => false,
+        }
+    }
+
+    /// Удаление по слоту (для push-пути, где number мог не совпадать).
+    pub fn edict_remove_slot(&mut self, slot: usize) -> bool {
+        match self.entities.get_mut(slot) {
+            Some(e) => { *e = ClEntity::default(); true }
+            None => false,
+        }
+    }
+
+    /// Активные сущности для рендера: active && modelindex>0 && index!=0,
+    /// в порядке слотов (= номер сущности). Возвращает ссылки в
+    /// `Vec<&ClEntity>` — адаптеры (`to_entity_lite` /
+    /// `to_sprite_entity_state`) строит вызывающий уже на стороне рендера.
+    pub fn active_render_entities(&self) -> Vec<&ClEntity> {
+        self.entities
+            .iter()
+            .filter(|e| e.is_active() && e.index != 0)
+            .collect()
+    }
+
+    /// Жив ли слот (после remove/CL_FreeEdicts — false).
+    pub fn edict_is_alive(&self, number: i32) -> bool {
+        if number < 0 { return false; }
+        self.entities.get(number as usize).map(|e| e.is_active()).unwrap_or(false)
+    }
+
+    /// Снимок сущности по номеру (клон) — для адаптеров рендера.
+    pub fn edict_snapshot(&self, number: i32) -> Option<ClEntity> {
+        if number < 0 { return None; }
+        self.entities.get(number as usize).cloned()
+    }
+
     /// CL_CenterPrint (375). Y-скейл в C захардкожен в 1.
     pub fn CL_CenterPrint(&mut self, text: &str, y: f32) {
         self.center_print.lines = 1;
@@ -1343,25 +1559,6 @@ impl ClGame {
         (width, height, s1, t1, s2, t2)
     }
 
-    /// SPR_DrawGeneric с рендером через хост.
-    pub fn SPR_DrawGeneric(&mut self, host: &mut dyn EngineHost, frame: i32,
-                           mut x: f32, mut y: f32, width_in: f32, height_in: f32, prc: Option<&wrect_t>) {
-        let (mut width, mut height, mut s1, mut t1, mut s2, mut t2) =
-            if width_in == -1.0 && height_in == -1.0 {
-                let (w, h, _) = host.get_sprite_parms(self.ds.p_sprite, frame);
-                Self::spr_draw_generic_quad(width_in, height_in, prc, w, h)
-            } else {
-                Self::spr_draw_generic_quad(width_in, height_in, prc, 0, 0)
-            };
-        if self.ds.scissor_test && !Self::spr_scissor(&self.ds.clone(), &mut x, &mut y, &mut width, &mut height, &mut s1, &mut t1, &mut s2, &mut t2) {
-            return;
-        }
-        self.SPR_AdjustSize(Some(&mut x), Some(&mut y), Some(&mut width), Some(&mut height));
-        let texnum = host.get_sprite_texture(self.ds.p_sprite, frame);
-        let c = self.ds.sprite_color;
-        host.color4ub(c[0], c[1], c[2], c[3]);
-        host.draw_stretch_pic(x, y, width, height, s1, t1, s2, t2, texnum);
-    }
 }
 
 // ============================== impl: HUD-состояния ==============================
@@ -1814,6 +2011,150 @@ impl ClGame {
 }
 
 fn w_full_or(_x: i32, w: i32) -> f32 { w as f32 }
+
+// ============ ENTITY RENDER: адаптеры в W3-B023/W3-B021 ============
+//
+// `EntityLite`/`SpriteEntityState` — чужие dedup-типы (W3-B023/W3-B021),
+// здесь не дублируем их поля: адаптеры возвращают локальные
+// `EntityLiteLite`/`SpriteLite`-снапшоты с теми же именами полей, что
+// у целей, плюс `modelindex` (у EntityLite его нет — интегратор
+// резолвит модель по modelindex сам, snap несёт его для W2-B019).
+// При dedup-merge интегратор заменяет эти снапшоты на настоящие
+// EntityLite/SpriteEntityState 1:1 по именам полей.
+
+/// Снапшот `ClEntity` для студийного пути W3-B023 (`EntityLite`):
+/// origin/angles/sequence/frame/skin/body/render* и latched prev*.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityLiteLite {
+    pub origin: vec3_t,
+    pub angles: vec3_t,
+    pub index: i32,
+    pub is_player: bool,
+    pub is_viewent: bool,
+    pub sequence: i32,
+    pub frame: f32,
+    pub framerate: f32,
+    pub animtime: f32,
+    pub blending: [u8; 4],
+    pub controller: [u8; 4],
+    pub skin: i32,
+    pub body: i32,
+    pub renderamt: i32,
+    pub rendermode: i32,
+    pub renderfx: i32,
+    pub effects: i32,
+    pub colormap: i32,
+    pub movetype: i32,
+    pub rendercolor: [u8; 3],
+    pub number: i32,
+    pub weaponmodel: i32,
+    pub gaitsequence: i32,
+    pub prevorigin: vec3_t,
+    pub prevangles: vec3_t,
+    pub prevanimtime: f32,
+    pub prevframe: f32,
+    pub prevcontroller: [u8; 4],
+    pub prevblending: [u8; 4],
+    pub prevseqblending: [u8; 2],
+    pub prevsequence: i32,
+    pub sequencetime: f32,
+    pub modelindex: i32,
+}
+
+/// Снапшот `ClEntity` для спрайтового пути W3-B021 (`SpriteEntityState`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpriteLite {
+    pub origin: vec3_t,
+    pub angles: vec3_t,
+    pub frame: f32,
+    pub framerate: f32,
+    pub scale: f32,
+    pub renderamt: i32,
+    pub rendercolor: [u8; 3],
+    pub rendermode: i32,
+    pub renderfx: i32,
+    pub effects: u32,
+    pub aiment: i32,
+    pub movetype: i32,
+    pub body: i32,
+    pub modelindex: i32,
+}
+
+impl ClEntity {
+    /// Адаптер в студийный путь: поля 1:1 с `w3_b023::EntityLite`
+    /// (кроме `attachment/player`, которых в ClEntity нет — остаются
+    /// дефолтами цели). `modelindex` додаётся в Lite-снапшот.
+    pub fn to_entity_lite(&self) -> EntityLiteLite {
+        EntityLiteLite {
+            origin: self.origin,
+            angles: self.angles,
+            index: self.index,
+            is_player: self.is_player,
+            is_viewent: self.is_viewent,
+            sequence: self.sequence,
+            frame: self.frame,
+            framerate: self.framerate,
+            animtime: self.animtime,
+            blending: self.blending,
+            controller: self.controller,
+            skin: self.skin,
+            body: self.body,
+            renderamt: self.renderamt,
+            rendermode: self.rendermode,
+            renderfx: self.renderfx,
+            effects: self.effects,
+            colormap: self.colormap,
+            movetype: self.movetype,
+            rendercolor: self.rendercolor,
+            number: self.number,
+            weaponmodel: self.weaponmodel,
+            gaitsequence: self.gaitsequence,
+            prevorigin: self.prevorigin,
+            prevangles: self.prevangles,
+            prevanimtime: self.prevanimtime,
+            prevframe: self.prevframe,
+            prevcontroller: self.prevcontroller,
+            prevblending: self.prevblending,
+            prevseqblending: [self.prevblending[0], self.prevblending[1]],
+            prevsequence: self.prevsequence,
+            sequencetime: self.sequencetime,
+            modelindex: self.modelindex,
+        }
+    }
+
+    /// Адаптер в спрайтовый путь: поля 1:1 с `w3_b021::SpriteEntityState`.
+    /// `scale == 0` (не задана в C) → 1.0, как трактуют оба рендера
+    /// (`scale<=0 → 1.0` в sprite_compute_bbox; студия scale не читает).
+    /// `effects` (i32 в entity_state_t) → u32 кастом цели.
+    pub fn to_sprite_entity_state(&self) -> SpriteLite {
+        SpriteLite {
+            origin: self.origin,
+            angles: self.angles,
+            frame: self.frame,
+            framerate: self.framerate,
+            scale: if self.scale > 0.0 { self.scale } else { 1.0 },
+            renderamt: self.renderamt,
+            rendercolor: self.rendercolor,
+            rendermode: self.rendermode,
+            renderfx: self.renderfx,
+            effects: self.effects as u32,
+            aiment: self.aiment,
+            movetype: self.movetype,
+            body: self.body,
+            modelindex: self.modelindex,
+        }
+    }
+}
+
+impl ClGame {
+    /// Стек-адаптеры для рендер-цикла без аллокаций на кадр: пройти
+    /// `active_render_entities()` и для каждой сущности получить
+    /// `to_entity_lite`/`to_sprite_entity_state` — см. интеграторскую
+    /// спеку в ENTITY RENDER (W2-B019 зовёт это каждый кадр).
+    pub fn render_entities(&self) -> impl Iterator<Item = &ClEntity> {
+        self.entities.iter().filter(|e| e.is_active() && e.index != 0)
+    }
+}
 
 
 

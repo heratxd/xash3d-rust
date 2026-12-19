@@ -42,3 +42,23 @@
 
 - Реально: весь костный/блендинг пайплайн с трансформом вершин, кеш костей, CPU-декод мешей, освещение (ambient+lambert+дин./entity), bbox/gait/chrome/attachments/events/shadow-deform — ~70% файла по объёму логики.
 - GL/движок: `pgl*` через `RealStudioGl`, загрузки текстур (TGA-путь) и seqgroup FS, shadow-pass, frustum-cull реализованы; остался top-level draw-флоу (сборка в движке, п.2 NEEDS) и .mdl-палитровая загрузка текстур на стороне интегратора.
+
+## ENTITY RENDER (2026-12-19, аудит для W2-B018→W3-B023)
+
+Проверка входa: `draw_studio_entity(renderer, header, e: &mut EntityLite, gl: &mut dyn GlBackend, time, fullbright, rng)` уже принимает
+EntityLite-подобный ввод (`origin/angles/sequence/frame/animtime/
+framerate/blending/controller/skin/body/renderamt/rendermode/renderfx/
+effects/colormap/movetype/rendercolor/number/weaponmodel/gaitsequence` +
+latched prev*). Адаптер из W2-B018 (`ClEntity::to_entity_lite()` →
+`EntityLiteLite` с теми же полями + modelindex) живёт в W2-B018; настоящий
+`EntityLite` собирается конструктором полей вызывающим (1:1, тест в
+W2-B018/tests/entity_render.rs). `modelindex` у EntityLite нет — резолв
+модели по нему делает интегратор W2-B019 и передаёт готовый header.
+
+Тесты: synthetic .mdl/entity путь уже был (synth_mdl_parses_and_draws_
+offset_by_origin, real_cs_player_mdl_...) — зелёные до и после
+(33 passed, 0 failed). Новых правок в W3-B023 не потребовалось.
+
+Интегратору (W2-B019): каждый кадр — parse once при загрузке модели,
+затем на сущность `W2-B018::ClEntity::to_entity_lite()` →
+`w3_b023::draw_studio_entity(&mut renderer, &header, &mut el, gl_backend, time, false, &mut rng)`.

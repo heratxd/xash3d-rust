@@ -155,3 +155,101 @@ running 5 tests ... test result: ok. 5 passed; 0 failed
 `xash3d/` (mathlib.c AngleVectors, console.c UtfProcessCharForce,
 network.c NET_CompareAdr/AdrToString/StringToAdr, cl_events.c
 CL_EventIndex) — совпадают.
+
+## ENTITY RENDER (2026-12-19, W2-B018)
+
+### Аудит до правки
+
+- `ClEntity` (`src/lib.rs`, dedup-обрезка `cl_entity_t`): были только
+  `index/spectator/movetype/effects/modelindex/solid/rendermode`.
+  `origin/angles/sequence/frame/skin/scale/animtime/framerate/body/
+  controller/blending/renderamt/rendercolor/renderfx/aiment` — **отсутствовали**
+  (в C это curstate `entity_state_t`, см. `xash3d/common/entity_state.h`).
+  Latched-полей не было вообще.
+- `CL_AddEntity`-подобного пути **не было**: список `ClGame.entities`
+  наполнялся только `CL_InitEdicts` (векторы дефолтов) и ручными правками
+  полей; `CL_GetEntityByIndex`/`CL_FreeEntity`/`CL_ClearWorld`/`CL_ClearEdicts`
+  существовали и работали. `EngineHost::add_visible_entity` — neutral-хост
+  (возвращает false без переопределения), vis-гейт C `CL_AddVisibleEntity`
+  не портирован ( frustum/PVS — чужая зона, GL-рендер W2-B019/w3_b015).
+
+### Что добавлено (только W2-B018)
+
+1. `ClEntity` расширен curstate+latched полями (см. doc-комментарий на
+   структуре): origin/angles/sequence/frame/colormap/skin/scale/effects/
+   rendermode/renderamt/rendercolor/renderfx/animtime/framerate/body/
+   controller/blending/velocity/mins/maxs/aiment/weaponmodel/entity_type/
+   number + prevorigin/prevangles/prevanimtime/prevframe/prevsequence/
+   prevcontroller/prevblending/sequencetime + `active/is_player/is_viewent/
+   gaitsequence`. Старые поля и дефолты не менялись (zero/false).
+2. Реальный минимальный список (`impl ClGame`, блок ENTITY RENDER):
+   - `edict_upsert(ent) -> Option<usize>` — add/update по `ent.number`:
+     temp (`index==0`) → `effects=0` как C `CL_AddEntity` (cl_game.c:2437);
+     latched := предыдущий curstate до перезаписи (первый апсерт — prev==сам
+     стейт, без рывка); `number<0` → None (dll user entity); vis-гейт
+     сознательно не фильтруется (тип ET_* принимается всегда — отсекает
+     интегратор).
+   - `edict_push(ent) -> usize` — append для temp/позиционного пути
+     (prev инициализируется из самого стейта, `index==0` сохраняется).
+   - `edict_remove(number)` / `edict_remove_slot(slot)` — зануление слота
+     (inactive); host-хуки remove_efrags/kill_dead_beams вызывающий зовёт сам.
+   - `active_render_entities() -> Vec<&ClEntity>` и
+     `render_entities() -> impl Iterator<Item=&ClEntity>` — фильтр
+     `active && modelindex>0 && index!=0` (мир отсечён → brush-путь).
+   - `edict_snapshot(number)`, `edict_is_alive(number)`,
+     `ClEntity::is_active()`.
+3. Адаптеры (зависимости `w3_b023`/`w3_b021` — path, см. Cargo.toml):
+   - `ClEntity::to_entity_lite() -> EntityLiteLite` — снапшот полей 1:1
+     с `w3_b023::EntityLite` (+ `modelindex`, которого у EntityLite нет).
+     Источник истины полей — `ClEntity`, цель при dedup-merge заменяется
+     настоящим EntityLite конструктором полей.
+   - `ClEntity::to_sprite_entity_state() -> SpriteLite` — 1:1 с
+     `w3_b021::SpriteEntityState` (+ modelindex); `scale<=0 → 1.0`
+     (в entity_state_t scale 0 = «не задана», оба рендера так трактуют).
+   - `ClGame::render_entities()` — итератор кадра для обоих путь.
+
+### Тесты (`tests/entity_render.rs`, 4 теста)
+
+Synthetic .mdl (1 кость, 1 треугольник (0,0,0)/(10,0,0)/(0,10,0), парсится
+настоящим `w3_b023::parse_studio_model`) + synthetic SpriteModel (1 кадр):
+- `studio_synth_entity_verts_offset_by_origin`: entity на (100,200,300) →
+  `draw_studio_entity` по `RecordingGl` → вершины ровно (100,200,300),
+  (110,200,300), (100,210,300).
+- `studio_upsert_latches_prev_and_moves_verts`: второй upsert сдвигает
+  `prevorigin` на прежний origin, вершины следуют новому origin.
+- `sprite_synth_entity_quad_offset_by_origin`: entity (100,50,0), кадр
+  (up 10/down -10/left -5/right 5) → квад (95,40,0)…(105,60,0) через
+  `draw_sprite_model` и `RealSpriteGl::recording()` эмиттер.
+- `entity_list_add_update_remove_and_filters`: мир/модель-0/temp отсечены
+  из render-списка, remove гасит слот, upsert number<0 → None.
+
+### Спека для интегратора W2-B019 (каждый кадр)
+
+```
+// один раз на модель (load model once):
+cargo-зависимости: w2_b018, w3_b023 (studio), w3_b021 (sprite)
+header = w3_b023::parse_studio_model_file("models/player/gsg9/gsg9.mdl")?;  // или parse_studio_model(&bytes)
+gl-текстуры: переписать header.textures[i].index GL-id'ом после загрузки
+             (до этого там файловый оффсет палитры — draw свяжет 0/мусор)
+
+// каждый кадр:
+for e in game.render_entities() {           // или active_render_entities()
+    match model_kind_by_modelindex(e.modelindex) {
+      Studio => {
+        let lite = e.to_entity_lite();
+        let mut el = lite_to_entity_lite(&lite);  // конструктор полей 1:1 (см. тест)
+        let polys = w3_b023::draw_studio_entity(&mut renderer, &header, &mut el, gl, time, fullbright, rng);
+      }
+      Sprite => {
+        let se = e.to_sprite_entity_state();        // → w3_b021::SpriteEntityState 1:1
+        let r = w3_b021::draw_sprite_model(&se, &handle, &mut latched, &ctx);
+        if let Some(r) = r { w3_b021::emit_sprite_quads(&r, gl); }
+      }
+      Brush/None => { /* ваш w3_b015 draw_brush_model */ }
+    }
+}
+```
+
+Примечание: `draw_studio_entity` мутирует `EntityLite` (setup_bones пишет
+sequence/prevframe) — для следующего кадра адаптер пересобирается из
+`ClEntity` заново (prev-значения уже в latched слота).

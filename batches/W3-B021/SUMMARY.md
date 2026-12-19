@@ -58,3 +58,21 @@ BBox/cull-гейты, glow-математика и парсинг `.spr` — н�
 NEEDS: dedup локальных типов с остальными батчами при интеграции (помечены в коде);
 движковые зависимости загрузки текстур — за трейтами; Real-режим требует
 текущего GL-контекста интегратора.
+
+## ENTITY RENDER (2026-12-19, аудит для W2-B018→W3-B021)
+
+Проверка входа: `draw_sprite_model(ent: &SpriteEntityState, handle, latched, ctx)`
+уже принимает entity-лист-ввод (`origin/angles/frame/framerate/scale/
+renderamt/rendercolor/rendermode/renderfx/effects/aiment/movetype/body`).
+Адаптер из W2-B018 (`ClEntity::to_sprite_entity_state()` → `SpriteLite`,
+`scale<=0 → 1.0`, `effects i32→u32`, +modelindex) живёт в W2-B018;
+настоящий `SpriteEntityState` собирается конструктором полей вызывающим
+(1:1, тест `sprite_synth_entity_quad_offset_by_origin` в
+W2-B018/tests/entity_render.rs: квад смещён ровно на origin).
+
+Тесты: прежние зелёные (34 passed, 0 failed) до и после; правок в W3-B021
+не потребовалось.
+
+Интегратору (W2-B019): каждый кадр на спрайт-сущность —
+`ClEntity::to_sprite_entity_state()` → `w3_b021::draw_sprite_model(...)` →
+`emit_sprite_quads(&r, gl)`.
