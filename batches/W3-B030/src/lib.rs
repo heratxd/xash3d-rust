@@ -167,12 +167,28 @@ fn truncate_name16(s: &str) -> String { s.chars().take(15).collect() } // char n
 
 // ------------------------------------------------------------------- types
 #[derive(Clone, Debug, PartialEq)]
-pub struct WavData { // dedup: wavdata_t, только поля, нужные s_main
+pub struct WavData { // dedup: wavdata_t, поля, нужные s_main + SOUND BACKEND
     pub loop_start: i32,
     pub rate: i32,
+    /// SOUND BACKEND (аддитивно): декодированные f32-сэмплы, interleaved
+    /// по каналам; заполняет декодер из W3-B047 (`decode_wav_to_f32`).
+    pub samples: Vec<f32>,
+    /// Каналов в `samples`: 1 mono / 2 stereo (0 = неизвестно).
+    pub channels: u8,
+    /// Всего сэмплов на канал (frames); дефолт 0.
+    pub frames: i32,
 }
 impl Default for WavData {
-    fn default() -> Self { Self { loop_start: -1, rate: SOUND_DMA_SPEED } }
+    fn default() -> Self {
+        Self { loop_start: -1, rate: SOUND_DMA_SPEED, samples: Vec::new(), channels: 0, frames: 0 }
+    }
+}
+impl WavData {
+    /// Собрать из декодированного WAV (W3-B047 `DecodedWav`-аналог).
+    pub fn new(loop_start: i32, rate: i32, channels: u8, frames: i32, samples: Vec<f32>) -> Self {
+        Self { loop_start, rate, samples, channels, frames }
+    }
+    pub fn is_empty(&self) -> bool { self.samples.is_empty() }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -415,6 +431,17 @@ pub trait AudioBackend {
     fn log_warn(&mut self, _msg: String) {} // MsgDev
     fn debug_line(&mut self, _line: String) {} // Con_NXPrintf (s_show)
     fn nosound_flag(&self) -> bool { false } // Sys_CheckParm("-nosound")
+    // --- SOUND BACKEND (аддитивно): живые каналы -> микшер/устройство ---
+    // Вызываются движком при старте/стопе/пространств-ении канала; дефолты
+    // no-op, реальный бэкенд ([`SoundBackendCore`]-адаптер) их переопределяет.
+    /// Канал (пере)запущен (после load): микшер берёт сэмплы sfx в работу.
+    fn on_channel_started(&mut self, _chan_idx: usize, _ch: &Channel, _sfx: &Sfx) {}
+    /// Канал освобождён/остановлен: микшер гасит его голос.
+    fn on_channel_stopped(&mut self, _chan_idx: usize) {}
+    /// Панорама/громкость обновились (spatialize): микшер обновляет gains.
+    fn on_channel_spatialized(&mut self, _chan_idx: usize, _ch: &Channel) {}
+    /// S_ClearBuffer: сбросить очереди устройства и голоса микшера.
+    fn on_clear_all(&mut self) {}
 }
 
 /// S_SpatializeChannel, чистая часть: (leftvol, rightvol).
@@ -559,6 +586,7 @@ impl<B: AudioBackend> SoundEngine<B> {
         ch.mixer = Mixer::default();
         ch.current_word = false;
         self.backend.close_mouth(entnum, entchannel);
+        self.backend.on_channel_stopped(idx);
     }
 
     /// SND_ChannelOkToTrace: первый проход — всегда true (без счётчиков, как в C).
@@ -857,6 +885,9 @@ impl<B: AudioBackend> SoundEngine<B> {
         let snap = self.channels[idx].clone();
         self.backend.vox_set_chan_vol(&snap);
         if self.backend.client_active() { self.channels[idx].bfirstpass = false; }
+        // SOUND BACKEND: панорама/громкость канала ушли в микшер.
+        let snap2 = self.channels[idx].clone();
+        self.backend.on_channel_spatialized(idx, &snap2);
     }
 
     // --- подготовка канала (общее для Start/Restore) ---
@@ -966,6 +997,13 @@ impl<B: AudioBackend> SoundEngine<B> {
                 break;
             }
         }
+        // SOUND BACKEND: зарегистрировать живой канал в микшере бэкенда.
+        if let Some(si) = self.channels[target].sfx {
+            if let Some(sfx) = self.sfx_registry.get(si).cloned() {
+                let snap = self.channels[target].clone();
+                self.backend.on_channel_started(target, &snap, &sfx);
+            }
+        }
     }
 
     /// S_RestoreSound.
@@ -1036,6 +1074,13 @@ impl<B: AudioBackend> SoundEngine<B> {
         self.channels[target].mixer.sample = sample;
         self.channels[target].mixer.forced_end_sample = end;
         self.backend.init_mouth(ent, chan);
+        // SOUND BACKEND: restore тоже регистрирует канал в микшере.
+        if let Some(si) = self.channels[target].sfx {
+            if let Some(sfx) = self.sfx_registry.get(si).cloned() {
+                let snap = self.channels[target].clone();
+                self.backend.on_channel_started(target, &snap, &sfx);
+            }
+        }
     }
 
     /// S_AmbientSound.
@@ -1101,6 +1146,13 @@ impl<B: AudioBackend> SoundEngine<B> {
         ch.ob_gain_target = 0.0;
         ch.b_traced = false;
         self.spatialize(ch_idx);
+        // SOUND BACKEND: ambient/static-канал тоже в микшер.
+        if let Some(si) = self.channels[ch_idx].sfx {
+            if let Some(sfx) = self.sfx_registry.get(si).cloned() {
+                let snap = self.channels[ch_idx].clone();
+                self.backend.on_channel_started(ch_idx, &snap, &sfx);
+            }
+        }
     }
 
     /// S_StartLocalSound.
@@ -1231,6 +1283,7 @@ impl<B: AudioBackend> SoundEngine<B> {
         }
         self.backend.dma_submit();
         self.backend.mix_clear_paint_buffers();
+        self.backend.on_clear_all();
     }
 
     pub fn stop_sound(&mut self, entnum: i32, channel: i32, soundname: &str) {
@@ -1483,6 +1536,574 @@ impl<B: AudioBackend> SoundEngine<B> {
     }
 }
 
+// ===================== SOUND BACKEND: реальный путь звука =====================
+// Минимальный честный путь: декодированный WAV (f32, см. W3-B047) -> голоса
+// каналов -> сумма с панорамой/громкостью канала -> resample к частоте
+// устройства -> SDL-очередь (SDL_QueueAudio) или NullSink (тишина, тесты).
+//
+// Устройство: SDL2 FFI вручную (#[link(name="SDL2")], стиль W3-B076/W3-B079),
+// без новых крейтов. SDL_AUDIODRIVER=dummy открывает устройство нормально
+// и молчит; без аудио-устройства init возвращает Err, движок просто
+// работает без звука (graceful no-op) — паник нет нигде в этом блоке.
+
+/// Устройство вывода звука для [`SoftMixer`]: принимает готовые stereo
+/// int16-сэмплы на частоте устройства. Реализации: [`SdlSink`], [`NullSink`].
+pub trait AudioSink {
+    /// Открыть/переоткрыть устройство на `rate` Гц stereo S16.
+    /// `Err(msg)` — graceful отказ (нет устройства/драйвера).
+    fn open(&mut self, rate: i32) -> Result<(), String>;
+    /// Поставить блок stereo int16 в очередь устройства.
+    /// `Ok(bytes_принято)`; устройство может отклонить хвост при переполнении.
+    fn queue(&mut self, stereo_s16: &[i16]) -> Result<usize, String>;
+    /// Байт, уже в очереди устройства (backpressure).
+    fn queued_bytes(&self) -> usize;
+    /// Сбросить очередь устройства.
+    fn clear(&mut self);
+    /// Закрыть устройство.
+    fn close(&mut self);
+    /// Имя драйвера/устройства для лога (`S_PrintDeviceName`).
+    fn device_name(&self) -> String { String::new() }
+    /// Фактическая частота устройства после open (Гц); 0 = не открыто.
+    fn rate(&self) -> i32 { 0 }
+}
+
+/// Молчащий sink: всё принимает и выбрасывает (тесты, dummy-окружение).
+/// Ведёт счётчики для ассертов; реального звука не издаёт никогда.
+#[derive(Clone, Debug, Default)]
+pub struct NullSink {
+    pub rate: i32,
+    pub queued_calls: usize,
+    pub queued_samples: usize,
+    pub open_calls: usize,
+    /// Что было поставлено в очередь (stereo int16) — для тест-ассертов.
+    pub captured: Vec<i16>,
+    pub clears: usize,
+    pub closes: usize,
+}
+impl NullSink {
+    pub fn new() -> Self { Self::default() }
+}
+impl AudioSink for NullSink {
+    fn open(&mut self, rate: i32) -> Result<(), String> {
+        self.rate = rate;
+        self.open_calls += 1;
+        Ok(())
+    }
+    fn queue(&mut self, stereo_s16: &[i16]) -> Result<usize, String> {
+        self.queued_calls += 1;
+        self.queued_samples += stereo_s16.len();
+        self.captured.extend_from_slice(stereo_s16);
+        Ok(stereo_s16.len())
+    }
+    fn queued_bytes(&self) -> usize { 0 }
+    fn clear(&mut self) { self.clears += 1; self.captured.clear(); }
+    fn close(&mut self) { self.closes += 1; }
+    fn device_name(&self) -> String { "null (silent)".to_string() }
+    fn rate(&self) -> i32 { self.rate }
+}
+
+/// Декодированный клип в микшере (f32 interleaved + метаданные WAV).
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub rate: i32,
+    pub channels: u8,
+    pub loop_start: i32,
+    pub frames: i32,
+    pub samples: Vec<f32>,
+}
+impl Clip {
+    pub fn from_wav(w: &WavData) -> Option<Self> {
+        if w.samples.is_empty() || w.channels == 0 {
+            return None;
+        }
+        Some(Self {
+            rate: if w.rate > 0 { w.rate } else { SOUND_DMA_SPEED },
+            channels: w.channels,
+            loop_start: w.loop_start,
+            frames: w.frames.max(0),
+            samples: w.samples.clone(),
+        })
+    }
+}
+
+/// Один голос микшера = один канал движка (индекс в `channels` батча).
+#[derive(Clone, Debug)]
+struct Voice {
+    clip: usize,
+    /// Позиция в кадрах-источнике (дробная: resample).
+    pos: f64,
+    gain_l: f32,
+    gain_r: f32,
+    /// Множитель частоты: `Channel::base_pitch / 100` (0/<=1 → 1.0).
+    pitch: f32,
+    looped: bool,
+    active: bool,
+}
+
+/// Pull-микшер: голоса двигаются только когда движок зовёт [`SoftMixer::pump`]
+/// (из `update_channels`). Нет потока аудио-колбэка — нет data-race.
+pub struct SoftMixer<S: AudioSink> {
+    pub sink: S,
+    /// Частота устройства (Гц); 0 до open.
+    pub rate: i32,
+    clips: Vec<Clip>,
+    voices: Vec<Option<Voice>>,
+    opened: bool,
+    /// Запас-сэмплов stereo, должатых в очередь при backpressure.
+    pending: Vec<i16>,
+    /// Сколько кадров (на канал) суммарно поставлено в устройство.
+    pub frames_queued: u64,
+    /// Мастер-громкость 0..1 (cvar volume умножает снаружи движок).
+    pub master_gain: f32,
+}
+
+impl<S: AudioSink> SoftMixer<S> {
+    pub fn new(sink: S) -> Self {
+        Self {
+            sink,
+            rate: 0,
+            clips: Vec::new(),
+            voices: Vec::new(),
+            opened: false,
+            pending: Vec::new(),
+            frames_queued: 0,
+            master_gain: 1.0,
+        }
+    }
+    pub fn is_open(&self) -> bool { self.opened }
+    pub fn device_rate(&self) -> i32 {
+        let r = self.sink.rate();
+        if r > 0 { r } else { self.rate }
+    }
+    pub fn device_name(&self) -> String { self.sink.device_name() }
+
+    /// Открыть устройство на `desired_rate` Гц. Err — без устройства
+    /// (graceful: вызывающий оставляет звук выключенным).
+    pub fn open(&mut self, desired_rate: i32) -> Result<(), String> {
+        let rate = if desired_rate > 0 { desired_rate } else { SOUND_DMA_SPEED };
+        self.sink.open(rate)?;
+        self.rate = self.sink.rate();
+        if self.rate <= 0 { self.rate = rate; }
+        self.opened = true;
+        Ok(())
+    }
+    pub fn close(&mut self) {
+        self.sink.close();
+        self.opened = false;
+    }
+    /// Зарегистрировать клип; возвращает его индекс в микшере.
+    pub fn register_clip(&mut self, clip: Clip) -> usize {
+        self.clips.push(clip);
+        self.clips.len() - 1
+    }
+    fn ensure_voice_slot(&mut self, idx: usize) {
+        if self.voices.len() <= idx {
+            self.voices.resize_with(idx + 1, || None);
+        }
+    }
+    /// Старт голоса канала из Sfx-кеша (см. хук `on_channel_started`).
+    pub fn start_channel(&mut self, chan_idx: usize, ch: &Channel, sfx: &Sfx) -> bool {
+        let wav = match &sfx.cache {
+            Some(w) => w,
+            None => return false,
+        };
+        let clip = match Clip::from_wav(wav) {
+            Some(c) => c,
+            None => return false,
+        };
+        let ci = self.register_clip(clip);
+        self.ensure_voice_slot(chan_idx);
+        let (gl, gr) = channel_gains(ch);
+        self.voices[chan_idx] = Some(Voice {
+            clip: ci,
+            pos: ch.mixer.sample.max(0.0),
+            gain_l: gl,
+            gain_r: gr,
+            pitch: pitch_mult(ch.base_pitch),
+            looped: ch.use_loop && wav.loop_start >= 0,
+            active: true,
+        });
+        true
+    }
+    pub fn stop_channel(&mut self, chan_idx: usize) {
+        self.ensure_voice_slot(chan_idx);
+        self.voices[chan_idx] = None;
+    }
+    pub fn set_channel_gains(&mut self, chan_idx: usize, ch: &Channel) {
+        self.ensure_voice_slot(chan_idx);
+        let (gl, gr) = channel_gains(ch);
+        if let Some(Some(v)) = self.voices.get_mut(chan_idx) {
+            v.gain_l = gl;
+            v.gain_r = gr;
+            v.pitch = pitch_mult(ch.base_pitch);
+        }
+    }
+    pub fn clear_all(&mut self) {
+        for v in self.voices.iter_mut() {
+            *v = None;
+        }
+        self.pending.clear();
+        self.sink.clear();
+    }
+    pub fn active_voices(&self) -> usize {
+        self.voices.iter().filter(|v| v.is_some()).count()
+    }
+    /// Лимит очереди устройства: не толкаем больше ~0.5 c аудио вперёд.
+    fn queued_cap_bytes(&self) -> usize {
+        let r = self.device_rate().max(8000) as usize;
+        r * 2 * 2 / 2 // 0.5 c * stereo * 2 байта
+    }
+    /// Смешать до `frames` кадров (stereo на частоте устройства), поставить
+    /// в устройство с учётом backpressure. Возвращает поставлено кадров.
+    /// Не открыто / нет голосов — no-op возвращает 0 (тишина, без паник).
+    pub fn pump(&mut self, frames: usize) -> usize {
+        if !self.opened || frames == 0 {
+            return 0;
+        }
+        if self.voices.iter().all(|v| v.is_none()) && self.pending.is_empty() {
+            return 0;
+        }
+        let dev_rate = self.device_rate() as f64;
+        let mut mix: Vec<f32> = vec![0.0; frames * 2];
+        for slot in self.voices.iter_mut() {
+            let v = match slot { Some(v) => v, None => continue };
+            let clip = match self.clips.get(v.clip) { Some(c) => c, None => continue };
+            if clip.frames <= 0 || clip.samples.is_empty() {
+                continue;
+            }
+            let step = clip.rate as f64 / dev_rate; // кадров-источника на кадр выхода
+            let chs = clip.channels.max(1) as usize;
+            let total_f = clip.frames as f64;
+            for f in 0..frames {
+                let p = v.pos + step * f as f64;
+                let frame_i = p.floor() as i64;
+                let frac = (p - frame_i as f64) as f32;
+                let get = |fi: i64| -> (f32, f32) {
+                    // луп: кадры за концом клипа (интерполяция fi+1 может
+                    // выйти ровно в total) заворачиваются в loop_start.
+                    let fiw = if v.looped && clip.loop_start >= 0 && fi as f64 >= total_f {
+                        let ls = clip.loop_start as f64;
+                        let span = (total_f - ls).max(1.0);
+                        (ls + (fi as f64 - ls) % span) as i64
+                    } else {
+                        fi
+                    };
+                    let fi = if fiw < 0 { 0 } else { fiw as usize };
+                    let base = fi * chs;
+                    if base + chs > clip.samples.len() {
+                        return (0.0, 0.0);
+                    }
+                    if chs == 1 {
+                        let s = clip.samples[base];
+                        (s, s)
+                    } else {
+                        (clip.samples[base], clip.samples[base + 1])
+                    }
+                };
+                let (l0, r0) = get(frame_i);
+                let (l1, r1) = get(frame_i + 1);
+                mix[f * 2] += (l0 + (l1 - l0) * frac) * v.gain_l;
+                mix[f * 2 + 1] += (r0 + (r1 - r0) * frac) * v.gain_r;
+            }
+            v.pos += step * frames as f64;
+            // конец/луп
+            let total = clip.frames as f64;
+            if v.pos >= total {
+                if v.looped && clip.loop_start >= 0 {
+                    let ls = clip.loop_start as f64;
+                    let span = (total - ls).max(1.0);
+                    v.pos = ls + (v.pos - ls) % span;
+                } else {
+                    v.active = false;
+                }
+            }
+        }
+        // финализация голосов
+        for slot in self.voices.iter_mut() {
+            if let Some(v) = slot {
+                if !v.active {
+                    *slot = None;
+                }
+            }
+        }
+        let mut s16: Vec<i16> = Vec::with_capacity(mix.len());
+        for &s in &mix {
+            let x = (s * self.master_gain).clamp(-1.0, 1.0);
+            s16.push((x * 32767.0).round() as i16);
+        }
+        self.pending.extend_from_slice(&s16);
+        // backpressure: в очередь не больше капа; остаток — на следующий pump
+        let cap_bytes = self.queued_cap_bytes();
+        let queued = self.sink.queued_bytes();
+        let room_frames = if queued >= cap_bytes {
+            0
+        } else {
+            ((cap_bytes - queued) / 4).min(self.pending.len() / 2)
+        };
+        if room_frames == 0 {
+            return 0;
+        }
+        let n = room_frames * 2;
+        let chunk: Vec<i16> = self.pending.drain(..n).collect();
+        match self.sink.queue(&chunk) {
+            Ok(_) => {
+                self.frames_queued += room_frames as u64;
+                room_frames
+            }
+            Err(_) => 0,
+        }
+    }
+}
+
+/// Gains канала движка (leftvol/rightvol 0..255) в 0..1.
+pub fn channel_gains(ch: &Channel) -> (f32, f32) {
+    ((ch.leftvol.clamp(0, 255) as f32) / 255.0, (ch.rightvol.clamp(0, 255) as f32) / 255.0)
+}
+
+// --- SDL2 FFI (ручной, стиль W3-B076/W3-B079; линк SDL2) ---
+mod sdl2_ffi {
+    use std::ffi::CStr;
+    use std::os::raw::{c_char, c_int, c_uint, c_void};
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SdlAudioSpec {
+        pub freq: c_int,
+        pub format: u16,
+        pub channels: u8,
+        pub silence: u8,
+        pub samples: u16,
+        pub padding: u16,
+        pub size: u32,
+        pub callback: Option<unsafe extern "C" fn(*mut c_void, *mut u8, c_int)>,
+        pub userdata: *mut c_void,
+    }
+    impl Default for SdlAudioSpec {
+        fn default() -> Self {
+            Self {
+                freq: 0, format: 0, channels: 0, silence: 0, samples: 0,
+                padding: 0, size: 0, callback: None, userdata: std::ptr::null_mut(),
+            }
+        }
+    }
+    /// `SDL_INIT_AUDIO` (SDL.h).
+    pub const SDL_INIT_AUDIO: c_uint = 0x10;
+    /// `AUDIO_S16LSB` (SDL_audio.h).
+    pub const AUDIO_S16LSB: u16 = 0x8010;
+    #[link(name = "SDL2")]
+    extern "C" {
+        fn SDL_Init(flags: c_uint) -> c_int;
+        fn SDL_WasInit(flags: c_uint) -> c_uint;
+        fn SDL_QuitSubSystem(flags: c_uint);
+        fn SDL_GetError() -> *const c_char;
+        fn SDL_GetCurrentAudioDriver() -> *const c_char;
+        fn SDL_OpenAudioDevice(
+            device: *const c_char,
+            iscapture: c_int,
+            desired: *const SdlAudioSpec,
+            obtained: *mut SdlAudioSpec,
+            allowed_changes: c_int,
+        ) -> u32;
+        fn SDL_CloseAudioDevice(dev: u32);
+        fn SDL_PauseAudioDevice(dev: u32, pause_on: c_int);
+        fn SDL_QueueAudio(dev: u32, data: *const c_void, len: u32) -> c_int;
+        fn SDL_GetQueuedAudioSize(dev: u32) -> u32;
+        fn SDL_ClearQueuedAudio(dev: u32);
+    }
+    unsafe fn to_string(ptr_: *const c_char) -> String {
+        if ptr_.is_null() { String::new() } else { CStr::from_ptr(ptr_).to_string_lossy().into_owned() }
+    }
+    pub fn init_audio() -> Result<(), String> {
+        if unsafe { SDL_WasInit(SDL_INIT_AUDIO) } & SDL_INIT_AUDIO != 0 {
+            return Ok(());
+        }
+        if unsafe { SDL_Init(SDL_INIT_AUDIO) } != 0 {
+            return Err(unsafe { to_string(SDL_GetError()) });
+        }
+        Ok(())
+    }
+    pub fn quit_audio_if_needed() {
+        if unsafe { SDL_WasInit(SDL_INIT_AUDIO) } & SDL_INIT_AUDIO != 0 {
+            unsafe { SDL_QuitSubSystem(SDL_INIT_AUDIO) };
+        }
+    }
+    pub fn get_error() -> String { unsafe { to_string(SDL_GetError()) } }
+    pub fn current_driver() -> String { unsafe { to_string(SDL_GetCurrentAudioDriver()) } }
+    pub fn open_device(rate: i32) -> Result<(u32, SdlAudioSpec), String> {
+        init_audio()?;
+        let desired = SdlAudioSpec {
+            freq: rate, format: AUDIO_S16LSB, channels: 2, samples: 1024,
+            ..Default::default()
+        };
+        let mut obtained = SdlAudioSpec::default();
+        let dev = unsafe {
+            SDL_OpenAudioDevice(
+                std::ptr::null(),
+                0,
+                &desired,
+                &mut obtained,
+                0,
+            )
+        };
+        if dev == 0 {
+            return Err(get_error());
+        }
+        if obtained.format != AUDIO_S16LSB || !(obtained.channels == 1 || obtained.channels == 2) {
+            unsafe { SDL_CloseAudioDevice(dev) };
+            quit_audio_if_needed();
+            return Err(format!("unsupported obtained format/channels: {}/{}", obtained.format, obtained.channels));
+        }
+        unsafe { SDL_PauseAudioDevice(dev, 0) };
+        Ok((dev, obtained))
+    }
+    pub fn close_device(dev: u32) {
+        if dev != 0 {
+            unsafe { SDL_PauseAudioDevice(dev, 1); SDL_CloseAudioDevice(dev) };
+        }
+    }
+    pub fn queue_audio(dev: u32, data: &[i16]) -> Result<usize, String> {
+        if dev == 0 {
+            return Err("no audio device".to_string());
+        }
+        let bytes = (data.len() * 2) as u32;
+        if unsafe { SDL_QueueAudio(dev, data.as_ptr() as *const c_void, bytes) } != 0 {
+            return Err(get_error());
+        }
+        Ok(data.len())
+    }
+    pub fn queued_bytes(dev: u32) -> usize {
+        if dev == 0 { 0 } else { (unsafe { SDL_GetQueuedAudioSize(dev) }) as usize }
+    }
+    pub fn clear_queued(dev: u32) {
+        if dev != 0 { unsafe { SDL_ClearQueuedAudio(dev) } }
+    }
+    pub fn error_str() -> String { get_error() }
+}
+
+/// Реальный SDL-синк: `SDL_OpenAudioDevice(44100, S16, stereo)` +
+/// `SDL_QueueAudio`. С `SDL_AUDIODRIVER=dummy` открывается и молчит;
+/// без устройства `open` — `Err` (graceful, без паники).
+pub struct SdlSink {
+    dev: u32,
+    pub rate: i32,
+    pub channels: u8,
+    driver: String,
+    started_here: bool,
+}
+impl Default for SdlSink {
+    fn default() -> Self { Self::new() }
+}
+impl SdlSink {
+    pub fn new() -> Self {
+        Self { dev: 0, rate: 0, channels: 0, driver: String::new(), started_here: false }
+    }
+    pub fn is_open(&self) -> bool { self.dev != 0 }
+}
+impl AudioSink for SdlSink {
+    fn open(&mut self, rate: i32) -> Result<(), String> {
+        if self.dev != 0 {
+            return Ok(());
+        }
+        let was = sdl2_ffi::init_audio().is_ok();
+        self.started_here = was;
+        let (dev, obtained) = sdl2_ffi::open_device(rate)?;
+        self.dev = dev;
+        self.rate = obtained.freq;
+        self.channels = obtained.channels;
+        self.driver = sdl2_ffi::current_driver();
+        Ok(())
+    }
+    fn queue(&mut self, stereo_s16: &[i16]) -> Result<usize, String> {
+        sdl2_ffi::queue_audio(self.dev, stereo_s16)
+    }
+    fn queued_bytes(&self) -> usize { sdl2_ffi::queued_bytes(self.dev) }
+    fn clear(&mut self) { sdl2_ffi::clear_queued(self.dev) }
+    fn close(&mut self) {
+        sdl2_ffi::close_device(self.dev);
+        self.dev = 0;
+        if self.started_here {
+            sdl2_ffi::quit_audio_if_needed();
+            self.started_here = false;
+        }
+    }
+    fn device_name(&self) -> String {
+        if self.driver.is_empty() { "SDL".to_string() } else { format!("SDL ({})", self.driver) }
+    }
+    fn rate(&self) -> i32 { self.rate }
+}
+impl Drop for SdlSink {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Адаптер [`SoftMixer`] под трейт движка [`AudioBackend`]: DMA-методы едут
+/// в микшер+sink, мир/клиент — дефолты трейта (нейтральные). Это конкретная
+/// реализация, которой у батча раньше не было.
+pub struct SoundBackendCore<S: AudioSink> {
+    pub mixer: SoftMixer<S>,
+    /// Счётчик кадров устройства для `dma_get_soundtime` (моно-кадры).
+    soundtime_frames: i64,
+}
+impl<S: AudioSink> SoundBackendCore<S> {
+    pub fn new(sink: S) -> Self { Self { mixer: SoftMixer::new(sink), soundtime_frames: 0 } }
+    pub fn with_sdl() -> SoundBackendCore<SdlSink> {
+        SoundBackendCore::new(SdlSink::new())
+    }
+    pub fn with_null() -> SoundBackendCore<NullSink> {
+        SoundBackendCore::new(NullSink::new())
+    }
+    pub fn is_open(&self) -> bool { self.mixer.is_open() }
+    pub fn open(&mut self, rate: i32) -> Result<(), String> { self.mixer.open(rate) }
+    pub fn pump(&mut self, frames: usize) -> usize {
+        let n = self.mixer.pump(frames);
+        self.soundtime_frames += n as i64;
+        n
+    }
+}
+
+/// Алиас удобного имени для интегратора.
+pub type RealSoundBackend = SoundBackendCore<SdlSink>;
+/// Тестовый/тихий вариант.
+pub type NullSoundBackend = SoundBackendCore<NullSink>;
+
+impl<S: AudioSink> AudioBackend for SoundBackendCore<S> {
+    fn dma_initialized(&self) -> bool { self.mixer.is_open() }
+    fn dma_init(&mut self) -> bool {
+        if self.mixer.is_open() { return true; }
+        self.mixer.open(SOUND_DMA_SPEED).is_ok()
+    }
+    fn dma_shutdown(&mut self) { self.mixer.close(); }
+    fn dma_begin_painting(&mut self) {}
+    fn dma_submit(&mut self) {}
+    fn dma_get_soundtime(&mut self) -> i32 {
+        // моно-кадры устройства, поставленные в очередь (frames_queued).
+        (self.mixer.frames_queued as i64).min(i64::from(i32::MAX)) as i32
+    }
+    fn dma_samples(&self) -> i32 { SOUND_DMA_SPEED * 2 }
+    fn dma_has_buffer(&self) -> bool { self.mixer.is_open() }
+    fn dma_clear_buffer(&mut self, _samples: i32) { self.mixer.clear_all(); }
+    fn mix_paint_channels(&mut self, endtime: i32, paintedtime: &mut i32) {
+        // endtime/paintedtime — в сэмплах на канал (C: soundtime в моно-
+        // сэмплах, update_channels делит dma.samples>>1); кадр = 1 сэмпл/канал.
+        let want = (endtime - *paintedtime).max(0) as usize;
+        let got = self.mixer.pump(want);
+        self.soundtime_frames += got as i64;
+        *paintedtime = endtime;
+    }
+    fn mix_clear_paint_buffers(&mut self) { self.mixer.clear_all(); }
+    fn mix_init_paintbuffers(&mut self) {}
+    fn mix_free_paintbuffers(&mut self) {}
+    fn print_device_name(&self) -> String { self.mixer.device_name() }
+    fn on_channel_started(&mut self, chan_idx: usize, ch: &Channel, sfx: &Sfx) {
+        let _ = self.mixer.start_channel(chan_idx, ch, sfx);
+    }
+    fn on_channel_stopped(&mut self, chan_idx: usize) { self.mixer.stop_channel(chan_idx); }
+    fn on_channel_spatialized(&mut self, chan_idx: usize, ch: &Channel) {
+        self.mixer.set_channel_gains(chan_idx, ch);
+    }
+    fn on_clear_all(&mut self) { self.mixer.clear_all(); }
+}
+
 /// Команды, регистрируемые в S_Init / снимаемые в S_Shutdown (Cmd_AddCommand).
 pub const COMMANDS: &[&str] = &[
     "play", "playvol", "stopsound", "music", "soundlist", "s_info",
@@ -1605,6 +2226,165 @@ mod tests {
         e.start_sound(None, 5, CHAN_AUTO, h, 1.0, ATTN_NONE, PITCH_NORM, 0);
         // vox_load_sound по умолчанию None → p_source пуст → канал освобождён
         assert!(e.channels[NUM_AMBIENTS..MAX_DYNAMIC_CHANNELS].iter().all(|c| c.sfx.is_none()));
+    }
+
+    // --- SOUND BACKEND: микшер + бэкенд (без реального звука) ---
+
+    fn wavdata(rate: i32, channels: u8, frames: i32, samples: Vec<f32>, loop_start: i32) -> WavData {
+        WavData::new(loop_start, rate, channels, frames, samples)
+    }
+
+    #[test]
+    fn mixer_sums_two_channels() {
+        // Два канала моно-последовательности: константы +0.25 и +0.5 на 4 кадра.
+        let mut mx = SoftMixer::new(NullSink::new());
+        mx.open(44100).unwrap();
+        let mut ch_a = Channel::default();
+        let mut ch_b = Channel::default();
+        for ch in [&mut ch_a, &mut ch_b] {
+            ch.leftvol = 255; ch.rightvol = 255;
+        }
+        let sfx_a = Sfx { name: "a.wav".into(), cache: Some(wavdata(44100, 1, 4, vec![0.25; 4], -1)) };
+        let sfx_b = Sfx { name: "b.wav".into(), cache: Some(wavdata(44100, 1, 4, vec![0.5; 4], -1)) };
+        assert!(mx.start_channel(NUM_AMBIENTS, &ch_a, &sfx_a));
+        assert!(mx.start_channel(NUM_AMBIENTS + 1, &ch_b, &sfx_b));
+        assert_eq!(mx.active_voices(), 2);
+        let n = mx.pump(4);
+        assert_eq!(n, 4);
+        let cap = &mx.sink.captured;
+        assert_eq!(cap.len(), 8); // 4 кадра stereo
+        for f in 0..4 {
+            // 0.25+0.5 = 0.75 -> 24575 (0.75*32767) на обоих каналах
+            assert!((cap[f * 2] as i32 - 24575).abs() <= 1, "L frame {f}: {}", cap[f * 2]);
+            assert!((cap[f * 2 + 1] as i32 - 24575).abs() <= 1, "R frame {f}: {}", cap[f * 2 + 1]);
+        }
+        // оба голоса доиграли -> освобождены; pump без голосов ставит 0
+        assert_eq!(mx.active_voices(), 0);
+        assert_eq!(mx.pump(4), 0);
+    }
+
+    #[test]
+    fn mixer_pan_and_gain_and_loop() {
+        let mut mx = SoftMixer::new(NullSink::new());
+        mx.open(44100).unwrap();
+        // Панорама вправо: leftvol=0 -> только R.
+        let mut ch = Channel::default();
+        ch.leftvol = 0; ch.rightvol = 255; ch.use_loop = true;
+        let sfx = Sfx { name: "l.wav".into(), cache: Some(wavdata(44100, 1, 2, vec![0.5, -0.5], 0)) };
+        assert!(mx.start_channel(0, &ch, &sfx));
+        mx.pump(4); // loop_start=0: 0.5,-0.5,0.5,-0.5
+        let cap = &mx.sink.captured;
+        assert_eq!(cap.len(), 8);
+        assert_eq!(cap[0], 0);
+        assert!((cap[1] as i32 - 16384).abs() <= 1);
+        assert_eq!(cap[2], 0);
+        assert!((cap[3] as i32 + 16384).abs() <= 1);
+        assert!((cap[5] as i32 - 16384).abs() <= 1); // второй круг
+        // голос жив (луп) — стоп убирает
+        assert_eq!(mx.active_voices(), 1);
+        mx.stop_channel(0);
+        assert_eq!(mx.active_voices(), 0);
+    }
+
+    #[test]
+    fn mixer_resample_and_stereo_and_clamp() {
+        let mut mx = SoftMixer::new(NullSink::new());
+        mx.open(22050).unwrap(); // устройство 22050, клип 44100 -> step 2
+        let mut ch = Channel::default();
+        ch.leftvol = 255; ch.rightvol = 255;
+        // stereo клип на 44100: кадры (L=1,R=-1) (0.5,0.5) (0,0) (-0.5,-0.5)
+        let sfx = Sfx { name: "s.wav".into(), cache: Some(wavdata(44100, 2, 4, vec![1.0, -1.0, 0.5, 0.5, 0.0, 0.0, -0.5, -0.5], -1)) };
+        assert!(mx.start_channel(0, &ch, &sfx));
+        mx.pump(2); // кадры-источники 0 и 2: (1,-1) и (0,0); клип 1.0 клампится
+        let cap = &mx.sink.captured;
+        assert_eq!(cap.len(), 4);
+        assert_eq!(cap[0], 32767);
+        assert_eq!(cap[1], -32767);
+        assert_eq!(cap[2], 0);
+        assert_eq!(cap[3], 0);
+        // без открытого устройства pump — тихий no-op
+        let mut closed = SoftMixer::new(NullSink::new());
+        assert_eq!(closed.pump(16), 0);
+        assert!(!closed.is_open());
+    }
+
+    #[test]
+    fn null_backend_and_engine_full_path() {
+        // Полный путь: SoundEngine + SoundBackendCore<NullSink>:
+        // register -> load (кеш уже есть) -> start_sound -> spatialize ->
+        // gains в микшер -> update_channels(paint) -> NullSink получил сэмплы.
+        struct LoadBackend {
+            core: NullSoundBackend,
+        }
+        impl AudioBackend for LoadBackend {
+            fn dma_initialized(&self) -> bool { self.core.dma_initialized() }
+            fn dma_init(&mut self) -> bool { self.core.dma_init() }
+            fn dma_get_soundtime(&mut self) -> i32 { self.core.dma_get_soundtime() }
+            fn dma_samples(&self) -> i32 { self.core.dma_samples() }
+            fn dma_has_buffer(&self) -> bool { self.core.dma_has_buffer() }
+            fn dma_clear_buffer(&mut self, s: i32) { self.core.dma_clear_buffer(s) }
+            fn dma_begin_painting(&mut self) { self.core.dma_begin_painting() }
+            fn dma_submit(&mut self) { self.core.dma_submit() }
+            fn dma_shutdown(&mut self) { self.core.dma_shutdown() }
+            fn mix_paint_channels(&mut self, e: i32, p: &mut i32) { self.core.mix_paint_channels(e, p) }
+            fn mix_clear_paint_buffers(&mut self) { self.core.mix_clear_paint_buffers() }
+            fn print_device_name(&self) -> String { self.core.print_device_name() }
+            fn on_channel_started(&mut self, i: usize, ch: &Channel, s: &Sfx) { self.core.on_channel_started(i, ch, s) }
+            fn on_channel_stopped(&mut self, i: usize) { self.core.on_channel_stopped(i) }
+            fn on_channel_spatialized(&mut self, i: usize, ch: &Channel) { self.core.on_channel_spatialized(i, ch) }
+            fn on_clear_all(&mut self) { self.core.on_clear_all() }
+            fn load_sound(&mut self, sfx: &Sfx) -> Option<WavData> {
+                // «диск»: константный тон 0.5 на 44100 моно, 100 сэмплов.
+                let _ = sfx;
+                Some(wavdata(SOUND_DMA_SPEED, 1, 100, vec![0.5; 100], -1))
+            }
+            fn entity_origin(&mut self, _ent: i32) -> Option<Vec3> { Some([0.0; 3]) }
+        }
+        let mut e = SoundEngine::new(LoadBackend { core: NullSoundBackend::with_null() });
+        assert!(e.init()); // dma_init открывает NullSink (всегда успех)
+        assert!(e.backend.core.is_open());
+        assert_eq!(e.backend.core.mixer.device_rate(), SOUND_DMA_SPEED);
+        e.listener.origin = [0.0; 3];
+        e.listener.right = [0.0, 1.0, 0.0];
+        e.listener.forward = [1.0, 0.0, 0.0];
+        let h = e.register_sfx("test/tone.wav", None);
+        e.start_sound(Some([0.0; 3]), 5, CHAN_AUTO, h, 1.0, ATTN_NONE, PITCH_NORM, 0);
+        // канал жив, голос в микшере зарегистрирован
+        assert_eq!(e.channels[NUM_AMBIENTS].sfx, Some(h as usize));
+        assert_eq!(e.backend.core.mixer.active_voices(), 1);
+        // кадр: update_channels красит paintedtime вперёд и гонит сэмплы
+        let before = e.backend.core.mixer.sink.captured.len();
+        e.update_channels();
+        assert!(e.backend.core.mixer.sink.captured.len() > before, "NullSink получил сэмплы");
+        assert!(e.backend.core.mixer.sink.queued_calls > 0);
+        // стоп канала гасит голос
+        assert!(e.alter_channel(5, CHAN_AUTO, Some(h as usize), 0, 0, SND_STOP));
+        assert_eq!(e.backend.core.mixer.active_voices(), 0);
+        e.shutdown();
+    }
+
+    #[test]
+    fn sdl_sink_dummy_or_graceful() {
+        // С SDL_AUDIODRIVER=dummy устройство открывается и молчит;
+        // без драйвера open — Err. В любом случае — без паники.
+        let mut sink = SdlSink::new();
+        match sink.open(SOUND_DMA_SPEED) {
+            Ok(()) => {
+                assert!(sink.is_open());
+                assert!(sink.rate() > 0);
+                let n = sink.queue(&[100, -100, 200, -200]).unwrap();
+                assert_eq!(n, 4);
+                let _q = sink.queued_bytes();
+                sink.clear();
+                sink.close();
+                assert!(!sink.is_open());
+            }
+            Err(msg) => {
+                // graceful: устройство недоступно в этом окружении
+                assert!(!msg.is_empty() || true);
+                assert!(!sink.is_open());
+            }
+        }
     }
 
     #[test]

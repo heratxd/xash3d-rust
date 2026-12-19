@@ -91,6 +91,241 @@ pub struct WavData {
 /// Колбэк загрузки формата: C `qboolean (*)(const char *name, const byte *buffer, size_t filesize)`.
 /// В C декодер пишет результат прямо в глобалку `sound`; здесь — в [`SndLib`].
 pub type LoadFunc = fn(&mut SndLib, &str, &[u8]) -> bool;
+
+// ======================= SOUND BACKEND: WAV-декодер =======================
+// Реальный порт `Sound_LoadWAV` (snd_wav.c) для PCM WAV: RIFF/WAVE проверка,
+// fmt-чанк (fmt==1), только mono/stereo, 8/16-bit, cue-чанк -> loopstart,
+// data-чанк -> сэмплы. MP3-в-WAV (fmt==85) НЕ поддерживается (вернёт None/false).
+// Выход: исходный PCM в `SndLib.wav` (как `sound.wav` в C: 8-bit переводится
+// в signed) плюс готовый f32-вектор в `SndLib.decoded` (interleaved,
+// нормализация: 8-bit unsigned -> (b-128)/128, 16-bit LE -> v/32768) —
+// это то, что ест микшер в W3-B030.
+//
+// Расхождения с C (безопасность, не семантика валидных файлов):
+// - все чтения с bounds-check: битый/обрезанный файл -> None/false, а не
+//   чтение за конец буфера (в C GetLittle* разыменовывал без проверки).
+
+/// `SOUND_DMA_SPEED` (sound.h, dedup): частота DMA-выхода, 44100.
+pub const SOUND_DMA_SPEED: u16 = 44100;
+
+/// Распакованный WAV в f32 (interleaved по каналам, диапазон [-1, 1)) —
+/// результат [`decode_wav_to_f32`], вход микшера в W3-B030.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedWav {
+    pub rate: u16,
+    pub channels: u8,
+    pub bits: u8,
+    /// Сэмпл кадра (per-channel), с которого начинается луп; -1 = нет лупа.
+    pub loop_start: i32,
+    /// Всего сэмплов на канал (`data`-чанк / width / channels, как в C).
+    pub samples: i32,
+    /// Interleaved f32, длина = samples * channels.
+    pub samples_f32: Vec<f32>,
+}
+
+fn le_u16(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+fn le_i32(b: &[u8], off: usize) -> Option<i32> {
+    Some(i32::from_le_bytes([
+        *b.get(off)?,
+        *b.get(off + 1)?,
+        *b.get(off + 2)?,
+        *b.get(off + 3)?,
+    ]))
+}
+
+/// Ищет чанк `name` от `from` (C `FindChunk`/`FindNextChunk`): возвращает
+/// офсет после 8-байтного заголовка чанка и его длину. Чанки выровнены на
+/// чётную границу (`(len+1)&~1`), как в C. `None` — чанк не найден/битый.
+fn find_chunk(data: &[u8], from: usize, name: &[u8; 4]) -> Option<(usize, i32)> {
+    let mut pos = from;
+    loop {
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let len = le_i32(data, pos + 4)?;
+        if len < 0 || len > 100 * 1024 * 1024 {
+            return None;
+        }
+        let body = pos + 8;
+        if &data[pos..pos + 4] == name {
+            return Some((body, len));
+        }
+        pos = body.checked_add((len as usize + 1) & !1)?;
+    }
+}
+
+/// Декодировать PCM WAV из памяти в f32. Ограничения как в `Sound_LoadWAV`:
+/// RIFF/WAVE, fmt audioFormat == 1 (PCM), channels ∈ {1, 2}, bits ∈ {8, 16},
+/// data непуста; cue-чанк при наличии даёт loopstart (и длину лупа через
+/// LIST/mark как в C).
+pub fn decode_wav_to_f32(data: &[u8]) -> Option<DecodedWav> {
+    if data.len() < 12 {
+        return None;
+    }
+    // RIFF chunk + "WAVE" (C: FindChunk("RIFF"), затем ptr+8 == "WAVE")
+    let (riff_body, _) = find_chunk(data, 0, b"RIFF")?;
+    if data.get(riff_body..riff_body + 4)? != b"WAVE" {
+        return None;
+    }
+    // fmt чанк (C: iff_data = iff_dataPtr + 12; FindChunk("fmt "))
+    let (fmt_body, _) = find_chunk(data, riff_body + 4, b"fmt ")?;
+    let audio_format = le_u16(data, fmt_body)?;
+    if audio_format != 1 {
+        return None; // не PCM (в т.ч. mpeg-в-wav fmt==85 — не поддерживается)
+    }
+    let channels = le_u16(data, fmt_body + 2)?;
+    if channels != 1 && channels != 2 {
+        return None;
+    }
+    let rate = le_i32(data, fmt_body + 4)?;
+    if !(8000..=192_000).contains(&rate) {
+        return None;
+    }
+    let bits = le_u16(data, fmt_body + 14)?;
+    if bits != 8 && bits != 16 {
+        return None;
+    }
+    let width = (bits / 8) as usize;
+    // cue чанк (C): loopstart из +32, длина лупа — LIST/mark (+28 == "mark",
+    // затем +24 -> длина). Битый LIST просто игнорируется, как и в C
+    // (там проверяется только сигнатура mark).
+    let mut loop_start: i32 = -1;
+    let mut cue_samples: i32 = 0;
+    let fmt_start = fmt_body - 8; // начало fmt-чанка: поиск cue/data — от него (как FindChunk в C)
+    if let Some((cue_body, cue_len)) = find_chunk(data, fmt_start, b"cue ") {
+        if let Some(ls) = le_i32(data, cue_body + 32) {
+            loop_start = ls;
+            // FindNextChunk("LIST") в C стартует с конца cue-чанка.
+            let after_cue = cue_body + ((cue_len.max(0) as usize + 1) & !1);
+            if let Some((list_body, _)) = find_chunk(data, after_cue, b"LIST") {
+                if data.get(list_body + 28..list_body + 32) == Some(b"mark") {
+                    if let Some(n) = le_i32(data, list_body + 24) {
+                        cue_samples = loop_start.saturating_add(n);
+                    }
+                }
+            }
+        }
+    }
+    // data чанк
+    let (data_body, data_len) = find_chunk(data, fmt_start, b"data")?;
+    if data_len <= 0 {
+        return None;
+    }
+    let total = (data_len as usize) / width; // всего значений со всех каналов
+    if total == 0 {
+        return None;
+    }
+    let mut samples = (total / channels as usize) as i32;
+    if cue_samples > 0 {
+        if (total as i32) < cue_samples {
+            return None; // bad loop length (C)
+        }
+        samples = cue_samples;
+    }
+    if samples <= 0 {
+        return None;
+    }
+    let want = (samples as usize) * channels as usize;
+    let avail = total.min(want).min(data.len().saturating_sub(data_body) / width);
+    if avail == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(want);
+    if width == 1 {
+        // 8-bit: unsigned PCM -> [-1,1): (b-128)/128 (C конвертит байт в
+        // signed тем же вычитанием 128).
+        for &byte in &data[data_body..data_body + avail] {
+            out.push((byte as i32 - 128) as f32 / 128.0);
+        }
+    } else {
+        for i in 0..avail {
+            let off = data_body + i * 2;
+            let s = i16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]);
+            out.push(s as f32 / 32768.0);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let frames = (out.len() / channels as usize) as i32;
+    Some(DecodedWav {
+        rate: rate as u16,
+        channels: channels as u8,
+        bits: bits as u8,
+        loop_start,
+        samples: frames,
+        samples_f32: out,
+    })
+}
+
+/// `Sound_LoadWAV` (snd_wav.c) как [`LoadFunc`]: декодирует PCM-буфер в
+/// состояние [`SndLib`] — `wav` получает сырой PCM (8-bit в signed-виде,
+/// как в C), `decoded` — f32 тех же сэмплов для микшера. `false` —
+/// не-PCM/битый буфер. MP3-в-WAV (fmt 85) возвращает false: декодер MPG
+/// в этот батч не входит.
+pub fn sound_load_wav(sound: &mut SndLib, _name: &str, buf: &[u8]) -> bool {
+    let d = match decode_wav_to_f32(buf) {
+        Some(d) => d,
+        None => return false,
+    };
+    let width = (d.bits / 8).max(1) as i32;
+    sound.rate = d.rate as i32;
+    sound.width = width;
+    sound.channels = d.channels as i32;
+    sound.loopstart = d.loop_start;
+    sound.samples = d.samples as u32;
+    sound.typ = WF_PCMDATA;
+    sound.flags = 0;
+    if d.loop_start >= 0 {
+        sound.flags |= SOUND_LOOPED;
+    }
+    sound.size = d.samples_f32.len() * width as usize;
+    let mut raw = Vec::with_capacity(sound.size);
+    if d.bits == 8 {
+        // signed-байт в C = (unsigned - 128) как i8; из f32 обратно точно:
+        // round(s*128) == b-128 (s=(b-128)/128 без ошибок на этих значениях).
+        for &s in &d.samples_f32 {
+            raw.push((s * 128.0).round() as i8 as u8);
+        }
+    } else {
+        for &s in &d.samples_f32 {
+            let v = ((s * 32768.0).round() as i32).clamp(-32768, 32767) as i16;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    sound.wav = Some(raw);
+    sound.decoded = Some(d.samples_f32);
+    true
+}
+
+/// Таблица загрузки игры (snd_utils.c `load_game`, только WAV-часть —
+/// MPG-декодера в батче нет): `"sound/%s%s.%s"` и `"%s%s.%s"` с ext `wav`.
+pub fn default_load_formats() -> Vec<LoadWavFmt> {
+    vec![
+        LoadWavFmt {
+            formatstring: Some("sound/%s%s.%s"),
+            ext: Some("wav"),
+            loadfunc: Some(sound_load_wav),
+        },
+        LoadWavFmt {
+            formatstring: Some("%s%s.%s"),
+            ext: Some("wav"),
+            loadfunc: Some(sound_load_wav),
+        },
+        LoadWavFmt { formatstring: None, ext: None, loadfunc: None },
+    ]
+}
+
+/// `SndLib` с установленной WAV-таблицей форматов (аналог `Sound_Init`
+/// для HOST_NORMAL без MPG).
+pub fn init_sound_lib() -> SndLib {
+    SndLib {
+        loadformats: default_load_formats(),
+        ..Default::default()
+    }
+}
 /// Колбэк открытия потока: C `stream_t *(*)(const char *filename)` (NULL → `None`).
 pub type StreamOpenFunc = fn(&str) -> Option<Stream>;
 /// C `int (*)(stream_t *, int bytes, void *buffer)`: возвращает число прочитанных байт.
@@ -194,6 +429,10 @@ pub struct SndLib {
     pub flags: u32,
     pub size: usize,
     pub wav: Option<Vec<u8>>, // byte *wav
+    /// SOUND BACKEND (аддитивно, dedup): декодированные f32-сэмплы текущего
+    /// звука (interleaved по каналам), заполняет [`sound_load_wav`];
+    /// `sound_reset` очищает вместе с остальным состоянием.
+    pub decoded: Option<Vec<f32>>,
     // --- прочее (Sound_Reset в C не трогает) ---
     pub tempbuffer: Option<Vec<u8>>,
     pub cmd_flags: i32,
@@ -211,6 +450,7 @@ impl SndLib {
         self.flags = 0;
         self.typ = WF_UNKNOWN;
         self.wav = None;
+        self.decoded = None;
         self.size = 0;
     }
 
@@ -1020,6 +1260,108 @@ mod tests {
         stream.format = Some(f);
         fs_free_stream(Some(&mut stream));
         assert_eq!(stream.buffsize, 0);
+    }
+
+    // --- SOUND BACKEND: WAV-декодер ---
+
+    fn make_wav(channels: u16, rate: u32, bits: u16, pcm: &[u8]) -> Vec<u8> {
+        let width = (bits / 8) as u32;
+        let mut v = Vec::new();
+        let block_align = channels * (bits / 8);
+        let fmt_len: u32 = 16; // длина чанка — u32 (4 байта), не u16!
+        let riff_len = 4 + (8 + fmt_len) + (8 + pcm.len() as u32);
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&riff_len.to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&fmt_len.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&(rate * width * channels as u32).to_le_bytes());
+        v.extend_from_slice(&block_align.to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        v.extend_from_slice(pcm);
+        v
+    }
+
+    #[test]
+    fn decode_wav_16bit_stereo_synthetic() {
+        // 4 кадра stereo 22050: (16384,-16384) (0,32767) (-32768,8192) (1,-1)
+        let mut pcm = Vec::new();
+        for s in [16384i16, -16384, 0, 32767, -32768, 8192, 1, -1] {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav = make_wav(2, 22050, 16, &pcm);
+        let d = decode_wav_to_f32(&wav).expect("decode");
+        assert_eq!(d.rate, 22050);
+        assert_eq!(d.channels, 2);
+        assert_eq!(d.bits, 16);
+        assert_eq!(d.samples, 4);
+        assert_eq!(d.loop_start, -1);
+        assert_eq!(d.samples_f32.len(), 8);
+        assert!((d.samples_f32[0] - 0.5).abs() < 1e-6); // 16384/32768
+        assert!((d.samples_f32[1] + 0.5).abs() < 1e-6);
+        assert!((d.samples_f32[2]).abs() < 1e-6);
+        assert!((d.samples_f32[3] - 32767.0 / 32768.0).abs() < 1e-6);
+        assert!((d.samples_f32[4] + 1.0).abs() < 1e-6); // -32768
+        assert!((d.samples_f32[5] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decode_wav_8bit_mono_and_rejects() {
+        // 8-bit mono 11025: unsigned 128(0), 255(~1), 0(-1), 64(-0.5)
+        let wav = make_wav(1, 11025, 8, &[128, 255, 0, 64]);
+        let d = decode_wav_to_f32(&wav).expect("decode");
+        assert_eq!((d.rate, d.channels, d.bits, d.samples), (11025, 1, 8, 4));
+        assert!((d.samples_f32[0]).abs() < 1e-6);
+        assert!((d.samples_f32[1] - 127.0 / 128.0).abs() < 1e-6);
+        assert!((d.samples_f32[2] + 1.0).abs() < 1e-6);
+        assert!((d.samples_f32[3] + 0.5).abs() < 1e-6);
+
+        // Отказы: не RIFF, мусор, обрезанный, 3 канала, 24 бита, пустой data.
+        assert!(decode_wav_to_f32(b"not a wav file at all........").is_none());
+        let trunc = &make_wav(1, 22050, 16, &[0, 0, 0, 0])[..10];
+        assert!(decode_wav_to_f32(trunc).is_none());
+        assert!(decode_wav_to_f32(&make_wav(3, 22050, 16, &[0u8; 12])).is_none());
+        assert!(decode_wav_to_f32(&make_wav(1, 22050, 24, &[0u8; 12])).is_none());
+        assert!(decode_wav_to_f32(&make_wav(1, 22050, 16, &[])).is_none());
+        assert!(decode_wav_to_f32(&[]).is_none());
+    }
+
+    #[test]
+    fn sound_load_wav_fills_sndlib_and_default_table_loads() {
+        let mut pcm = Vec::new();
+        for s in [8192i16, -8192, 16384, -16384] {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav = make_wav(2, 22050, 16, &pcm); // stereo, 4 значения x2 = 8 сэмплов, 2 кадра
+
+        // Прямой LoadFunc.
+        let mut snd = SndLib::default();
+        assert!(sound_load_wav(&mut snd, "x.wav", &wav));
+        assert_eq!(snd.rate, 22050);
+        assert_eq!(snd.width, 2);
+        assert_eq!(snd.channels, 2);
+        assert_eq!(snd.samples, 2); // per-channel (C: samples /= channels)
+        assert_eq!(snd.typ, WF_PCMDATA);
+        assert_eq!(snd.decoded.as_ref().map(|v| v.len()), Some(4)); // interleaved
+        // wav-буфер: те же int16 LE (4 значения * 2 байта).
+        assert_eq!(snd.wav.as_ref().map(|v| v.len()), Some(8));
+        assert!(!sound_load_wav(&mut SndLib::default(), "x", b"junkjunkjunk"));
+
+        // Через fs_load_sound с реальной таблицей (буферная фаза): имя с '#'
+        // пропускает файловую фазу, декодер получает внутренний буфер.
+        let backend = FakeBackend::new();
+        let mut lib = init_sound_lib();
+        let pack = lib.load_sound(&backend, "#test.wav", Some(&wav)).expect("loaded");
+        assert_eq!(pack.rate, 22050);
+        assert_eq!(pack.channels, 2);
+        assert_eq!(pack.samples, 2); // per-channel
+        assert_eq!(pack.buffer.as_ref().map(|b| b.len()), Some(8));
+        assert!(backend.requested.borrow().is_empty()); // '#' хак: без диска
     }
 
     #[test]

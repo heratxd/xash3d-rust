@@ -1,5 +1,40 @@
 # W3-B047 — snd_main.c → Rust (PASS 1, файлы только; cargo test — оркестратор)
 
+## SOUND BACKEND
+
+Аудит против C (`common/soundlib/snd_main.c`, `snd_wav.c`, `snd_utils.c`,
+`client/s_load.c`): диспетчер snd_main во PASS 1 был реальным, но
+декодеров не было вообще — таблицы форматов пустые, `FS_LoadSound` всегда
+уходил в "soundlib offline". WAV парсинга (RIFF/fmt/cue/data) не было,
+f32-представления — тоже.
+
+Реализовано (аддитивно, существующий API не изменён):
+
+- `decode_wav_to_f32(&[u8]) -> Option<DecodedWav>` — порт `Sound_LoadWAV`
+  для PCM: RIFF/WAVE, fmt==1, channels ∈ {1,2}, bits ∈ {8,16}, cue-чанк →
+  `loop_start` (+длина лупа через LIST/mark как в C), data →
+  interleaved f32 (`(b-128)/128` для 8-bit, `v/32768` для 16-bit LE).
+  Все чтения bounds-checked: битый/обрезанный буфер → `None` (в C
+  разыменовывалось без проверки). MP3-в-WAV (fmt 85) — `None`.
+- `sound_load_wav` — `LoadFunc` для таблиц: пишет состояние в `SndLib`
+  (`wav` — сырой PCM слепок как в C, 8-bit сконвертированный в signed;
+  `decoded` — f32 для микшера). `SndLib` получил аддитивное поле `decoded`.
+- `default_load_formats()` / `init_sound_lib()` — таблица `load_game`
+  из snd_utils.c (только WAV-записи `"sound/%s%s.%s"`/`"%s%s.%s"`; MPG
+  декодера в батче нет) — аналог `Sound_Init` для HOST_NORMAL без MPG.
+
+Как интегратору звать: `let mut lib = init_sound_lib();` →
+`lib.load_sound(&backend, "foo.wav", None)` → `pack.buffer` (PCM) +
+`lib.decoded` (f32, читать сразу после load — следующий load его сотрёт)
++ `pack.rate/channels/samples/loop_start`; f32 уходит в микшер батча
+W3-B030 (`WavData.samples`).
+
+Тесты: `CARGO_TARGET_DIR=/tmp/opencode/rt-b047snd cargo test` —
+**23 passed; 0 failed**. Новые: synthetic WAV 16-bit stereo/22050 и
+8-bit mono/11025 (samples/rate/значения), отказы (не RIFF, обрезок,
+3 канала, 24 бита, пустой data), `sound_load_wav` + загрузка через
+`fs_load_sound` с реальной таблицей.
+
 Источник: `xash3d/engine/common/soundlib/snd_main.c` (286 строк, 10 функций).
 Крейт: `w3_b047`, edition 2021, zero deps, `src/lib.rs` (20 тестов).
 

@@ -1,5 +1,54 @@
 # W3-B030
 
+## SOUND BACKEND
+
+Аудит против C (`engine/client/s_main.c`, `s_load.c`, `platform/sdl/snd_sdl.c`):
+логика каналов/spatialization/gain во PASS 1 уже была реальной, но звука
+не было: трейт `AudioBackend` состоял из дефолтных no-op (DMA-фичи отдавали
+0/false, `mix_paint_channels` просто продвигал paintedtime), WAV-данных в
+`WavData` не было вообще, конкретного бэкенда и вывода на устройство — нет.
+
+Реализовано (аддитивно, API движка не ломается):
+
+- `SoftMixer<S: AudioSink>` — pull-микшер: голоса каналов, линейный
+  ресемпл источник→устройство, панорама/gain из `Channel.leftvol/rightvol`,
+  лупы по `loop_start` (включая wrap при интерполяции на границе),
+  кламп в int16, backpressure по `SDL_GetQueuedAudioSize` (~0.5 c вперёд,
+  остаток — в pending). Голоса двигаются только из `pump`, по кадрам движка.
+- `AudioSink` + реализации: `SdlSink` (ручной SDL2 FFI, линк `SDL2`:
+  `SDL_OpenAudioDevice`/`SDL_QueueAudio`/`SDL_GetQueuedAudioSize`/
+  `SDL_ClearQueuedAudio`/`SDL_PauseAudioDevice`/`SDL_CloseAudioDevice`,
+  формат S16 stereo; `SDL_AUDIODRIVER=dummy` — открывается и молчит,
+  без устройства `open` возвращает `Err` — graceful no-op, без паник)
+  и `NullSink` (тишина + счётчики/`captured` для тестов).
+- `SoundBackendCore<S>` (`RealSoundBackend` = на SDL, `NullSoundBackend` =
+  на NullSink) — конкретный `AudioBackend`: DMA-методы едут в микшер+sink.
+- Хуки движка (дефолты no-op в трейте): `on_channel_started` после
+  load в start/restore/ambient, `on_channel_stopped` в `free_channel`,
+  `on_channel_spatialized` в конце `spatialize`, `on_clear_all` в
+  `clear_buffer`. `WavData` расширен полями `samples/channels/frames`
+  (f32 interleaved — выход декодера из W3-B047).
+
+Как интегратору звать:
+
+- Старт: `let mut e = SoundEngine::new(SoundBackendCore::with_sdl());`
+  (или `with_null()` для тестов/тишины); `e.init()` открывает устройство.
+  Нет устройства → `dma_initialized()==false`, все вызовы звука — no-op.
+  `load_sound` бэкенда должен вернуть `WavData` с заполненными
+  `samples/channels/frames/rate/loop_start` (адаптер W3-B047
+  `DecodedWav` → этот `WavData` — прямая копия полей).
+- Кадр: `e.render_frame(fd)` сам зовёт spatialize (хуки в микшер) и
+  `update_channels` → `mix_paint_channels` → `SoftMixer::pump` →
+  `SDL_QueueAudio`. Отдельно кадр не нужен; для ручного режима —
+  `backend.pump(frames)`.
+- `e.shutdown()` закрывает устройство (`mixer.close`).
+
+Тесты: `CARGO_TARGET_DIR=/tmp/opencode/rt-b030snd cargo test` при
+`SDL_AUDIODRIVER=dummy` — **12 passed; 0 failed**. Новые: сумма двух
+каналов микшера, панорама+луп, ресемпл+стерео+кламп, полный путь
+SoundEngine+NullSoundBackend (register→start→paint→stop), SDL-sink на
+dummy/graceful.
+
 PASS 1 порт. Центральный cargo test: PASS (0 passed, 0 failed) — BATCH_TEST_REPORT2.md.
 
 Порт `xash3d/engine/client/s_main.c` (1890 строк, sound engine main).  Реально портирована вся логика файла: управление каналами (dynamic/static pick, alter, free, ambients), fade объёма, лимит трейсов obscured-gain, gain с компрессией и foliage-attenuation, spatialization (dot/dist/cull/player-sound), start/restore/ambient/local sounds, сериализац
