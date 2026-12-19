@@ -2500,6 +2500,11 @@ pub struct RealClientHost {
     /// Состояние вида кадра для w3_b026 ViewHost (cl_view): origin/angles
     /// от клиентской DLL в C сюда не приходят — поле ставит хозяин/тест.
     pub view_state: w3_b026::FrameViewState,
+    /// MAIN MENU: главное меню (w3_b127 MainMenu); None = ещё не построено.
+    pub main_menu: Option<w3_b127::main_menu::MainMenu>,
+    /// MAIN MENU: защёлки клавиш (ESC/Enter — edge-trigger).
+    menu_esc_latched: bool,
+    menu_enter_latched: bool,
     /// Последний посчитанный refdef (w3_b026 compute_frame_view_from_host).
     pub last_refdef: Option<w3_b026::FrameRefDef>,
     /// Кадры, где реально рисовался мир (путь с моделью, без GL-ошибки).
@@ -2663,6 +2668,9 @@ impl RealClientHost {
             world_lightmaps_built: false,
             surf_gl: w3_b020::RealGl::new(),
             view_state: w3_b026::FrameViewState::default(),
+            main_menu: None,
+            menu_esc_latched: false,
+            menu_enter_latched: false,
             last_refdef: None,
             world_frames_drawn: 0,
             world_draw_errors: 0,
@@ -2971,6 +2979,91 @@ impl RealClientHost {
         if std::env::var_os("XASH_RUST_PIXELCHECK").is_some() {
             eprintln!("[entcheck] studio polys={} glerr={}", n, self.studio_gl.get_error());
         }
+    }
+
+    /// MAIN MENU: лениво построить главное меню (C: при старте меню активно).
+    pub fn ensure_main_menu(&mut self) {
+        if self.main_menu.is_some() {
+            return;
+        }
+        let gi = w3_b127::GameInfo {
+            gamefolder: self.game_folder_name.clone(),
+            gamemode: 0,
+            ..Default::default()
+        };
+        let (w, h) = self.effective_vid_size();
+        let inited = self.own_cls.initialized;
+        let mut eng = MenuBackendShim { host: self };
+        let mut menu = w3_b127::main_menu::MainMenu::new(&gi, &mut eng);
+        menu.vid_init(&mut eng, inited, w as f32, h as f32, 1.0, 1.0);
+        self.main_menu = Some(menu);
+        self.menu_active = true;
+    }
+
+    /// MAIN MENU: клавиши меню из keys_down хоста (ESC=27 — переключить,
+    /// Enter=13/Enter keypad — активировать подсвеченный, стрелки 200/201 —
+    /// навигация). Клик мыши пока не подсоединён (mouse_up интегратора).
+    fn step_menu_input(&mut self) {
+        let esc_down = self.keys_down.contains(&27);
+        if esc_down && !self.menu_esc_latched {
+            self.menu_esc_latched = true;
+            if self.menu_active {
+                // Закрыть меню (C: MenuKey ESC в игре -> закрыть).
+                if let Some(mut menu) = self.main_menu.take() {
+                    // key_down сам решает: в игре close, вне — QuitDialog.
+                    let mut eng = MenuBackendShim { host: self };
+                    let _handled = menu.key_down(&mut eng, 27);
+                    self.main_menu = Some(menu);
+                }
+            } else {
+                self.menu_active = true;
+            }
+        } else if !esc_down {
+            self.menu_esc_latched = false;
+        }
+        if !self.menu_active {
+            return;
+        }
+        // Enter: активировать первый видимый не-grayed пункт (навигация
+        // стрелками — следующий проход; Enter позиции 0 как минимум).
+        if self.keys_down.contains(&13) && !self.menu_enter_latched {
+            self.menu_enter_latched = true;
+            let first = self
+                .main_menu
+                .as_ref()
+                .and_then(|m| m.items.iter().find(|e| e.visible && !e.grayed).map(|e| e.kind));
+            if let (Some(mut menu), Some(kind)) = (self.main_menu.take(), first) {
+                let mut eng = MenuBackendShim { host: self };
+                let _action = menu.activate(&mut eng, kind);
+                self.main_menu = Some(menu);
+            }
+        } else if !self.keys_down.contains(&13) {
+            self.menu_enter_latched = false;
+        }
+    }
+
+    /// MAIN MENU: один кадр меню в текущий GL-контекст (2D орто-поверх
+    /// последнего кадра мира). Зовётся из draw_gl_frame при menu_active.
+    fn draw_menu_frame(&mut self) {
+        use w3_b003::GlBackend as _;
+        let Some(mut menu) = self.main_menu.take() else { return };
+        let (w, h) = self.effective_vid_size();
+        self.gl.matrix_mode(GL_PROJECTION_MATRIX);
+        self.gl.load_identity();
+        unsafe { glOrtho(0.0, w as f64, h as f64, 0.0, -1.0, 1.0) };
+        self.gl.matrix_mode(GL_MODELVIEW_MATRIX);
+        self.gl.load_identity();
+        // Фон: тёмно-синий как у квада-консоли, затем PIC-пункты меню.
+        self.gl.color4f(0.05, 0.08, 0.18, 0.85);
+        self.gl.begin(w3_b003::GL_QUADS);
+        self.gl.vertex2f(0.0, 0.0);
+        self.gl.vertex2f(w as f32, 0.0);
+        self.gl.vertex2f(w as f32, h as f32);
+        self.gl.vertex2f(0.0, h as f32);
+        self.gl.end();
+        let mut eng = MenuBackendShim { host: self };
+        menu.draw(&mut eng);
+        self.main_menu = Some(menu);
     }
 
     pub fn compute_frame_refdef(&mut self) -> w3_b026::FrameRefDef {
@@ -3923,6 +4016,10 @@ impl RealClientHost {
             if ok && err == 0 {
                 self.gl_frames_drawn += 1;
             }
+            // MAIN MENU: поверх мира этого кадра (как C UI поверх игры).
+            if self.menu_active {
+                self.draw_menu_frame();
+            }
             return;
         }
 
@@ -3955,6 +4052,10 @@ impl RealClientHost {
         self.gl.vertex2f(qx2, qy2);
         self.gl.vertex2f(qx, qy2);
         self.gl.end();
+        // MAIN MENU: поверх затемнения — пункты меню (фолбэк-вид).
+        if self.menu_active {
+            self.draw_menu_frame();
+        }
 
         let err = self.gl.get_error();
         self.gl_last_error = err;
@@ -4453,8 +4554,15 @@ impl ClientHost for RealClientHost {
             return;
         }
         self.render_skip_reason = None;
-        // PLAYER PHYSICS: шаг перед кадром (инпут из pump_sdl хоста).
-        self.step_player();
+        // MAIN MENU: построение при первом кадре; ESC/ключи обрабатывает
+        // инпут-шов хоста (keys_down) в step_menu ниже. При активном меню
+        // физика игрока на паузе (как C: игра не шагает под меню).
+        self.ensure_main_menu();
+        self.step_menu_input();
+        if !self.menu_active {
+            // PLAYER PHYSICS: шаг перед кадром (инпут из pump_sdl хоста).
+            self.step_player();
+        }
         self.draw_gl_frame();
     }
     fn render_audio_engine(&mut self) {
@@ -4538,6 +4646,65 @@ fn brush_plane_to_rsurf(p: &w2_b054::MPlane) -> w3_b020::Plane {
         dist: p.dist,
         ty: p.typ,
         signbits: p.signbits,
+    }
+}
+
+/// MAIN MENU: бэкенд меню поверх cvar/команд/FS хоста (W2-B019 shim).
+/// PIC-вызовы рисует сам бэкенд через w3_b003 RealGl (орто ставит кадр).
+struct MenuBackendShim<'a> {
+    host: &'a mut RealClientHost,
+}
+impl<'a> w3_b127::FontBackend for MenuBackendShim<'a> {}
+impl<'a> w3_b127::UiBackend for MenuBackendShim<'a> {
+    fn screen_width(&self) -> f32 { self.host.effective_vid_size().0 as f32 }
+    fn screen_height(&self) -> f32 { self.host.effective_vid_size().1 as f32 }
+    fn time(&self) -> f64 { self.host.realtime_now() }
+    fn fill_rgba(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, g: i32, b: i32, a: i32) {
+        use w3_b003::GlBackend as _;
+        self.host.gl.color4f(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0);
+        self.host.gl.begin(w3_b003::GL_QUADS);
+        self.host.gl.vertex2f(x as f32, y as f32);
+        self.host.gl.vertex2f((x + w) as f32, y as f32);
+        self.host.gl.vertex2f((x + w) as f32, (y + h) as f32);
+        self.host.gl.vertex2f(x as f32, (y + h) as f32);
+        self.host.gl.end();
+    }
+    fn pic_draw(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        // PIC-текстуры меню не загружены (load_external) — светлый блок.
+        use w3_b003::GlBackend as _;
+        self.host.gl.color4f(0.75, 0.78, 0.85, 1.0);
+        self.host.gl.begin(w3_b003::GL_QUADS);
+        self.host.gl.vertex2f(x as f32, y as f32);
+        self.host.gl.vertex2f((x + w) as f32, y as f32);
+        self.host.gl.vertex2f((x + w) as f32, (y + h) as f32);
+        self.host.gl.vertex2f(x as f32, (y + h) as f32);
+        self.host.gl.end();
+    }
+    fn client_cmd(&mut self, cmd: &str) {
+        self.host.cmds.cbuf_add_text(cmd);
+    }
+    fn print_msg(&mut self, msg: &str) {
+        self.host.messages.push(msg.to_string());
+    }
+}
+impl<'a> w3_b127::main_menu::MainMenuBackend for MenuBackendShim<'a> {
+    fn cl_active_live(&self) -> bool { self.host.own_cls.initialized }
+    fn localize(&self, s: &str) -> String { s.to_string() }
+    fn get_cvar_float_named(&self, name: &str) -> f32 { self.host.cvars.variable_value(name) }
+    fn cvar_set_value(&mut self, name: &str, v: f32) {
+        let mut shim = CvarCmdShim { cmds: &mut self.host.cmds, messages: &mut self.host.messages };
+        let _ = self.host.cvars.set_float(&mut shim, name, v);
+    }
+    fn host_end_game(&mut self, _reason: &str) {}
+    fn play_background_track_stop(&mut self) {}
+    fn check_game_dll(&self) -> bool { false }
+    fn shell_execute_url(&mut self, _url: &str) {}
+    fn preview_url(&self) -> String { String::new() }
+    fn close_menu(&mut self) { self.host.menu_active = false; }
+    fn set_active_menu(&mut self, on: bool) { self.host.menu_active = on; }
+    fn key_set_dest_menu(&mut self, _dest: i32) {}
+    fn show_menu(&mut self, name: &str) {
+        self.host.messages.push(format!("menu:{name}"));
     }
 }
 
