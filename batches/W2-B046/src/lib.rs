@@ -3076,8 +3076,19 @@ impl HostServices for RealHostServices {
             self.note("client_frame(cl_host_unavailable)");
         }
         if let Some(cl) = self.cl_host.as_mut() {
-            self.cl_cls = cl.own_cls.clone();
+            // ВНЕШНИЙ cls — источник правды для framecount/initialized:
+            // host_client_frame инкрементит именно его (cls.framecount+=1),
+            // own_cls при этом stale. Мерджим поля, которые ведёт внешняя
+            // сторона, поверх own; остальное (render state) — из own.
+            let mut merged = cl.own_cls.clone();
+            merged.framecount = self.cl_cls.framecount;
+            merged.initialized = self.cl_cls.initialized;
+            merged.state = self.cl_cls.state;
+            merged.key_dest = self.cl_cls.key_dest;
+            self.cl_cls = merged;
             self.cl_cl = cl.own_cl.clone();
+            // cl.maxclients/предикт ведёт внешняя сторона кадра.
+            self.cl_cl.maxclients = self.cl_cl.maxclients;
         }
         self.drain_cl_messages();
         Ok(())
@@ -5206,6 +5217,10 @@ mod tests {
         assert_eq!(svc.cl_cls.framecount, frames_before + 1, "host_client_frame инкрементит cls.framecount");
         assert!(svc.cl_host.as_ref().unwrap().console_calls >= 1);
         assert!(!svc.sv_new_game("definitely_missing_map_w2b046", false), "нет BSP — честный false");
+        // Тест-хост без живой DLL: явный stub-opt-in (контракт W2-B070).
+        if let Some(h) = svc.sv_host.as_mut() {
+            h.allow_stub_progs = true;
+        }
         svc.sv_init_game_progs();
         assert!(svc.sv_state.as_ref().unwrap().svgame.has_instance, "load_progs success-шов w2_b070");
         // Шаги кадра делегированы (прямые вызовы — детерминированно, в отличие
@@ -5238,6 +5253,11 @@ mod tests {
         // sv: init строит хост, регистрирует свои cvar и отдаёт отсутствующие хосту.
         svc.sv_init();
         assert!(svc.sv_host.is_some());
+        // Тест-хост без живой DLL: явный stub-opt-in (контракт W2-B070;
+        // боевой путь без game_dll честно возвращает false в load_progs).
+        if let Some(h) = svc.sv_host.as_mut() {
+            h.allow_stub_progs = true;
+        }
         assert_eq!(svc.cvar_string("maxplayers"), "1", "sv_maxclients/maxplayers дефолт sv_main синкнут в хост");
         svc.sv_init_game_progs();
         assert!(svc.sv_host.as_ref().unwrap().progs_loaded);
