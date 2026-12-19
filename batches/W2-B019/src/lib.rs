@@ -2552,6 +2552,13 @@ pub struct RealClientHost {
     pub sound_sdl: Option<w3_b030::SoundEngine<w3_b030::RealSoundBackend>>,
     /// Звук уже инициализировался (init() один раз на хост).
     sound_init_done: bool,
+    // ---- CL_GAME / VIEWMODEL (w2_b018 ClGame + HudState) ----
+    /// Игровое состояние клиента (HUD/viewent/weaponseq).
+    pub cl_game: w2_b018::ClGame,
+    /// Загруженная viewmodel текущего оружия (v_ak47 по умолчанию).
+    pub viewmodel: Option<w2_b018::LoadedViewModel>,
+    /// Попытка загрузки viewmodel уже делалась (guard на кадр).
+    viewmodel_tried: bool,
     /// Диагностика серого кадра: сколько поверхностей зачейнилось обходом
     /// в последнем кадре мира (texture_chained) и сколько листьев посещено.
     pub world_last_chained: usize,
@@ -2702,6 +2709,9 @@ impl RealClientHost {
             sound: None,
             sound_sdl: None,
             sound_init_done: false,
+            cl_game: w2_b018::ClGame::default(),
+            viewmodel: None,
+            viewmodel_tried: false,
             disconnect_engine_calls: 0,
             clear_netchan_calls: 0,
             write_packet_calls: 0,
@@ -2989,6 +2999,118 @@ impl RealClientHost {
         );
         if std::env::var_os("XASH_RUST_PIXELCHECK").is_some() {
             eprintln!("[entcheck] studio polys={} glerr={}", n, self.studio_gl.get_error());
+        }
+    }
+
+    /// VIEWMODEL: лениво загрузить v_ak47.mdl (как тестовую модель:
+    /// текстуры из встроенной палитры — тот же upload-путь MDL-текстур).
+    fn ensure_viewmodel(&mut self) {
+        if self.viewmodel_tried {
+            return;
+        }
+        self.viewmodel_tried = true;
+        let rel = "models/v_ak47.mdl";
+        let mut bytes = match self.fs.load_file_with_size(rel, false) {
+            Some((mut b, size)) => {
+                b.truncate(size.max(0) as usize);
+                b
+            }
+            None => Vec::new(),
+        };
+        if bytes.is_empty() {
+            for cand in self.world_game_dir_candidates() {
+                if let Ok(b) = std::fs::read(cand.join(rel)) {
+                    bytes = b;
+                    break;
+                }
+            }
+        }
+        if bytes.is_empty() {
+            if std::env::var_os("XASH_RUST_PIXELCHECK").is_some() {
+                eprintln!("[vmcheck] viewmodel not found: {}", rel);
+            }
+            return;
+        }
+        let mut header = match w3_b023::parse_studio_model(&bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                if std::env::var_os("XASH_RUST_PIXELCHECK").is_some() {
+                    eprintln!("[vmcheck] parse failed: {}", e);
+                }
+                return;
+            }
+        };
+        for tex in header.textures.iter_mut() {
+            let (w, h) = (tex.width.max(0) as usize, tex.height.max(0) as usize);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let entry = tex.index.max(0) as usize;
+            let pix_at = entry + 80;
+            let npix = w * h;
+            let pal_at = pix_at + npix;
+            let pal = bytes.get(pal_at..pal_at + 768);
+            let Some(pixels) = bytes.get(pix_at..pix_at + npix) else { continue };
+            let mut rgba = Vec::with_capacity(npix * 4);
+            for &idx in pixels {
+                let (r, g, b) = match pal {
+                    Some(p) => (p[idx as usize * 3], p[idx as usize * 3 + 1], p[idx as usize * 3 + 2]),
+                    None => (idx, idx, idx),
+                };
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            let id = upload_rgba_texture(&mut self.studio_gl, w as i32, h as i32, &rgba);
+            if id > 0 {
+                tex.index = id;
+            }
+        }
+        self.viewmodel = Some(w2_b018::LoadedViewModel {
+            path: rel.to_string(),
+            header,
+        });
+        self.cl_game.set_hud_weapon("ak47", 1, 0);
+    }
+
+    /// VIEWMODEL: нарисовать оружие в руках (C R_DrawViewModel): origin/
+    /// angles камеры, гейты W2-B018 (health>0, first-person, cfg).
+    /// Вызывается в кадре после мира; нет модели — no-op.
+    fn draw_viewmodel(&mut self, rd: &w3_b026::FrameRefDef) {
+        self.ensure_viewmodel();
+        if self.viewmodel.is_none() {
+            return;
+        }
+        // Гейты как в C: thirdperson=false, cfg r_drawviewmodel по cvar.
+        let cfg_on = self.cvars.variable_integer("r_drawviewmodel") != 0
+            || self.cvars.find("r_drawviewmodel").is_none();
+        self.cl_game.refdef_viewentity = self.cl_game.playernum + 1;
+        if !self.cl_game.viewmodel_visible(true, cfg_on) {
+            return;
+        }
+        let ent = self
+            .cl_game
+            .setup_viewent_frame(rd.vieworg, rd.angles);
+        let mut lite = w2_b018::ClGame::viewent_to_entity_lite(&ent);
+        if self.studio_renderer.is_none() {
+            let mut r = w3_b023::StudioRenderer::default();
+            r.studio_init(640, 480, 90.0);
+            self.studio_renderer = Some(r);
+        }
+        let renderer = self.studio_renderer.as_mut().expect("just set");
+        renderer.on_set_header();
+        renderer.set_chrome_origin(&rd.vieworg);
+        let header = &self.viewmodel.as_ref().expect("checked above").header;
+        let mut rng = w3_b023::MinRandom;
+        let n = w3_b023::draw_studio_entity(
+            renderer,
+            header,
+            &mut lite,
+            &mut self.studio_gl,
+            rd.realtime as f32,
+            false,
+            &mut rng,
+        );
+        if std::env::var_os("XASH_RUST_PIXELCHECK").is_some() {
+            eprintln!("[vmcheck] viewmodel polys={} glerr={}", n, self.studio_gl.get_error());
         }
     }
 
@@ -3935,6 +4057,8 @@ impl RealClientHost {
         if draw_world {
             // ENTITY TEST: бот у спавна после мира (тот же контекст).
             self.draw_test_entity(&rd);
+            // VIEWMODEL: оружие в руках поверх мира.
+            self.draw_viewmodel(&rd);
             // Мир: цепочки/VBO-prep w3_b020 на RealGl. render_frame выше
             // уже поставил перспективу по refdef; квад не рисуем.
             // Диагностика серого кадра: XASH_RUST_NOCULL=1 отключает
