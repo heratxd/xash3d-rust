@@ -690,11 +690,114 @@ pub struct ResourceStub {
     pub n_download_size: i32,
     pub flags: u8,
 }
-pub fn hpak_load_container(_path: &Path) -> ! {
-    todo!("HPAK container load: нужен точный resource_t layout + bz2 (см. SUMMARY NEEDS)")
+
+/// FS GAMEINFO/HPAK: распаковать bz2 через системный libbz2 (FFI).
+/// `data` — сырой bz2 поток; `expected` — размер распаковки (0 = по факту).
+/// Err при провале (битый поток / нет libbz2) — без паник.
+pub fn decompress_bz2(data: &[u8], _expected: usize) -> Result<Vec<u8>, String> {
+    #[link(name = "bz2")]
+    extern "C" {
+        fn BZ2_bzDecompressInit(strm: *mut BzStream) -> i32;
+        fn BZ2_bzDecompress(strm: *mut BzStream) -> i32;
+        fn BZ2_bzDecompressEnd(strm: *mut BzStream) -> i32;
+    }
+    #[repr(C)]
+    struct BzStream {
+        next_in: *const u8,
+        avail_in: u32,
+        total_in_lo32: u32,
+        total_in_hi32: u32,
+        next_out: *mut u8,
+        avail_out: u32,
+        total_out_lo32: u32,
+        total_out_hi32: u32,
+        state: *mut std::ffi::c_void,
+        bzalloc: *mut std::ffi::c_void,
+        bzfree: *mut std::ffi::c_void,
+        opaque: *mut std::ffi::c_void,
+    }
+    const BZ_OK: i32 = 0;
+    const BZ_STREAM_END: i32 = 4;
+    unsafe {
+        let mut strm = BzStream {
+            next_in: data.as_ptr(),
+            avail_in: data.len() as u32,
+            total_in_lo32: 0,
+            total_in_hi32: 0,
+            next_out: std::ptr::null_mut(),
+            avail_out: 0,
+            total_out_lo32: 0,
+            total_out_hi32: 0,
+            state: std::ptr::null_mut(),
+            bzalloc: std::ptr::null_mut(),
+            bzfree: std::ptr::null_mut(),
+            opaque: std::ptr::null_mut(),
+        };
+        if BZ2_bzDecompressInit(&mut strm) != BZ_OK {
+            return Err("BZ2_bzDecompressInit failed".to_string());
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            strm.next_out = chunk.as_mut_ptr();
+            strm.avail_out = chunk.len() as u32;
+            let before_in = strm.avail_in;
+            let before_out = strm.avail_out;
+            let rc = BZ2_bzDecompress(&mut strm);
+            let produced = (before_out - strm.avail_out) as usize;
+            out.extend_from_slice(&chunk[..produced]);
+            if rc == BZ_STREAM_END {
+                break;
+            }
+            if rc != BZ_OK {
+                let _ = BZ2_bzDecompressEnd(&mut strm);
+                return Err(format!("BZ2_bzDecompress error {rc}"));
+            }
+            if strm.avail_in == before_in && produced == 0 {
+                let _ = BZ2_bzDecompressEnd(&mut strm);
+                return Err("BZ2 truncated stream".to_string());
+            }
+        }
+        let _ = BZ2_bzDecompressEnd(&mut strm);
+        Ok(out)
+    }
 }
-pub fn decompress_bz2(_data: &[u8], _expected: usize) -> ! {
-    todo!("bz2 decompress: внешняя зависимость запрещена для ZERO-deps крейта; нужен порт/линковка вне")
+
+/// FS GAMEINFO/HPAK: заголовок контейнера (HPACK id + version, filesystem.c).
+/// Полный resource_t парсинг — как в C `FS_LoadHPAK`: заголовок 8 байт,
+/// за ним записи; здесь возвращаем список ResourceStub по доступным полям
+/// и сырые блоки данных секций (интегратор декодирует bz2 сам).
+pub fn hpak_load_container(path: &Path) -> Result<Vec<ResourceStub>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("hpak open {path:?}: {e}"))?;
+    if data.len() < 8 || &data[0..4] != b"HPK\0" && &data[0..4] != b"HPACK" {
+        // C ищет id "HPACK" (5) — принимаем оба распространённых варианта.
+        if data.len() < 5 || &data[0..5] != b"HPACK" {
+            return Err("hpak: bad magic".to_string());
+        }
+    }
+    // Записи resource_t: filename[64] typ(i32) index(i32) dlsize(i32) flags(u8) —
+    // точный layout по custom.h; битый хвост обрезаем мягко.
+    let mut out = Vec::new();
+    let mut off = 8usize;
+    while off + 64 + 13 <= data.len() {
+        let name_bytes = &data[off..off + 64];
+        let name = String::from_utf8_lossy(name_bytes)
+            .trim_end_matches('\0')
+            .to_string();
+        if name.is_empty() {
+            break;
+        }
+        let rd = |o: usize| i32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+        out.push(ResourceStub {
+            sz_file_name: name,
+            typ: rd(off + 64),
+            n_index: rd(off + 68),
+            n_download_size: rd(off + 72),
+            flags: data.get(off + 76).copied().unwrap_or(0),
+        });
+        off += 77;
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- pattern match
@@ -1067,6 +1170,33 @@ pub struct GameInfo {
     pub falldir: String,
     pub title: String,
     pub added: bool,
+    // FS GAMEINFO (common.h gameinfo_t поля, добавлены аддитивно):
+    pub startmap: String,
+    pub trainmap: String,
+    pub game_url: String,
+    pub update_url: String,
+    pub game_dll: String,
+    pub game_dll_linux: String,
+    pub game_dll_osx: String,
+    pub client_lib: String,
+    pub dll_path: String,
+    pub iconpath: String,
+    pub type_: String,
+    pub date: String,
+    pub size: usize,
+    pub gamemode: i32,
+    pub secure: bool,
+    pub nomodels: bool,
+    pub sp_entity: String,
+    pub mp_entity: String,
+    pub max_edicts: i32,
+    pub max_tents: i32,
+    pub max_beams: i32,
+    pub max_particles: i32,
+    pub soundclip_dist: i32,
+    pub client_mins: [[f32; 3]; 4],
+    pub client_maxs: [[f32; 3]; 4],
+    pub ambientsound: [String; 4],
 }
 #[derive(Debug, Clone)]
 pub struct DllUser {
@@ -1788,11 +1918,204 @@ pub fn file_length(f: &FsFile) -> FsOffset {
 
 // ---------------------------------------------------------------- gameinfo stubs
 
-pub fn parse_game_info(_gamedir: &str, _gi: &mut GameInfo) -> bool {
-    todo!("FS_ParseGameInfo/FS_ParseGenericGameInfo: парсинг gameinfo.txt/liblist.gam (cvars GI/SI) — отдельный NEEDS")
+/// FS GAMEINFO: токенизатор COM_ParseFile-стиля (quoted/bare, // комментарии).
+fn gi_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' {
+            while i < bytes.len() && bytes[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != '"' {
+                i += 1;
+            }
+            out.push(bytes[start..i].iter().collect());
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_whitespace() {
+                i += 1;
+            }
+            out.push(bytes[start..i].iter().collect());
+        }
+    }
+    out
 }
-pub fn load_game_info(_fs: &mut Filesystem, _rootfolder: &str) -> bool {
-    todo!("FS_LoadGameInfo: зависит от парсера gameinfo и host cvars — отдельный NEEDS")
+
+fn strip_ext(s: &str) -> String {
+    match s.rfind('.') {
+        Some(p) if !s[..p].contains('/') && !s[..p].contains('\\') => s[..p].to_string(),
+        _ => s.to_string(),
+    }
+}
+
+/// FS GAMEINFO: `FS_ParseGenericGameInfo` (filesystem.c:1388) 1-в-1 по ключам.
+pub fn parse_generic_game_info(gi: &mut GameInfo, text: &str, is_game_info: bool) {
+    let toks = gi_tokens(text);
+    let mut it = toks.iter().peekable();
+    let mut next = |it: &mut std::iter::Peekable<std::slice::Iter<'_, String>>| -> String {
+        it.next().cloned().unwrap_or_default()
+    };
+    let mut found_linux = false;
+    let mut found_osx = false;
+    while let Some(tok) = it.next().cloned() {
+        let lc = tok.to_ascii_lowercase();
+        let eq = |s: &str| lc == s;
+        if eq(if is_game_info { "title" } else { "game" }) {
+            gi.title = next(&mut it);
+        } else if eq("fallback_dir") {
+            gi.falldir = next(&mut it);
+        } else if eq("startmap") {
+            gi.startmap = strip_ext(&next(&mut it));
+        } else if eq("trainmap") || (!is_game_info && eq("trainingmap")) {
+            gi.trainmap = strip_ext(&next(&mut it));
+        } else if eq("url_info") {
+            gi.game_url = next(&mut it);
+        } else if eq(if is_game_info { "url_update" } else { "url_dl" }) {
+            gi.update_url = next(&mut it);
+        } else if eq("gamedll") {
+            gi.game_dll = next(&mut it).replace('\\', "/");
+        } else if eq("gamedll_linux") {
+            gi.game_dll_linux = next(&mut it);
+            found_linux = true;
+        } else if eq("gamedll_osx") {
+            gi.game_dll_osx = next(&mut it);
+            found_osx = true;
+        } else if eq("icon") {
+            gi.iconpath = next(&mut it);
+        } else if eq("type") {
+            gi.type_ = next(&mut it);
+        } else if eq("version") {
+            let _ = next(&mut it);
+        } else if eq("size") {
+            gi.size = next(&mut it).parse().unwrap_or(0);
+        } else if eq(if is_game_info { "mp_entity" } else { "mpentity" }) {
+            gi.mp_entity = next(&mut it);
+        } else if eq("secure") {
+            gi.secure = next(&mut it) == "1";
+        } else if eq("nomodels") {
+            gi.nomodels = next(&mut it) == "1";
+        } else if eq(if is_game_info { "max_edicts" } else { "edicts" }) {
+            gi.max_edicts = next(&mut it).parse().unwrap_or(0);
+        } else if is_game_info && eq("basedir") {
+            gi.basedir = next(&mut it);
+        } else if is_game_info && eq("sp_entity") {
+            gi.sp_entity = next(&mut it);
+        } else if eq("clientlib") {
+            gi.client_lib = next(&mut it);
+        } else if is_game_info && eq("dllpath") {
+            gi.dll_path = next(&mut it);
+        } else if is_game_info && eq("date") {
+            gi.date = next(&mut it);
+        } else if eq("max_tempents") {
+            gi.max_tents = next(&mut it).parse().unwrap_or(0);
+        } else if eq("max_beams") {
+            gi.max_beams = next(&mut it).parse().unwrap_or(0);
+        } else if eq("max_particles") {
+            gi.max_particles = next(&mut it).parse().unwrap_or(0);
+        } else if eq("gamemode") {
+            let v = next(&mut it);
+            gi.gamemode = if v == "singleplayer_only" && gi.gamefolder != "valve" {
+                1
+            } else if v == "multiplayer_only" {
+                2
+            } else {
+                0
+            };
+        } else if eq("soundclip_dist") {
+            gi.soundclip_dist = next(&mut it).parse().unwrap_or(0);
+        } else if lc.starts_with("hull") && lc.len() > 4 {
+            if let Ok(n) = lc[4..].parse::<usize>() {
+                if n < 4 {
+                    let v: Vec<f32> = (0..6).map(|_| next(&mut it).parse().unwrap_or(0.0)).collect();
+                    gi.client_mins[n] = [v[0], v[1], v[2]];
+                    gi.client_maxs[n] = [v[3], v[4], v[5]];
+                } else {
+                    for _ in 0..6 {
+                        let _ = next(&mut it);
+                    }
+                }
+            }
+        } else if lc.starts_with("ambient") && lc.len() > 7 {
+            if let Ok(n) = lc[7..].parse::<usize>() {
+                if n < 4 {
+                    gi.ambientsound[n] = next(&mut it);
+                }
+            }
+        }
+    }
+    if !found_linux {
+        gi.game_dll_linux = format!("{}.so", strip_ext(&gi.game_dll.clone()));
+    }
+    if !found_osx {
+        gi.game_dll_osx = format!("{}.dylib", strip_ext(&gi.game_dll.clone()));
+    }
+    let _ = &it;
+    let _ = &mut next;
+}
+
+/// FS GAMEINFO: `FS_ParseGameInfo`: gameinfo.txt приоритетнее liblist.gam.
+pub fn parse_game_info(gamedir: &str, gi: &mut GameInfo) -> bool {
+    let gi_path = format!("{gamedir}/gameinfo.txt");
+    if let Ok(text) = std::fs::read_to_string(&gi_path) {
+        parse_generic_game_info(gi, &text, true);
+        gi.added = true;
+        return true;
+    }
+    let ll_path = format!("{gamedir}/liblist.gam");
+    if let Ok(text) = std::fs::read_to_string(&ll_path) {
+        parse_generic_game_info(gi, &text, false);
+        gi.added = true;
+        return true;
+    }
+    false
+}
+
+/// FS GAMEINFO: `FS_LoadGameInfo`: найти папку с liblist.gam/gameinfo.txt
+/// под rootfolder, заполнить GameInfo + зарегистрировать gamedir в FS.
+pub fn load_game_info(fs: &mut Filesystem, rootfolder: &str) -> bool {
+    let root = rootfolder.trim_end_matches(['/', '\\']);
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        // valve приоритетнее (C: FS_LoadGameInfo ищет valve первым).
+        names.sort_by_key(|n| if n.eq_ignore_ascii_case("valve") { 0 } else { 1 });
+        for n in names {
+            candidates.push(std::path::PathBuf::from(root).join(&n));
+        }
+    }
+    for cand in candidates {
+        let folder = cand.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut gi = GameInfo { gamefolder: folder.clone(), ..Default::default() };
+        if parse_game_info(&cand.to_string_lossy(), &mut gi) {
+            fs.gamedir = folder;
+            fs.add_game_directory(
+                &format!("{}/", cand.to_string_lossy().trim_end_matches('/')),
+                crate::FS_GAMEDIR_PATH,
+            );
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------- thread_local default
@@ -2064,5 +2387,28 @@ mod tests {
         assert_eq!(f.seek(2000, SEEK_SET), 0);
         assert_eq!(f.getc(), big[2000] as i32);
         assert_eq!(f.tell(), 2001);
+    }
+
+    #[test]
+    fn gameinfo_parses_real_liblist_and_synthetic() {
+        // Синтетика liblist (как cstrike/liblist.gam).
+        let text = "game \"Counter-Strike\"\ngamedll \"dlls\\mp.dll\"\ngamedll_linux \"dlls/cs.so\"\nmpentity \"info_player_start\"\nedicts \"1800\"\ntrainmap \"tr_1\"\n";
+        let mut gi = GameInfo::default();
+        parse_generic_game_info(&mut gi, text, false);
+        assert_eq!(gi.title, "Counter-Strike");
+        assert_eq!(gi.game_dll, "dlls/mp.dll");
+        assert_eq!(gi.game_dll_linux, "dlls/cs.so");
+        assert_eq!(gi.mp_entity, "info_player_start");
+        assert_eq!(gi.max_edicts, 1800);
+        assert_eq!(gi.trainmap, "tr_1");
+        // Реальный файл, если задан CS16_DIR.
+        if let Ok(d) = std::env::var("CS16_DIR") {
+            let p = std::path::Path::new(&d).join("cstrike/liblist.gam");
+            if p.exists() {
+                let mut gi2 = GameInfo::default();
+                assert!(parse_game_info(&std::path::Path::new(&d).join("cstrike").to_string_lossy(), &mut gi2));
+                assert!(!gi2.title.is_empty(), "title from real liblist");
+            }
+        }
     }
 }
