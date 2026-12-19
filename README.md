@@ -64,7 +64,7 @@ Tests that need real game files read paths from `CS16_DIR` / `AWP_LEGO_BSP` env 
 If this vibecoded experiment entertained you or proved useful:
 
 - ⭐ Star the repo — cheapest support there is.
-- ☕ [Boosty](https://boosty.to/) / [Ko-fi](https://ko-fi.com/) — ссылки появятся здесь (TODO автора). Пока — просто звезда и форк.
+- ☕ Поддержать автора: https://yukino.my/support
 - 🐛 Issues and PRs welcome, especially: server spawn + CS DLL handshake, the 2 failing wiring tests in `batches/W2-B046`, sound, weapons.
 
 ## License / attribution
