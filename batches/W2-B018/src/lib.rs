@@ -973,6 +973,14 @@ pub struct ClGame {
     pub last_host_error: Option<String>,
     pub last_warning: Option<String>,
     pub checkparm_buf: String, // static char str[64]
+    // LIVE CLIENT DLL (CL_LoadProgs): проба/хендшейк настоящей
+    // client*.so через w3_b081 (зеркало серверного probe_game_dll в
+    // W2-B070). Таблица engfuncs живёт в Box (адрес стабилен, как
+    // gpEngfuncs в C); слоты пока нейтральные стабы, живые тела —
+    // следующими чанками (HUD_Init и дальше).
+    pub client_dll_probe: Option<ClientDllProbe>,
+    pub client_dll_initialized: bool,
+    pub client_engfuncs: Option<Box<[usize; CL_ENGFUNC_WORDS]>>,
 }
 
 impl Default for ClGame {
@@ -1099,6 +1107,9 @@ impl Default for ClGame {
             last_host_error: None,
             last_warning: None,
             checkparm_buf: String::new(),
+            client_dll_probe: None,
+            client_dll_initialized: false,
+            client_engfuncs: None,
         }
     }
 }
@@ -2713,6 +2724,261 @@ impl ClGame {
             sequencetime: e.sequencetime,
             ..Default::default()
         }
+    }
+}
+
+// ============================== LIVE CLIENT DLL ==============================
+// Порт `CL_LoadProgs` (cl_game.c:3996) по-настоящему: dlopen настоящей
+// client*.so (w3_b081), резолв `cdll_exports`/`cdll_new_exports` по именам,
+// вызов `Initialize(&gEngfuncs, CLDLL_INTERFACE_VERSION)` (cl_game.c:4085).
+// Зеркало серверного пути W2-B070 (`probe_game_dll`/`handshake_live_game_dll`).
+// Экспорт `F` (single-callback, org-DLL) C пробует первым; именной путь для
+// клиентских DLL тоже валиден (Initialize/HUD_* экспортируются по именам) —
+// здесь идём именным путём, `F`-путь остаётся следующим чанком.
+
+/// Слов в `cl_enginefunc_t` (cdll_int.h:116-304): 128 функций + 6 API-указателей.
+pub const CL_ENGFUNC_WORDS: usize = 134;
+
+/// Индекс `pfnGetScreenInfo` в `cl_enginefunc_t`.
+pub const CL_SLOT_GET_SCREEN_INFO: usize = 12;
+/// Индексы float/double-возвращающих слотов (xmm0 должен быть валиден):
+/// GetCvarFloat=15, GetClientMaxspeed=46, GetClientTime=54, RandomFloat=67,
+/// GetClientOldTime=105, GetGravity=106, Sys_FloatTime(double)=125.
+pub const CL_FLOAT_SLOTS: [usize; 6] = [15, 46, 54, 67, 105, 106];
+pub const CL_DOUBLE_SLOT: usize = 125;
+/// Диапазон API-указателей (pTriAPI..pVoiceTweak, cdll_int.h:228-233).
+pub const CL_API_SLOTS: std::ops::RangeInclusive<usize> = 82..=87;
+
+/// Критичные экспорты client.dll (`cdll_exports`, cl_game.c:52-92) без NULL-терминатора.
+pub const CDLL_EXPORTS: [&str; 37] = [
+    "Initialize", "HUD_VidInit", "HUD_Init", "HUD_Shutdown", "HUD_Redraw",
+    "HUD_UpdateClientData", "HUD_Reset", "HUD_PlayerMove", "HUD_PlayerMoveInit",
+    "HUD_PlayerMoveTexture", "HUD_ConnectionlessPacket", "HUD_GetHullBounds",
+    "HUD_Frame", "HUD_PostRunCmd", "HUD_Key_Event", "HUD_AddEntity",
+    "HUD_CreateEntities", "HUD_StudioEvent", "HUD_TxferLocalOverrides",
+    "HUD_ProcessPlayerState", "HUD_TxferPredictionData", "HUD_TempEntUpdate",
+    "HUD_DrawNormalTriangles", "HUD_DrawTransparentTriangles", "HUD_GetUserEntity",
+    "Demo_ReadBuffer", "CAM_Think", "CL_IsThirdPerson", "CL_CameraOffset",
+    "CL_CreateMove", "IN_ActivateMouse", "IN_DeactivateMouse", "IN_MouseEvent",
+    "IN_Accumulate", "IN_ClearStates", "V_CalcRefdef", "KB_Find",
+];
+
+/// Опциональные экспорты (`cdll_new_exports`, cl_game.c:95-108).
+pub const CDLL_NEW_EXPORTS: [&str; 10] = [
+    "HUD_GetStudioModelInterface", "HUD_DirectorMessage", "HUD_VoiceStatus",
+    "HUD_ChatInputPosition", "HUD_GetRenderInterface", "HUD_GetPlayerTeam",
+    "HUD_ClipMoveToEntity", "IN_ClientTouchEvent", "IN_ClientMoveEvent",
+    "IN_ClientLookEvent",
+];
+
+/// Результат dlopen-пробы client DLL.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientDllProbe {
+    /// Реально открытый путь (после amd64-фолбэка — он же).
+    pub path: String,
+    /// Хэндл `dlopen` (w3_b081), 0 = закрыта.
+    pub handle: usize,
+    /// Найденные критичные экспорты (имена, порядок C-таблицы).
+    pub present: Vec<String>,
+    /// Отсутствующие критичные экспорты.
+    pub missing_critical: Vec<String>,
+    /// Найденные опциональные экспорты.
+    pub present_new: Vec<String>,
+    /// Имя -> адрес символа в DLL.
+    pub export_addrs: std::collections::HashMap<String, usize>,
+}
+
+/// Стаб-буфер, который возвращают нейтральные слоты: указатель на него
+/// валиден и как `char*` (sscanf в Initialize org-DLL это ест), и как
+/// `cvar_t*` (пишутся поля в пределах 1024 байт), и как API-структуры.
+/// Первые три int: iSize=532/800/600 — как SCREENINFO в C-пробе.
+static mut CL_STUB_BUF: [u8; 1024] = {
+    let mut b = [0u8; 1024];
+    b[0] = 0x14;
+    b[1] = 0x02;
+    b[4] = 0x20;
+    b[5] = 0x03;
+    b[8] = 0x58;
+    b[9] = 0x02;
+    b
+};
+
+fn cl_stub_buf_addr() -> usize {
+    std::ptr::addr_of!(CL_STUB_BUF) as *const u8 as usize
+}
+
+/// Нейтральный стаб: возвращает указатель на [`CL_STUB_BUF`] (любые лишние
+/// аргументы вызывающего SysV игнорируются).
+extern "C" fn cl_stub_ret_buf() -> *const u8 {
+    std::ptr::addr_of!(CL_STUB_BUF) as *const u8
+}
+extern "C" fn cl_stub_ret_f32() -> f32 {
+    0.0
+}
+extern "C" fn cl_stub_ret_f64() -> f64 {
+    0.0
+}
+/// `pfnGetScreenInfo`: заполняет SCREENINFO и возвращает 1 (как C).
+extern "C" fn cl_stub_screen_info(pscrinfo: *mut SCREENINFO) -> i32 {
+    if !pscrinfo.is_null() {
+        let mut info = SCREENINFO::default();
+        info.iSize = std::mem::size_of::<SCREENINFO>() as i32;
+        info.iWidth = 800;
+        info.iHeight = 600;
+        unsafe { std::ptr::write(pscrinfo, info) };
+    }
+    1
+}
+
+/// Нейтральная таблица `cl_enginefunc_t` для первого хендшейка
+/// (Initialize): все слоты — стабы выше; API-слоты указывают на стаб-буфер
+/// (клиент копирует таблицу целиком, NULL там роняет org-DLL позже).
+pub fn build_client_engfuncs_stub_table() -> Box<[usize; CL_ENGFUNC_WORDS]> {
+    let mut t = Box::new([cl_stub_ret_buf as *const () as usize; CL_ENGFUNC_WORDS]);
+    for &i in &CL_FLOAT_SLOTS {
+        t[i] = cl_stub_ret_f32 as *const () as usize;
+    }
+    t[CL_DOUBLE_SLOT] = cl_stub_ret_f64 as *const () as usize;
+    t[CL_SLOT_GET_SCREEN_INFO] = cl_stub_screen_info as *const () as usize;
+    for i in CL_API_SLOTS {
+        t[i] = cl_stub_buf_addr();
+    }
+    t
+}
+
+/// Кандидаты путей client DLL: прямой путь/имя с относительным путём —
+/// как есть + `_amd64.so`-вариант; голое имя ("client") — `<gamedir>/cl_dlls/`
+/// с `.so` и `_amd64.so` (зеркало серверного фолбэка W2-B070: 32-бит
+/// `client.so` 64-бит процесс не грузит).
+pub fn client_dll_candidates(gamedir: &str, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if name.starts_with('/') || name.contains('/') {
+        out.push(name.to_string());
+        if let Some(stripped) = name.strip_suffix(".so") {
+            out.push(format!("{}_amd64.so", stripped));
+        }
+    } else {
+        let base = name.strip_suffix(".so").unwrap_or(name);
+        let dir = if gamedir.is_empty() {
+            "cl_dlls".to_string()
+        } else {
+            format!("{}/cl_dlls", gamedir.trim_end_matches('/'))
+        };
+        out.push(format!("{}/{}.so", dir, base));
+        out.push(format!("{}/{}_amd64.so", dir, base));
+    }
+    out
+}
+
+impl ClGame {
+    /// Реальная проба client DLL (`CL_LoadProgs` до `Initialize`):
+    /// dlopen первого загружаемого кандидата из [`client_dll_candidates`],
+    /// резолв обеих таблиц экспортов по именам. Функции DLL НЕ вызываются;
+    /// `h_instance=true` только при живом хэндле.
+    pub fn probe_client_dll(&mut self, gamedir: &str, name: &str) -> Result<ClientDllProbe, String> {
+        if let Some(old) = self.client_dll_probe.take() {
+            if old.handle != 0 {
+                w3_b081::dlclose_native(old.handle);
+            }
+        }
+        self.client_dll_initialized = false;
+        self.client_engfuncs = None;
+        let cands = client_dll_candidates(gamedir, name);
+        let mut handle = 0usize;
+        let mut used = String::new();
+        let mut last_err = String::new();
+        for c in &cands {
+            if !std::path::Path::new(c).is_file() {
+                continue;
+            }
+            handle = w3_b081::dlopen_native(c);
+            if handle != 0 {
+                used = c.clone();
+                break;
+            }
+            last_err = w3_b081::dlerror_native();
+        }
+        if handle == 0 {
+            let err = format!(
+                "CL_LoadProgs: can't load client dll {:?}: {}",
+                cands,
+                if last_err.is_empty() { "no candidate file".to_string() } else { last_err }
+            );
+            self.last_host_error = Some(err.clone());
+            return Err(err);
+        }
+        let mut probe = ClientDllProbe { path: used, handle, ..Default::default() };
+        for n in CDLL_EXPORTS.iter().chain(CDLL_NEW_EXPORTS.iter()) {
+            let a = w3_b081::dlsym_native(handle, n);
+            if a != 0 {
+                probe.export_addrs.insert((*n).to_string(), a);
+            }
+        }
+        for n in CDLL_EXPORTS {
+            if probe.export_addrs.contains_key(n) {
+                probe.present.push(n.to_string());
+            } else {
+                probe.missing_critical.push(n.to_string());
+            }
+        }
+        for n in CDLL_NEW_EXPORTS {
+            if probe.export_addrs.contains_key(n) {
+                probe.present_new.push(n.to_string());
+            }
+        }
+        self.dll_funcs_present = probe.present.iter().cloned().collect();
+        self.h_instance = true;
+        self.client_dll_probe = Some(probe.clone());
+        Ok(probe)
+    }
+
+    /// Живой хендшейк client DLL: `Initialize(&gEngfuncs, CLDLL_INTERFACE_VERSION)`
+    /// (cl_game.c:4085) на нейтральной стаб-таблице. Успех = DLL вернула
+    /// ненулевое; `client_dll_initialized=true`, таблица живёт в
+    /// `client_engfuncs` (клиент копирует её memcpy'ем в свою g_eng).
+    /// `pfnInit`/`HUD_Init` НЕ вызываются — им нужны живые тела слотов.
+    pub fn handshake_client_dll(&mut self) -> Result<bool, String> {
+        if self.client_dll_initialized {
+            return Ok(true);
+        }
+        let addr = self
+            .client_dll_probe
+            .as_ref()
+            .and_then(|p| p.export_addrs.get("Initialize"))
+            .copied()
+            .unwrap_or(0);
+        if addr == 0 {
+            let err = "CL_LoadProgs: no Initialize export (probe first / named exports absent)\n".to_string();
+            self.last_host_error = Some(err.clone());
+            return Err(err);
+        }
+        self.client_engfuncs = Some(build_client_engfuncs_stub_table());
+        let table_ptr = self.client_engfuncs.as_ref().expect("just set").as_ptr();
+        let init_fn: unsafe extern "C" fn(*const usize, i32) -> i32 =
+            unsafe { std::mem::transmute(addr) };
+        // SAFETY: addr — живой dlopen из probe_client_dll; библиотека не
+        // закрывается до следующей пробы; таблица в Box внутри self.
+        let r = unsafe { init_fn(table_ptr, CLDLL_INTERFACE_VERSION) };
+        if r == 0 {
+            let err = "CL_LoadProgs: can't init client API (Initialize returned 0)\n".to_string();
+            self.last_host_error = Some(err.clone());
+            return Err(err);
+        }
+        self.client_dll_initialized = true;
+        Ok(true)
+    }
+
+    /// Закрыть client DLL: сбросить пробу/таблицу, закрыть хэндл.
+    pub fn unload_client_dll(&mut self) {
+        if let Some(p) = self.client_dll_probe.take() {
+            if p.handle != 0 {
+                w3_b081::dlclose_native(p.handle);
+            }
+        }
+        self.client_engfuncs = None;
+        self.client_dll_initialized = false;
+        self.h_instance = false;
+        self.dll_funcs_present.clear();
     }
 }
 

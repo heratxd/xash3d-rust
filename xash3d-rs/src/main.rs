@@ -120,6 +120,30 @@ fn main() {
                 }
                 Err(e) => eprintln!("[rust-engine] WARNING: world load failed: {}", e),
             }
+            // LIVE CLIENT DLL: проба + Initialize(&gEngfuncs, 7) настоящей
+            // client*.so (W2-B018 ClGame, зеркало серверного svspawn).
+            // Только с явным рутом: <root>/<game>/cl_dlls/client{,_amd64}.so.
+            if let Some(root) = std::env::var_os("XASH_RUST_ROOTDIR") {
+                if let Some(game) = arg_value(&args, "-game") {
+                    let gamedir = format!("{}/{}", root.to_string_lossy(), game);
+                    if let Some(cl) = svc.cl_host_mut() {
+                        match cl.cl_game.probe_client_dll(&gamedir, "client") {
+                            Ok(p) => match cl.cl_game.handshake_client_dll() {
+                                Ok(_) => eprintln!(
+                                    "[clspawn] client handshake ok: {} exports={}/{} new={} missing={:?}",
+                                    p.path,
+                                    p.present.len(),
+                                    xash3d::w2_b018::CDLL_EXPORTS.len(),
+                                    p.present_new.len(),
+                                    p.missing_critical
+                                ),
+                                Err(e) => eprintln!("[clspawn] client Initialize failed: {}", e),
+                            },
+                            Err(e) => eprintln!("[clspawn] client probe failed: {}", e),
+                        }
+                    }
+                }
+            }
         }
     }
 
