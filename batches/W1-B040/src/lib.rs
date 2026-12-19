@@ -8,11 +8,16 @@
 //! game-DLL `PlayerMove`/`PostRunCmd`, sound/event playback) goes through
 //! the local [`PmoveEngine`] trait whose default impls are neutral
 //! no-hit / identity implementations (empty world, no DLL side effects).
-//! The one big orchestrator that needs `cls`/`cl`/`netchan` globals,
-//! [`cl_predict_movement`], carries no client state in this port and is
-//! a no-op here; its pure sub-steps are ported as [`run_prediction_loop`],
-//! [`calc_prediction_t`], [`interpolate_predicted`],
-//! [`update_predicted_onground`] and [`apply_correction_smoothing`].
+//! The big orchestrator `CL_PredictMovement` (which reads `cls`/`cl`/
+//! `netchan`/`refdef`/`host` globals in C) is assembled here as
+//! [`cl_predict_movement`] over an explicit [`PredictMovementState`]
+//! (all former globals as plain fields — no global state), reusing the
+//! ported sub-steps [`run_prediction_loop`], [`calc_prediction_t`],
+//! [`interpolate_predicted`], [`update_predicted_onground`],
+//! [`apply_correction_smoothing`] and [`cl_check_prediction_error`].
+//! Engine-side hooks it needs at the C call points (`CL_SetSolidEntities`,
+//! `CL_SetSolidPlayers`, `CL_SetIdealPitch`) are default no-op methods
+//! on [`PmoveEngine`] for the integrator to override.
 //!
 //! Every locally-defined mirror of an engine type is tagged
 //! `integrator: dedup`.
@@ -25,7 +30,7 @@
 /// `lerp_to(frac, end)` -> canon `lerp(end, frac)`;
 /// local `a.ma(s, b) = a + s*b` vs canon `x.ma(s, add) = add + x*s` —
 /// call sites swapped receiver/add to preserve semantics (see SUMMARY).
-pub use xtypes::{Vec3, vec3_t};
+pub use xtypes::{vec3_t, Vec3};
 
 // ---------------------------------------------------------------- constants
 
@@ -677,13 +682,33 @@ pub fn matrix_from_entity(angles: Vec3, origin: Vec3, scale: f32) -> Mat4 {
         let (sy, cy) = (angles[YAW] * deg).sin_cos();
         let (sp, cp) = (angles[PITCH] * deg).sin_cos();
         let (sr, cr) = (angles[ROLL] * deg).sin_cos();
-        out[0] = [(cp * cy) * scale, (sr * sp * cy + cr * -sy) * scale, (cr * sp * cy + -sr * -sy) * scale, origin.x];
-        out[1] = [(cp * sy) * scale, (sr * sp * sy + cr * cy) * scale, (cr * sp * sy + -sr * cy) * scale, origin.y];
-        out[2] = [(-sp) * scale, (sr * cp) * scale, (cr * cp) * scale, origin.z];
+        out[0] = [
+            (cp * cy) * scale,
+            (sr * sp * cy + cr * -sy) * scale,
+            (cr * sp * cy + -sr * -sy) * scale,
+            origin.x,
+        ];
+        out[1] = [
+            (cp * sy) * scale,
+            (sr * sp * sy + cr * cy) * scale,
+            (cr * sp * sy + -sr * cy) * scale,
+            origin.y,
+        ];
+        out[2] = [
+            (-sp) * scale,
+            (sr * cp) * scale,
+            (cr * cp) * scale,
+            origin.z,
+        ];
     } else if angles[PITCH] != 0.0 {
         let (sy, cy) = (angles[YAW] * deg).sin_cos();
         let (sp, cp) = (angles[PITCH] * deg).sin_cos();
-        out[0] = [(cp * cy) * scale, (-sy) * scale, (sp * cy) * scale, origin.x];
+        out[0] = [
+            (cp * cy) * scale,
+            (-sy) * scale,
+            (sp * cy) * scale,
+            origin.x,
+        ];
         out[1] = [(cp * sy) * scale, cy * scale, (sp * sy) * scale, origin.y];
         out[2] = [(-sp) * scale, 0.0, cp * scale, origin.z];
     } else if angles[YAW] != 0.0 {
@@ -719,7 +744,10 @@ pub fn matrix_transform_positive_plane(m: &Mat4, normal: Vec3, d: f32) -> (Vec3,
         (normal.x * m[1][0] + normal.y * m[1][1] + normal.z * m[1][2]) * iscale,
         (normal.x * m[2][0] + normal.y * m[2][1] + normal.z * m[2][2]) * iscale,
     );
-    (out, d * scale + (out.x * m[0][3] + out.y * m[1][3] + out.z * m[2][3]))
+    (
+        out,
+        d * scale + (out.x * m[0][3] + out.y * m[1][3] + out.z * m[2][3]),
+    )
 }
 
 // ---------------------------------------------------------------- engine trait
@@ -736,7 +764,15 @@ pub trait PmoveEngine {
     /// No-hit clip: not allsolid/startsolid, fraction 1 at `end`
     /// (all other trace fields left as the caller preset them, as in
     /// the no-DLL branch of `CL_ClipPMoveToEntity`).
-    fn clip_move_to_entity(&self, _pe: &PhysEnt, _start: Vec3, _mins: Vec3, _maxs: Vec3, end: Vec3, tr: &mut PmTrace) {
+    fn clip_move_to_entity(
+        &self,
+        _pe: &PhysEnt,
+        _start: Vec3,
+        _mins: Vec3,
+        _maxs: Vec3,
+        end: Vec3,
+        tr: &mut PmTrace,
+    ) {
         tr.allsolid = false;
         tr.startsolid = false;
         tr.fraction = 1.0;
@@ -754,7 +790,12 @@ pub trait PmoveEngine {
         _ignore_pe: i32,
         _filter: Option<&dyn Fn(&PhysEnt) -> bool>,
     ) -> PmTrace {
-        PmTrace { fraction: 1.0, endpos: end, ent: -1, ..Default::default() }
+        PmTrace {
+            fraction: 1.0,
+            endpos: end,
+            ent: -1,
+            ..Default::default()
+        }
     }
     /// C writes the (no-hit) trace to `*ptrace` and returns -1
     /// ("didn't hit anything") when no physent contains `pos`.
@@ -765,7 +806,12 @@ pub trait PmoveEngine {
         ptrace: &mut PmTrace,
         _filter: Option<&dyn Fn(&PhysEnt) -> bool>,
     ) -> i32 {
-        *ptrace = PmTrace { fraction: 1.0, endpos: pos, ent: -1, ..Default::default() };
+        *ptrace = PmTrace {
+            fraction: 1.0,
+            endpos: pos,
+            ent: -1,
+            ..Default::default()
+        };
         -1
     }
     /// C returns `CONTENTS_NONE` for a missing hull; `CONTENTS_NONE`
@@ -786,7 +832,16 @@ pub trait PmoveEngine {
     }
     /// No-hit hull check: fraction 1 at `end` (plane/ent left untouched;
     /// `pfn_trace_model` recomputes endpos from the fraction anyway).
-    fn recursive_hull_check(&self, _hull: &HullHandle, _num: i32, _plane_node: i32, _plane_side: i32, _start: Vec3, end: Vec3, trace: &mut TraceResult) {
+    fn recursive_hull_check(
+        &self,
+        _hull: &HullHandle,
+        _num: i32,
+        _plane_node: i32,
+        _plane_side: i32,
+        _start: Vec3,
+        end: Vec3,
+        trace: &mut TraceResult,
+    ) {
         trace.fraction = 1.0;
         trace.endpos = end;
     }
@@ -799,7 +854,17 @@ pub trait PmoveEngine {
         None
     }
     /// Silent: no audio backend wired.
-    fn play_sound(&self, _pmove: &PlayerMove, _channel: i32, _sample: &str, _volume: f32, _attenuation: f32, _flags: i32, _pitch: i32) {}
+    fn play_sound(
+        &self,
+        _pmove: &PlayerMove,
+        _channel: i32,
+        _sample: &str,
+        _volume: f32,
+        _attenuation: f32,
+        _flags: i32,
+        _pitch: i32,
+    ) {
+    }
     /// No event backend wired.
     fn playback_event_full(
         &self,
@@ -824,9 +889,27 @@ pub trait PmoveEngine {
     fn player_move(&self, _pmove: &mut PlayerMove, _server: bool) {}
     /// Game DLL `pfnPostRunCmd`: identity — callers pre-seed `*to`
     /// (finish result / copy of `from`), left untouched here.
-    fn post_run_cmd(&self, _from: &LocalState, _to: &mut LocalState, _cmd: &UserCmd, _runfuncs: bool, _time: f64, _random_seed: u32) {}
+    fn post_run_cmd(
+        &self,
+        _from: &LocalState,
+        _to: &mut LocalState,
+        _cmd: &UserCmd,
+        _runfuncs: bool,
+        _time: f64,
+        _random_seed: u32,
+    ) {
+    }
     /// Game DLL `pfnPlayerMoveInit`: no state to initialise.
     fn player_move_init(&self, _pmove: &mut PlayerMove) {}
+    /// `CL_SetSolidEntities()` call point of `CL_PredictMovement`:
+    /// integrator wraps [`cl_set_solid_entities`] with its entity data.
+    fn set_solid_entities(&self, _pmove: &mut PlayerMove) {}
+    /// `CL_SetSolidPlayers(cl.playernum)` call point: integrator wraps
+    /// [`cl_set_solid_players`] with its entity/state data.
+    fn set_solid_players(&self, _pmove: &mut PlayerMove, _playernum: i32) {}
+    /// `CL_SetIdealPitch()` call point at the end of the predicted
+    /// branch: no client view state in this port, no-op default.
+    fn set_ideal_pitch(&self) {}
     /// `Pmove_Init()` (shared pmove init, unported module): no-op default.
     fn pmove_init(&self, _pmove: &mut PlayerMove) {}
     /// `Mod_SetupHulls(player_mins, player_maxs)`: no-op default.
@@ -943,13 +1026,25 @@ pub fn cl_copy_entity_to_phys_ent(ent: &ClEntity, model: Option<&ModelInfo>) -> 
             pe.maxs = cs.maxs;
         }
         SOLID_CUSTOM => {
-            pe.model = if model.is_brush() { Some(model.clone()) } else { None };
-            pe.studiomodel = if model.is_studio() { Some(model.clone()) } else { None };
+            pe.model = if model.is_brush() {
+                Some(model.clone())
+            } else {
+                None
+            };
+            pe.studiomodel = if model.is_studio() {
+                Some(model.clone())
+            } else {
+                None
+            };
             pe.mins = cs.mins;
             pe.maxs = cs.maxs;
         }
         _ => {
-            pe.studiomodel = if model.is_studio() { Some(model.clone()) } else { None };
+            pe.studiomodel = if model.is_studio() {
+                Some(model.clone())
+            } else {
+                None
+            };
             pe.mins = cs.mins;
             pe.maxs = cs.maxs;
         }
@@ -965,7 +1060,11 @@ pub fn cl_copy_entity_to_phys_ent(ent: &ClEntity, model: Option<&ModelInfo>) -> 
     pe.controller = cs.controller;
     pe.blending = [cs.blending[0], cs.blending[1]];
     pe.movetype = cs.movetype;
-    pe.takedamage = if pe.player != 0 { DAMAGE_AIM } else { DAMAGE_YES };
+    pe.takedamage = if pe.player != 0 {
+        DAMAGE_AIM
+    } else {
+        DAMAGE_YES
+    };
     pe.team = cs.team;
     pe.classnumber = cs.playerclass;
     pe.blooddecal = 0;
@@ -1023,7 +1122,9 @@ pub fn cl_add_links_to_pmove<F>(
     F: Fn(&ClEntity) -> Option<ModelInfo>,
 {
     for &idx in entity_numbers {
-        let Some(check) = get_entity(idx) else { continue };
+        let Some(check) = get_entity(idx) else {
+            continue;
+        };
         if !add_links_admits(&check, playernum) {
             continue;
         }
@@ -1033,7 +1134,11 @@ pub fn cl_add_links_to_pmove<F>(
                 pmove.visents.push(pe);
             }
         }
-        if solid == SOLID_BSP || solid == SOLID_BBOX || solid == SOLID_SLIDEBOX || solid == SOLID_CUSTOM {
+        if solid == SOLID_BSP
+            || solid == SOLID_BBOX
+            || solid == SOLID_SLIDEBOX
+            || solid == SOLID_CUSTOM
+        {
             if (pmove.physents.len() as i32) < (MAX_PHYSENTS as i32 - maxclients) {
                 if let Some(pe) = cl_copy_entity_to_phys_ent(&check, model_of(&check).as_ref()) {
                     pmove.physents.push(pe);
@@ -1073,7 +1178,9 @@ pub fn cl_set_solid_players<F, G>(
         if j == playernum {
             continue;
         }
-        let Some(ent) = get_entity(j + 1) else { continue };
+        let Some(ent) = get_entity(j + 1) else {
+            continue;
+        };
         if !ent.player {
             continue;
         }
@@ -1104,7 +1211,8 @@ pub fn cl_set_solid_players<F, G>(
 /// Test point for a moveent in `CL_TruePointContents`/`CL_WaterEntity`:
 /// `p - offset`, or inverse matrix transform for origin-bearing rotated models.
 fn moveent_test_point(engine: &dyn PmoveEngine, pe: &PhysEnt, offset: Vec3, p: Vec3) -> Vec3 {
-    let rotated = pe.model.as_ref().map(|m| m.has_origin()).unwrap_or(false) && !pe.angles.is_null();
+    let rotated =
+        pe.model.as_ref().map(|m| m.has_origin()).unwrap_or(false) && !pe.angles.is_null();
     if rotated {
         let m = matrix_from_entity(pe.angles, offset, 1.0);
         matrix_vector_i_transform(&m, p)
@@ -1123,7 +1231,9 @@ pub fn cl_true_point_contents(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, 
         if pe.solid != SOLID_NOT {
             continue;
         }
-        let Some(model) = pe.model.clone() else { continue };
+        let Some(model) = pe.model.clone() else {
+            continue;
+        };
         if !model.is_brush() {
             continue;
         }
@@ -1148,7 +1258,12 @@ pub fn pfn_true_point_contents(engine: &dyn PmoveEngine, pmove: &mut PlayerMove,
 
 /// `pfnPointContents`: current-contents normalized to CONTENTS_WATER,
 /// raw value optionally written to `*truecontents`.
-pub fn pfn_point_contents(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, p: Vec3, truecontents: Option<&mut i32>) -> i32 {
+pub fn pfn_point_contents(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    p: Vec3,
+    truecontents: Option<&mut i32>,
+) -> i32 {
     let mut cont = cl_true_point_contents(engine, pmove, p);
     let truecont = cont;
     if let Some(t) = truecontents {
@@ -1169,7 +1284,9 @@ pub fn cl_water_entity(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, pos: Op
         if pe.solid != SOLID_NOT {
             continue;
         }
-        let Some(model) = pe.model.clone() else { continue };
+        let Some(model) = pe.model.clone() else {
+            continue;
+        };
         if !model.is_brush() {
             continue;
         }
@@ -1186,7 +1303,12 @@ pub fn cl_water_entity(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, pos: Op
 }
 
 /// `CL_GetWaterEntity`: entity for `CL_WaterEntity`, `None` for world/none.
-pub fn cl_get_water_entity<'a>(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, pos: Vec3, entities: &'a [ClEntity]) -> Option<&'a ClEntity> {
+pub fn cl_get_water_entity<'a>(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    pos: Vec3,
+    entities: &'a [ClEntity],
+) -> Option<&'a ClEntity> {
     let entnum = cl_water_entity(engine, pmove, Some(pos));
     if entnum <= 0 {
         return None;
@@ -1197,7 +1319,13 @@ pub fn cl_get_water_entity<'a>(engine: &dyn PmoveEngine, pmove: &mut PlayerMove,
 // ---------------------------------------------------------------- traced wrappers (pfn*)
 
 /// `CL_TraceLine`: point-hull (usehull=2) trace over physents, hull restored.
-pub fn cl_trace_line(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, start: Vec3, end: Vec3, flags: i32) -> PmTrace {
+pub fn cl_trace_line(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    start: Vec3,
+    end: Vec3,
+    flags: i32,
+) -> PmTrace {
     let old_usehull = pmove.usehull;
     pmove.usehull = 2;
     let tr = engine.player_trace_ext(pmove, start, end, flags, &pmove.physents.clone(), -1, None);
@@ -1206,34 +1334,91 @@ pub fn cl_trace_line(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, start: Ve
 }
 
 /// `pfnTestPlayerPosition`.
-pub fn pfn_test_player_position(engine: &dyn PmoveEngine, pmove: &PlayerMove, pos: Vec3, ptrace: &mut PmTrace) -> i32 {
+pub fn pfn_test_player_position(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    pos: Vec3,
+    ptrace: &mut PmTrace,
+) -> i32 {
     engine.test_player_position(pmove, pos, ptrace, None)
 }
 
 /// `pfnTestPlayerPositionEx`.
-pub fn pfn_test_player_position_ex(engine: &dyn PmoveEngine, pmove: &PlayerMove, pos: Vec3, ptrace: &mut PmTrace, filter: Option<&dyn Fn(&PhysEnt) -> bool>) -> i32 {
+pub fn pfn_test_player_position_ex(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    pos: Vec3,
+    ptrace: &mut PmTrace,
+    filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+) -> i32 {
     engine.test_player_position(pmove, pos, ptrace, filter)
 }
 
 /// `pfnPlayerTrace` (over physents).
-pub fn pfn_player_trace(engine: &dyn PmoveEngine, pmove: &PlayerMove, start: Vec3, end: Vec3, trace_flags: i32, ignore_pe: i32) -> PmTrace {
-    engine.player_trace_ext(pmove, start, end, trace_flags, &pmove.physents, ignore_pe, None)
+pub fn pfn_player_trace(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    start: Vec3,
+    end: Vec3,
+    trace_flags: i32,
+    ignore_pe: i32,
+) -> PmTrace {
+    engine.player_trace_ext(
+        pmove,
+        start,
+        end,
+        trace_flags,
+        &pmove.physents,
+        ignore_pe,
+        None,
+    )
 }
 
 /// `pfnPlayerTraceEx` (over physents, with ignore filter).
-pub fn pfn_player_trace_ex(engine: &dyn PmoveEngine, pmove: &PlayerMove, start: Vec3, end: Vec3, trace_flags: i32, filter: Option<&dyn Fn(&PhysEnt) -> bool>) -> PmTrace {
+pub fn pfn_player_trace_ex(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    start: Vec3,
+    end: Vec3,
+    trace_flags: i32,
+    filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+) -> PmTrace {
     engine.player_trace_ext(pmove, start, end, trace_flags, &pmove.physents, -1, filter)
 }
 
 /// `pfnTraceLine`: dispatches on flags to physents/visents with `usehull`
 /// temporarily set. Deviation: C returns a stale `static pmtrace_t` for
 /// unmatched flags; we return a default trace.
-pub fn pfn_trace_line(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, start: Vec3, end: Vec3, flags: i32, usehull: i32, ignore_pe: i32) -> PmTrace {
+pub fn pfn_trace_line(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    start: Vec3,
+    end: Vec3,
+    flags: i32,
+    usehull: i32,
+    ignore_pe: i32,
+) -> PmTrace {
     let old_usehull = pmove.usehull;
     pmove.usehull = usehull;
     let tr = match flags {
-        PM_TRACELINE_PHYSENTSONLY => engine.player_trace_ext(pmove, start, end, 0, &pmove.physents.clone(), ignore_pe, None),
-        PM_TRACELINE_ANYVISIBLE => engine.player_trace_ext(pmove, start, end, 0, &pmove.visents.clone(), ignore_pe, None),
+        PM_TRACELINE_PHYSENTSONLY => engine.player_trace_ext(
+            pmove,
+            start,
+            end,
+            0,
+            &pmove.physents.clone(),
+            ignore_pe,
+            None,
+        ),
+        PM_TRACELINE_ANYVISIBLE => engine.player_trace_ext(
+            pmove,
+            start,
+            end,
+            0,
+            &pmove.visents.clone(),
+            ignore_pe,
+            None,
+        ),
         _ => PmTrace::default(),
     };
     pmove.usehull = old_usehull;
@@ -1241,12 +1426,24 @@ pub fn pfn_trace_line(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, start: V
 }
 
 /// `pfnTraceLineEx`: like [`pfn_trace_line`] but ignore_pe=-1 and a filter.
-pub fn pfn_trace_line_ex(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, start: Vec3, end: Vec3, flags: i32, usehull: i32, filter: Option<&dyn Fn(&PhysEnt) -> bool>) -> PmTrace {
+pub fn pfn_trace_line_ex(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    start: Vec3,
+    end: Vec3,
+    flags: i32,
+    usehull: i32,
+    filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+) -> PmTrace {
     let old_usehull = pmove.usehull;
     pmove.usehull = usehull;
     let tr = match flags {
-        PM_TRACELINE_PHYSENTSONLY => engine.player_trace_ext(pmove, start, end, 0, &pmove.physents.clone(), -1, filter),
-        PM_TRACELINE_ANYVISIBLE => engine.player_trace_ext(pmove, start, end, 0, &pmove.visents.clone(), -1, filter),
+        PM_TRACELINE_PHYSENTSONLY => {
+            engine.player_trace_ext(pmove, start, end, 0, &pmove.physents.clone(), -1, filter)
+        }
+        PM_TRACELINE_ANYVISIBLE => {
+            engine.player_trace_ext(pmove, start, end, 0, &pmove.visents.clone(), -1, filter)
+        }
         _ => PmTrace::default(),
     };
     pmove.usehull = old_usehull;
@@ -1254,12 +1451,21 @@ pub fn pfn_trace_line_ex(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, start
 }
 
 /// `pfnHullPointContents`.
-pub fn pfn_hull_point_contents(engine: &dyn PmoveEngine, hull: &HullHandle, num: i32, p: Vec3) -> i32 {
+pub fn pfn_hull_point_contents(
+    engine: &dyn PmoveEngine,
+    hull: &HullHandle,
+    num: i32,
+    p: Vec3,
+) -> i32 {
     engine.hull_point_contents(hull, num, p)
 }
 
 /// `pfnHullForBsp`.
-pub fn pfn_hull_for_bsp(engine: &dyn PmoveEngine, pmove: &PlayerMove, pe: &PhysEnt) -> (HullHandle, Vec3) {
+pub fn pfn_hull_for_bsp(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    pe: &PhysEnt,
+) -> (HullHandle, Vec3) {
     engine.hull_for_bsp(pe, pmove)
 }
 
@@ -1267,7 +1473,13 @@ pub fn pfn_hull_for_bsp(engine: &dyn PmoveEngine, pmove: &PlayerMove, pe: &PhysE
 /// BSP ent is rotated), recursive hull check, plane back-transform,
 /// `endpos = lerp(start, fraction, end)`. Returns the filled trace
 /// (C returns `trace->fraction` and fills `*trace`).
-pub fn pfn_trace_model(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, pe: &PhysEnt, start: Vec3, end: Vec3) -> TraceResult {
+pub fn pfn_trace_model(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    pe: &PhysEnt,
+    start: Vec3,
+    end: Vec3,
+) -> TraceResult {
     let old_usehull = pmove.usehull;
     pmove.usehull = 2;
     let (hull, offset) = engine.hull_for_bsp(pe, pmove);
@@ -1276,7 +1488,11 @@ pub fn pfn_trace_model(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, pe: &Ph
     let rotated = pe.solid == SOLID_BSP && !pe.angles.is_null();
     let (start_l, end_l, matrix) = if rotated {
         let m = matrix_from_entity(pe.angles, offset, 1.0);
-        (matrix_vector_i_transform(&m, start), matrix_vector_i_transform(&m, end), Some(m))
+        (
+            matrix_vector_i_transform(&m, start),
+            matrix_vector_i_transform(&m, end),
+            Some(m),
+        )
     } else {
         (start - offset, end - offset, None)
     };
@@ -1295,7 +1511,13 @@ pub fn pfn_trace_model(engine: &dyn PmoveEngine, pmove: &mut PlayerMove, pe: &Ph
 }
 
 /// `pfnTraceTexture`: bounds-checked ground index.
-pub fn pfn_trace_texture(engine: &dyn PmoveEngine, pmove: &PlayerMove, ground: i32, vstart: Vec3, vend: Vec3) -> Option<String> {
+pub fn pfn_trace_texture(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    ground: i32,
+    vstart: Vec3,
+    vend: Vec3,
+) -> Option<String> {
     if ground < 0 || ground as usize >= pmove.physents.len() {
         return None;
     }
@@ -1303,7 +1525,13 @@ pub fn pfn_trace_texture(engine: &dyn PmoveEngine, pmove: &PlayerMove, ground: i
 }
 
 /// `pfnTraceSurface`: bounds-checked ground index.
-pub fn pfn_trace_surface(engine: &dyn PmoveEngine, pmove: &PlayerMove, ground: i32, vstart: Vec3, vend: Vec3) -> Option<MsurfaceHandle> {
+pub fn pfn_trace_surface(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    ground: i32,
+    vstart: Vec3,
+    vend: Vec3,
+) -> Option<MsurfaceHandle> {
     if ground < 0 || ground as usize >= pmove.physents.len() {
         return None;
     }
@@ -1311,7 +1539,16 @@ pub fn pfn_trace_surface(engine: &dyn PmoveEngine, pmove: &PlayerMove, ground: i
 }
 
 /// `pfnPlaySound`: silent unless `runfuncs`.
-pub fn pfn_play_sound(engine: &dyn PmoveEngine, pmove: &PlayerMove, channel: i32, sample: &str, volume: f32, attenuation: f32, flags: i32, pitch: i32) {
+pub fn pfn_play_sound(
+    engine: &dyn PmoveEngine,
+    pmove: &PlayerMove,
+    channel: i32,
+    sample: &str,
+    volume: f32,
+    attenuation: f32,
+    flags: i32,
+    pitch: i32,
+) {
     if !pmove.runfuncs {
         return;
     }
@@ -1335,15 +1572,38 @@ pub fn pfn_playback_event_full(
     bparam1: i32,
     bparam2: i32,
 ) {
-    let Some(ent) = get_entity(clientindex + 1) else { return };
-    engine.playback_event_full(flags, clientindex, &ent, eventindex, delay, origin, angles, fparam1, fparam2, iparam1, iparam2, bparam1, bparam2);
+    let Some(ent) = get_entity(clientindex + 1) else {
+        return;
+    };
+    engine.playback_event_full(
+        flags,
+        clientindex,
+        &ent,
+        eventindex,
+        delay,
+        origin,
+        angles,
+        fparam1,
+        fparam2,
+        iparam1,
+        iparam2,
+        bparam1,
+        bparam2,
+    );
 }
 
 // ---------------------------------------------------------------- particle / stuck-touch
 
 /// `pfnParticle` field logic applied to an allocated particle
 /// (`die += life`, static type, `vel = (0, 0, zpos*zvel)` with i32 product).
-pub fn apply_static_particle(p: &mut Particle, origin: Vec3, color: i16, life: f32, zpos: i32, zvel: i32) {
+pub fn apply_static_particle(
+    p: &mut Particle,
+    origin: Vec3,
+    color: i16,
+    life: f32,
+    zpos: i32,
+    zvel: i32,
+) {
     p.die += life;
     p.color = color;
     p.ptype = PT_STATIC;
@@ -1353,7 +1613,14 @@ pub fn apply_static_particle(p: &mut Particle, origin: Vec3, color: i16, life: f
 
 /// `pfnParticle` with allocator closure (`CL_AllocParticle`).
 /// `None` origin is rejected before allocating, as in C.
-pub fn pfn_particle<A>(alloc: A, origin: Option<Vec3>, color: i16, life: f32, zpos: i32, zvel: i32) -> Option<Particle>
+pub fn pfn_particle<A>(
+    alloc: A,
+    origin: Option<Vec3>,
+    color: i16,
+    life: f32,
+    zpos: i32,
+    zvel: i32,
+) -> Option<Particle>
 where
     A: FnOnce() -> Option<Particle>,
 {
@@ -1471,7 +1738,14 @@ fn copy_info_string(dst: &mut [u8; MAX_PHYSINFO_STRING], src: &[u8; MAX_PHYSINFO
 }
 
 /// `CL_SetupPMove`.
-pub fn cl_setup_pmove(pmove: &mut PlayerMove, from: &LocalState, ucmd: &UserCmd, runfuncs: bool, time: f64, params: SetupParams) {
+pub fn cl_setup_pmove(
+    pmove: &mut PlayerMove,
+    from: &LocalState,
+    ucmd: &UserCmd,
+    runfuncs: bool,
+    time: f64,
+    params: SetupParams,
+) {
     let ps = &from.playerstate;
     let cd = &from.client;
     pmove.player_index = ps.number - 1;
@@ -1592,7 +1866,18 @@ pub fn cl_run_usercmd(
         let mut split = cur_u;
         split.msec /= 2;
         let mut temp = LocalState::default();
-        cl_run_usercmd(engine, pmove, predicted_lastground, &cur_from, &mut temp, &split, runfuncs, time, random_seed, params);
+        cl_run_usercmd(
+            engine,
+            pmove,
+            predicted_lastground,
+            &cur_from,
+            &mut temp,
+            &split,
+            runfuncs,
+            time,
+            random_seed,
+            params,
+        );
         cur_from = temp;
         cur_u = split;
     }
@@ -1625,7 +1910,15 @@ pub fn cl_fake_usercmd(
         let mut split = cur_u;
         split.msec /= 2;
         let mut temp = LocalState::default();
-        cl_fake_usercmd(engine, &cur_from, &mut temp, &split, runfuncs, elapsed, random_seed);
+        cl_fake_usercmd(
+            engine,
+            &cur_from,
+            &mut temp,
+            &split,
+            runfuncs,
+            elapsed,
+            random_seed,
+        );
         cur_from = temp;
         cur_u = split;
     }
@@ -1726,7 +2019,12 @@ pub fn calc_prediction_t(t0: f32, t1: f32, realtime: f32) -> f32 {
 /// Interpolation tail of `CL_PredictMovement`: >128 units/axis snap to
 /// `to`, else lerp origin/velocity/punchangle (view_ofs only when the
 /// hull is unchanged). Always copies waterlevel/viewmodel/usehull from `to`.
-pub fn interpolate_predicted(from: &LocalState, to: &LocalState, predicted: &mut PredictedState, t: f32) {
+pub fn interpolate_predicted(
+    from: &LocalState,
+    to: &LocalState,
+    predicted: &mut PredictedState,
+    t: f32,
+) {
     let d_origin = to.playerstate.origin - from.playerstate.origin;
     if d_origin.x.abs() > 128.0 || d_origin.y.abs() > 128.0 || d_origin.z.abs() > 128.0 {
         predicted.origin = to.playerstate.origin;
@@ -1756,7 +2054,11 @@ pub fn interpolate_predicted(from: &LocalState, to: &LocalState, predicted: &mut
 /// onground/moving tail of `CL_PredictMovement`. `ground_origins` is
 /// `(curstate.origin, prevstate.origin)` of the ground entity, if any.
 /// Note the commented-out z-delta in C: only the 2D delta counts.
-pub fn update_predicted_onground(predicted: &mut PredictedState, to: &LocalState, ground_origins: Option<(Vec3, Vec3)>) {
+pub fn update_predicted_onground(
+    predicted: &mut PredictedState,
+    to: &LocalState,
+    ground_origins: Option<(Vec3, Vec3)>,
+) {
     if to.client.flags & FL_ONGROUND != 0 {
         predicted.onground = predicted.lastground;
         predicted.moving = 0;
@@ -1776,10 +2078,23 @@ pub fn update_predicted_onground(predicted: &mut PredictedState, to: &LocalState
 /// Smoothing tail of `CL_PredictMovement`. Returns the effective
 /// smoothtime (C writes cvar `cl_smoothtime=0.1` when it is `<= 0`
 /// inside this branch, then re-reads it; reproduced as the return value).
-pub fn apply_correction_smoothing(predicted: &mut PredictedState, frametime: f32, nosmooth: bool, smoothtime_value: f64) -> f64 {
+pub fn apply_correction_smoothing(
+    predicted: &mut PredictedState,
+    frametime: f32,
+    nosmooth: bool,
+    smoothtime_value: f64,
+) -> f64 {
     if predicted.correction_time > 0.0 && !nosmooth && smoothtime_value != 0.0 {
-        let smoothtime = if smoothtime_value <= 0.0 { 0.1 } else { smoothtime_value };
-        predicted.correction_time = bound_f64(0.0, predicted.correction_time - frametime as f64, smoothtime);
+        let smoothtime = if smoothtime_value <= 0.0 {
+            0.1
+        } else {
+            smoothtime_value
+        };
+        predicted.correction_time = bound_f64(
+            0.0,
+            predicted.correction_time - frametime as f64,
+            smoothtime,
+        );
         let d = (1.0 - predicted.correction_time / smoothtime) as f32;
         let delta = predicted.origin - predicted.lastorigin;
         predicted.origin = delta.ma(d, predicted.lastorigin);
@@ -1830,7 +2145,18 @@ pub fn run_prediction_loop(
         let ucmd = commands[current_command_mod].cmd;
         let from_state = predict[from_idx].clone();
         let mut to_state = LocalState::default();
-        cl_run_usercmd(engine, pmove, predicted_lastground, &from_state, &mut to_state, &ucmd, runfuncs, &mut time, (ack + frame) as u32, params);
+        cl_run_usercmd(
+            engine,
+            pmove,
+            predicted_lastground,
+            &from_state,
+            &mut to_state,
+            &ucmd,
+            runfuncs,
+            &mut time,
+            (ack + frame) as u32,
+            params,
+        );
         commands[current_command_mod].processedfuncs = true;
         if let Some(slot) = predicted_origins.get_mut(current_command_mod) {
             *slot = to_state.playerstate.origin;
@@ -1843,11 +2169,299 @@ pub fn run_prediction_loop(
     result
 }
 
-/// `CL_PredictMovement` orchestrator. In C it reads and mutates the
-/// `cls`/`cl`/`netchan`/`refdef`/`host` globals; this port owns none of
-/// that state and the signature carries no state to mutate, so the
-/// body is a neutral no-op. The integrator wires the real prediction
-/// pass from [`run_prediction_loop`] + [`interpolate_predicted`] +
-/// [`update_predicted_onground`] + [`apply_correction_smoothing`] +
-/// [`cl_check_prediction_error`] (see SUMMARY.md NEEDS).
-pub fn cl_predict_movement(_engine: &dyn PmoveEngine) {}
+/// All client/host/netchan state `CL_PredictMovement` reads or mutates
+/// in C (`cls`, `cl`, `netchan`, `refdef`, `host`, prediction cvars),
+/// as plain data — the replacement for the globals. The integrator
+/// fills it per frame (ack/outgoing from the netchan, `frame` from the
+/// latest parsed server frame, `ground_entity_origins` from
+/// `CL_GetEntityByIndex(cl.predicted.lastground)` cur/prev origins).
+/// integrator: dedup — local glue struct, not an engine struct.
+#[derive(Clone, Debug)]
+pub struct PredictMovementState {
+    /// `cls.state == ca_active`.
+    pub active: bool,
+    /// `cls.demoplayback`.
+    pub demoplayback: bool,
+    /// `refdef.cmd` (demo viewangles restore + unpredicted PostRunCmd).
+    pub refdef_cmd: Option<UserCmd>,
+    /// `refdef.cl_viewangles` (written by the demoplayback branch).
+    pub cl_viewangles: Vec3,
+    /// `cl_predict->integer`.
+    pub predict_enabled: bool,
+    /// `Host_IsLocalClient()`.
+    pub local_client: bool,
+    /// `cl_lw->integer`.
+    pub local_weapons: bool,
+    /// `CL_IsPredicted()`.
+    pub is_predicted: bool,
+    /// `cl.frame` snapshot (playerstate/client/weapondata seed).
+    pub frame: LocalState,
+    /// `cl.frame.time`.
+    pub frame_time: f64,
+    /// `cl.playernum`.
+    pub playernum: i32,
+    /// `cl.parsecountmod`.
+    pub parsecountmod: i32,
+    /// `cl.parsecount` (prediction-error log line).
+    pub parsecount: i32,
+    /// `netchan.incoming_acknowledged`.
+    pub ack: i32,
+    /// `netchan.outgoing_sequence`.
+    pub outgoing_command: i32,
+    /// `host.realtime`.
+    pub realtime: f32,
+    /// `host.frametime`.
+    pub frametime: f32,
+    /// `cl.time` (unpredicted PostRunCmd timestamp).
+    pub cl_time: f64,
+    /// `cls.lastoutgoingcommand` (unpredicted PostRunCmd seed).
+    pub last_outgoing_command: u32,
+    /// `cl.maxclients` (prediction-error correction gate).
+    pub maxclients: i32,
+    /// `movevars.maxvelocity` (see `cl_check_prediction_error`).
+    pub maxvelocity: f32,
+    /// `cl_nosmooth->value`.
+    pub nosmooth: bool,
+    /// `cl_smoothtime->value` (<=0 inside the smoothing branch means
+    /// the C code writes the cvar to 0.1; the returned effective value
+    /// is applied by `apply_correction_smoothing` internally and the
+    /// integrator persists the cvar write).
+    pub smoothtime: f64,
+    /// `cl_showerror->integer`.
+    pub showerror: bool,
+    /// `(curstate.origin, prevstate.origin)` of
+    /// `CL_GetEntityByIndex(cl.predicted.lastground)`, if it exists.
+    pub ground_entity_origins: Option<(Vec3, Vec3)>,
+    /// `cl.predict[CL_UPDATE_BACKUP]`.
+    pub predict: Vec<LocalState>,
+    /// `cl.commands[CL_UPDATE_BACKUP]`.
+    pub commands: Vec<RunCmd>,
+    /// `cl.predicted`.
+    pub predicted: PredictedState,
+    /// Outcome of the trailing `CL_CheckPredictionError` (predicted
+    /// branch only; `None` in the fake/unpredicted branches).
+    pub last_prediction_error: Option<PredictionError>,
+    /// Its `MsgDev` line, if it logged one.
+    pub last_prediction_error_msg: Option<String>,
+}
+
+impl Default for PredictMovementState {
+    fn default() -> Self {
+        PredictMovementState {
+            active: false,
+            demoplayback: false,
+            refdef_cmd: None,
+            cl_viewangles: Vec3::ZERO,
+            predict_enabled: true,
+            local_client: false,
+            local_weapons: true,
+            is_predicted: true,
+            frame: LocalState::default(),
+            frame_time: 0.0,
+            playernum: 0,
+            parsecountmod: 0,
+            parsecount: 0,
+            ack: 0,
+            outgoing_command: 0,
+            realtime: 0.0,
+            frametime: 0.0,
+            cl_time: 0.0,
+            last_outgoing_command: 0,
+            maxclients: 1,
+            maxvelocity: 2000.0,
+            nosmooth: false,
+            smoothtime: 0.1,
+            showerror: false,
+            ground_entity_origins: None,
+            predict: vec![LocalState::default(); CL_UPDATE_BACKUP],
+            commands: vec![RunCmd::default(); CL_UPDATE_BACKUP],
+            predicted: PredictedState::default(),
+            last_prediction_error: None,
+            last_prediction_error_msg: None,
+        }
+    }
+}
+
+/// `CL_PredictMovement`, assembled over [`PredictMovementState`]
+/// (state as parameter instead of the `cls`/`cl`/`netchan`/`refdef`/
+/// `host` globals). All three C branches:
+///
+/// 1. fake `cl_lw` branch (`!predict || local client) && cl_lw`):
+///    seed + [`run_prediction_loop`], then predicted filled straight
+///    from the frame client state (no interpolation);
+/// 2. unpredicted branch (`!CL_IsPredicted()`): one `PostRunCmd` over
+///    frame copies with `refdef.cmd`, predicted from its result;
+/// 3. predicted branch: seed + loop, interpolation via
+///    [`calc_prediction_t`]/[`interpolate_predicted`], onground tail,
+///    correction smoothing, `lastorigin`, `CL_SetIdealPitch`, and the
+///    trailing `CL_CheckPredictionError` (outcome stored in `state`).
+///
+/// Returns the loop slots `(prev_from, last_to)` when a command ran
+/// (branches 1 and 3), else `None`. One deliberate deviation from C:
+/// the interpolation `from` is the *previous* predict slot returned by
+/// [`run_prediction_loop`], not C's post-loop `from == to` pointer
+/// (zero-delta bug — see SUMMARY.md); the integrator picks behaviour
+/// by using this assembly as-is.
+pub fn cl_predict_movement(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    state: &mut PredictMovementState,
+    params: SetupParams,
+) -> Option<(usize, usize)> {
+    if !state.active {
+        return None;
+    }
+    if state.demoplayback {
+        if let Some(cmd) = state.refdef_cmd {
+            state.cl_viewangles = cmd.viewangles;
+        }
+    }
+    // CL_SetUpPlayerPrediction(false, false) — body is #if 0 in C.
+    cl_set_up_player_prediction(0, 0);
+    let mask = CL_UPDATE_MASK;
+    let pcm = ((state.parsecountmod & mask) as usize).min(CL_UPDATE_BACKUP - 1);
+    let seed_frame = |state: &mut PredictMovementState| {
+        if let Some(slot) = state.predict.get_mut(pcm) {
+            *slot = state.frame.clone();
+        }
+    };
+
+    // --- ветка 1: fake cl_lw prediction ---
+    if (!state.predict_enabled || state.local_client) && state.local_weapons {
+        seed_frame(state);
+        let start_time = state.frame_time;
+        engine.set_solid_entities(pmove);
+        engine.set_solid_players(pmove, state.playernum);
+        let loop_result = run_prediction_loop(
+            engine,
+            pmove,
+            &mut state.predicted.lastground,
+            &mut state.predict,
+            &mut state.commands,
+            state.ack,
+            state.outgoing_command,
+            state.parsecountmod,
+            start_time,
+            &mut state.predicted.origins,
+            params,
+        );
+        // хвост ветви: predicted напрямую из frame client (в C
+        // usehull берётся из post-loop `from`, == последний `to`).
+        let usehull_idx = loop_result.map(|(_, to)| to).unwrap_or(pcm);
+        let usehull = state
+            .predict
+            .get(usehull_idx)
+            .map(|s| s.playerstate.usehull)
+            .unwrap_or(state.frame.playerstate.usehull);
+        let fc = &state.frame.client;
+        state.predicted.origin = fc.origin;
+        state.predicted.velocity = fc.velocity;
+        state.predicted.punchangle = fc.punchangle;
+        state.predicted.viewofs = fc.view_ofs;
+        state.predicted.viewmodel = fc.viewmodel;
+        state.predicted.usehull = usehull;
+        state.predicted.waterlevel = fc.waterlevel;
+        state.predicted.correction_time = 0.0;
+        state.predicted.moving = 0;
+        state.predicted.onground = -1;
+        return loop_result;
+    }
+
+    // --- ветка 2: unpredicted (только PostRunCmd по frame-копиям) ---
+    if !state.is_predicted {
+        let from = state.frame.clone();
+        let mut to = from.clone();
+        let cmd = state.refdef_cmd.unwrap_or_default();
+        let runfuncs = !state.predict_enabled;
+        engine.post_run_cmd(
+            &from,
+            &mut to,
+            &cmd,
+            runfuncs,
+            state.cl_time,
+            state.last_outgoing_command,
+        );
+        state.predicted.origin = to.client.origin;
+        state.predicted.velocity = to.client.velocity;
+        state.predicted.punchangle = to.client.punchangle;
+        state.predicted.viewofs = to.client.view_ofs;
+        state.predicted.viewmodel = to.client.viewmodel;
+        state.predicted.usehull = to.playerstate.usehull;
+        state.predicted.waterlevel = to.client.waterlevel;
+        state.predicted.correction_time = 0.0;
+        state.predicted.moving = 0;
+        state.predicted.onground = -1;
+        return None;
+    }
+
+    // --- ветка 3: predicted ---
+    seed_frame(state);
+    let start_time = state.frame_time;
+    engine.set_solid_entities(pmove);
+    engine.set_solid_players(pmove, state.playernum);
+    let loop_result = run_prediction_loop(
+        engine,
+        pmove,
+        &mut state.predicted.lastground,
+        &mut state.predict,
+        &mut state.commands,
+        state.ack,
+        state.outgoing_command,
+        state.parsecountmod,
+        start_time,
+        &mut state.predicted.origins,
+        params,
+    );
+    if let Some((prev_from, to_idx)) = loop_result {
+        // C: t0/t1 из commands[(parsecountmod+frame-1)&mask] и
+        // [(parsecountmod+frame)&mask], frame после цикла = k+1,
+        // k — число выполненных команд (восстанавливаем по слотам).
+        let k = (((to_idx as i32) - (state.parsecountmod & mask)) & mask).max(0);
+        let t0idx = ((state.parsecountmod + k) & mask) as usize;
+        let t1idx = ((state.parsecountmod + k + 1) & mask) as usize;
+        let t0 = state
+            .commands
+            .get(t0idx)
+            .map(|c| c.senttime as f32)
+            .unwrap_or(0.0);
+        let t1 = state
+            .commands
+            .get(t1idx)
+            .map(|c| c.senttime as f32)
+            .unwrap_or(0.0);
+        let t = calc_prediction_t(t0, t1, state.realtime);
+        let from_state = state.predict.get(prev_from).cloned().unwrap_or_default();
+        let to_state = state.predict.get(to_idx).cloned().unwrap_or_default();
+        interpolate_predicted(&from_state, &to_state, &mut state.predicted, t);
+        let ground_origins = state.ground_entity_origins;
+        update_predicted_onground(&mut state.predicted, &to_state, ground_origins);
+        let _effective_smoothtime = apply_correction_smoothing(
+            &mut state.predicted,
+            state.frametime,
+            state.nosmooth,
+            state.smoothtime,
+        );
+        state.predicted.lastorigin = state.predicted.origin;
+        engine.set_ideal_pitch();
+    }
+    // CL_CheckPredictionError() в C зовётся в конце predicted-ветки
+    // безусловно (даже при пустом цикле).
+    let server_origin = state.frame.playerstate.origin;
+    let (outcome, msg) = cl_check_prediction_error(
+        state.is_predicted,
+        state.ack as u32,
+        server_origin,
+        &mut state.predicted.origins,
+        &mut state.predicted.error,
+        &mut state.predicted.correction_time,
+        state.smoothtime,
+        state.maxclients,
+        state.showerror,
+        state.parsecount,
+        state.maxvelocity,
+        state.frametime,
+    );
+    state.last_prediction_error = Some(outcome);
+    state.last_prediction_error_msg = msg;
+    loop_result
+}

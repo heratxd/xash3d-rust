@@ -62,3 +62,95 @@ groundentity, view_ofs) и в `w2_b026::FrameViewState`. dt — msec cmd
 Стабы остаются: `PmoveHost::pm_move/pm_init` (DLL pm_shared),
 water/swim, step-up, лестницы, studio/bbox physents. Тесты батча без
 изменений: 22 passed.
+
+## PM RUN (W1-B049 — реальный `pm_move` в батче)
+
+**Аудит трейтов против C.** В `sv_pmove.c` DLL-шаг — ровно один вызов
+между setup/finish (`svgame.dllFuncs.pfnPM_Move(pmove, true)` в
+`SV_RunCmd`, sv_pmove.c:1211; в репозитории это vtable-слот 34
+`pfn_pm_move` в W2-B069, а `pfnRunPlayerMove` там stub 104->0 — ABI-шов
+интегратора, здесь не тронут). Поэтому из `PmoveHost` физике нужен
+только `pm_move` (+`pm_init` в `SV_InitClientMove`); остальные методы
+(cmd_start/end, thinks, link/impact, sound/event, minmax, unlag-гейты,
+hulls) — движковые сервисы `SV_RunCmd`, не шаг. Из `PmoveWorld` шагу
+нужен hull-трейс: в C это колбэки `playermove_t` из pm_defs.h
+(`PM_PlayerTrace[Ex]`, `PM_TestPlayerPosition[Ex]`, `PM_TraceLine[Ex]`,
+`PM_PointContents/PM_TruePointContents`, `PM_HullPointContents`,
+`PM_HullForBsp`, `PM_TraceModel`, `PM_TraceTexture/Surface`,
+`PM_GetModelType/Bounds`, `PM_Particle`, `PM_PlaySound`,
+`PM_PlaybackEventFull`, `PM_StuckTouch` — в батче свободная
+`stuck_touch`). Наша локальная реализация использует только
+`player_trace_ext` (через новый шов `PmHullTrace`, бланкетно для любого
+`PmoveWorld`); остальное — для полной DLL-parity (вода/studio/step).
+
+**Реализовано** (локальная адаптация `w2_b074::player_step`, без dep
+на w2_b074; типы — этого батча, `Vec3=[f32;3]`):
+
+- Константы `PLAYER_GRAVITY=800, PLAYER_FRICTION=4,
+  PLAYER_STOPSPEED=100, PLAYER_MAXSPEED=320, PLAYER_ACCELERATE=10,
+  PLAYER_AIRACCELERATE=10, PLAYER_MAXVELOCITY=2000,
+  PLAYER_JUMP_VELOCITY=270, IN_JUMP=2, IN_DUCK=4`, hull1/view_ofs,
+  `PM_DIST_EPSILON`; `PmStepConfig` (Default=cvar-дефолты sv_main.c).
+- `pub fn pm_move_step(pm: &mut PlayerMove, world: &dyn PmHullTrace,
+  cfg: &PmStepConfig)` — порядок как в W2-B074: dt (`pm.frametime>0`,
+  иначе `cmd.msec/1000`) -> gravity (`vz-=ent_gravity*g*dt;
+  vz+=basevel.z*dt`, basevel.z сброс) -> clamp +-maxvelocity ->
+  ground friction (только was_onground) -> accelerate (yaw-basis из
+  `cmd.viewangles`, воздух cap `min(maxspeed,30)`) -> jump только с
+  земли (`vz=270`) -> moving-ground импульс `(1+dt/2)*basevel` ->
+  bump-move до 4 по `world.pm_hull_trace` с `pm_clip_velocity`
+  (приземление `normal.z>0.7 && vz<g*dt && descent -> vz=0`) ->
+  ground probe на `2*DIST_EPSILON`. Пишет обратно: origin/velocity/
+  basevelocity(z-folded при dt>0), `view_ofs` 28/12,
+  `usehull` 0 стоя/1 присед (индексы этого батча, не HL 1/3),
+  `b_in_duck`, `oldbuttons=cmd.buttons` (dt>0), флаги
+  FL_DUCKING/FL_ONGROUND, `onground` = индекс physent земли (0=мир
+  после setup) или -1 — что `finish_pmove` превращает в
+  FL_ONGROUND/groundentity. Эффективный конфиг: `pm.gravity>0` ->
+  ent_gravity, `pm.friction>0` -> friction, `pm.maxspeed>0` ->
+  maxspeed (кламп положительным `clientmaxspeed`).
+- `FlatPmWorld{floor_z,wall_x,player_mins}` — синтетический плоский
+  пол через `PmoveWorld::player_trace_ext` (центр встаёт на
+  `floor_z - player_mins.z`; пол 0/hull1 -> 36) + contents; аналог
+  `FlatHullWorld` из W2-B074.
+- Хосты с реальным телом: `PlayerStepHost{world:FlatPmWorld,cfg}`
+  (`pm_move` -> `pm_move_step` по своему плоскому миру) и
+  `WorldStepHost<W:PmoveWorld>{world,cfg}` (по хранимому миру).
+- Шов для движка: новый метод трейта
+  `pm_move_with_world(&mut self, pm, server, &dyn PmHullTrace)`
+  (дефолт делегирует в `pm_move`); `run_cmd_area` теперь зовёт его,
+  передавая `&self.world` — FakeHost-stand-ins в тестах не сломаны.
+  Голый дефолт `PmoveHost::pm_move` остаётся identity: в его
+  сигнатуре нет мира, реальное тело дают хосты выше либо
+  переопределение `pm_move_with_world`.
+- Фикс setup: `setup_pmove` теперь ставит `pm.frametime =
+  msec*0.001` (в C `SV_SetupPMove` ставит только `globals->frametime`;
+  клиентский `CL_SetupPMove` ставит pmove->frametime).
+
+**Интегратор:** `SvPmove::new(real_world, WorldStepHost::new(
+real_world_clone), n)` или хост с переопределённым
+`pm_move_with_world`, зовущим `pm_move_step(pm, world, &cfg)`;
+`PmoveWorld::player_trace_ext` реального мира — BSP-трейс (как
+`PM_PlayerTraceExt`). Дальше цепочка та же: `SV_RunCmd`-аналог
+(`run_cmd_area`: CmdStart->...->Setup->pm_move->Finish->link->touch)
+уже был собран до этого шага.
+
+**Остаток/deviations:** нет water/swim (waterlevel не трогается), нет
+step-up/лестниц, нет clip по studio/bbox physents (только hull-трейс
+мира), pitch в базисе игнорируется, `dead`/`spectator`/`movetype` и
+флаг `server` шагом игнорируются, шаг не зовёт звуковых/ивентных
+колбэков DLL и не заполняет `touchindex` (`stuck_touch` есть свободной
+функцией батча для мира, который строит трейсыtouch-а).
+
+**Тесты** (baseline 22 passed -> +3 новых, synthetic flat floor):
+`pm_run_forward_gravity_lands_flat_floor` (forwardmove с высоты:
+гравитация садит на центр z=36, onground=0/FL_ONGROUND, дальше
+accelerate до <=320 и трение гасит скорость в покое),
+`pm_run_jump_from_ground_flat_floor` (vz>200 и origin.z>36 только с
+земли; в воздухе кнопка не переустанавливает vz; приземление обратно),
+`sv_run_cmd_flat_floor_forward_and_land` (полный путь run_cmd_area:
+origin.x растёт, z=36, FL_ONGROUND, groundentity=Some(0)).
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-w1b049pm cargo test` —
+**25 passed, 0 failed** (doc 0; предупреждений своего крейта 0),
+`cargo fmt` применён. Предыдущий раздел "PLAYER PHYSICS" про
+identity-стаб `pm_move` настоящим superseded.

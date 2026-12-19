@@ -882,3 +882,170 @@ fn sv_pmove_with_noop_world_and_host() {
     assert_eq!(tm.endpos, [20.0, 0.0, 0.0]);
     assert!(tm.ent.is_none());
 }
+
+// ---- PM RUN: реальный шаг (PlayerStepHost поверх FlatPmWorld, пол z=0) ----
+
+#[test]
+fn pm_run_forward_gravity_lands_flat_floor() {
+    let mut host = PlayerStepHost::new(0.0);
+    // старт: центр халла z=156 над полом 0, forwardmove вперёд (yaw 0 -> +X)
+    let mut pm = PlayerMove {
+        origin: [0.0, 0.0, 156.0],
+        onground: -1,
+        cmd: UserCmd {
+            msec: 16,
+            forwardmove: 320.0,
+            viewangles: [0.0, 0.0, 0.0],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut landed = false;
+    for _ in 0..200 {
+        host.pm_move(&mut pm, true);
+        if pm.onground >= 0 {
+            landed = true;
+            break;
+        }
+    }
+    assert!(
+        landed,
+        "гравитация должна посадить на пол, origin={:?}",
+        pm.origin
+    );
+    // центр халла на полу: floor(0) - player_mins.z(-36) = 36
+    assert!(
+        (pm.origin[2] - 36.0).abs() < 0.75,
+        "origin z={}",
+        pm.origin[2]
+    );
+    assert_eq!(pm.velocity[2], 0.0);
+    assert_eq!(pm.onground, 0); // мировая physent[0]
+    assert!(pm.flags & FL_ONGROUND != 0);
+    // дальше на земле: accelerate вперёд, движение +X в пределах maxspeed
+    for _ in 0..30 {
+        host.pm_move(&mut pm, true);
+        assert!(pm.onground >= 0);
+    }
+    assert!(
+        pm.origin[0] > 5.0,
+        "forwardmove должен двигать +X, x={}",
+        pm.origin[0]
+    );
+    let speed = (pm.velocity[0] * pm.velocity[0] + pm.velocity[1] * pm.velocity[1]).sqrt();
+    assert!(
+        speed > 100.0 && speed <= PLAYER_MAXSPEED + 1.0,
+        "speed={speed}"
+    );
+    assert!(
+        (pm.origin[2] - 36.0).abs() < 0.75,
+        "origin z={}",
+        pm.origin[2]
+    );
+    // отпускаем ввод — трение гасит XY
+    pm.cmd.forwardmove = 0.0;
+    for _ in 0..120 {
+        host.pm_move(&mut pm, true);
+    }
+    let speed2 = (pm.velocity[0] * pm.velocity[0] + pm.velocity[1] * pm.velocity[1]).sqrt();
+    assert!(speed2 < 1.0, "после трения speed={speed2}");
+}
+
+#[test]
+fn pm_run_jump_from_ground_flat_floor() {
+    let mut host = PlayerStepHost::new(0.0);
+    // стоим на полу 0 (центр hull1 z=36), прыжок с земли
+    let mut pm = PlayerMove {
+        origin: [0.0, 0.0, 36.0],
+        onground: 0,
+        flags: FL_ONGROUND,
+        cmd: UserCmd {
+            msec: 16,
+            buttons: IN_JUMP,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    host.pm_move(&mut pm, true);
+    assert!(pm.velocity[2] > 200.0, "vz={}", pm.velocity[2]);
+    assert!(pm.origin[2] > 36.0, "origin z={}", pm.origin[2]);
+    assert_eq!(pm.onground, -1);
+    assert!(pm.flags & FL_ONGROUND == 0);
+    // в воздухе кнопка прыжка vz не переустанавливает (только гравитация)
+    pm.cmd.buttons = IN_JUMP;
+    host.pm_move(&mut pm, true);
+    assert!(
+        pm.velocity[2] < PLAYER_JUMP_VELOCITY,
+        "vz={}",
+        pm.velocity[2]
+    );
+    // отпускаем и падаем обратно на пол
+    pm.cmd.buttons = 0;
+    let mut landed = false;
+    for _ in 0..200 {
+        host.pm_move(&mut pm, true);
+        if pm.onground >= 0 {
+            landed = true;
+            break;
+        }
+    }
+    assert!(landed, "должен приземлиться, origin={:?}", pm.origin);
+    assert!(
+        (pm.origin[2] - 36.0).abs() < 0.75,
+        "origin z={}",
+        pm.origin[2]
+    );
+    assert_eq!(pm.velocity[2], 0.0);
+}
+
+#[test]
+fn sv_run_cmd_flat_floor_forward_and_land() {
+    // Полный путь: SvPmove::run_cmd_area -> setup -> pm_move_with_world
+    // (PlayerStepHost) -> finish. Мир и хост — один плоский пол z=0.
+    let mut sv = SvPmove::new(FlatPmWorld::new(0.0), PlayerStepHost::new(0.0), 1);
+    sv.edicts = vec![
+        edict(
+            EntVars {
+                modelindex: 1,
+                solid: SOLID_BSP,
+                ..Default::default()
+            },
+            "worldspawn",
+        ),
+        edict(
+            EntVars {
+                origin: [0.0, 0.0, 36.0],
+                health: 100.0,
+                ..Default::default()
+            },
+            "player",
+        ),
+    ];
+    sv.clients[0].state = ClientState::Spawned;
+    sv.clients[0].edict = 1;
+    sv.clients[0].fakeclient = true; // без interp-веток
+    let area = AreaNode::leaf(vec![], vec![]);
+    let ucmd = UserCmd {
+        msec: 16,
+        forwardmove: 320.0,
+        viewangles: [0.0, 0.0, 0.0],
+        ..Default::default()
+    };
+    for _ in 0..30 {
+        sv.run_cmd_area(0, &ucmd, 1, &area);
+    }
+    let v = sv.edicts[1].v;
+    assert!(
+        v.origin[0] > 5.0,
+        "forwardmove через run_cmd: origin={:?}",
+        v.origin
+    );
+    assert!(
+        (v.origin[2] - 36.0).abs() < 0.75,
+        "origin z={}",
+        v.origin[2]
+    );
+    assert!(v.flags & FL_ONGROUND != 0, "flags={}", v.flags);
+    assert_eq!(sv.edicts[1].groundentity, Some(0));
+    assert_eq!(v.velocity[2], 0.0);
+}

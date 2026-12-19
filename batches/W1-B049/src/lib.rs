@@ -724,7 +724,19 @@ pub trait PmoveWorld {
 /// `setup_hulls` не трогает массивы. Реальный хост переопределяет нужное.
 pub trait PmoveHost {
     fn pm_init(&mut self, _pm: &mut PlayerMove) {}
+    /// DLL `pfnPM_Move(pmove, server)`. Дефолт — нейтральный identity
+    /// (bare-хост без физики, как раньше); реальный шаг дают
+    /// [`PlayerStepHost`]/[`WorldStepHost`] (pm_move поверх
+    /// [`pm_move_step`]) или переопределение `pm_move_with_world`.
     fn pm_move(&mut self, _pm: &mut PlayerMove, _server: bool) {}
+    /// Шов для `SV_RunCmd`: движок передаёт свой мир сюда. Дефолт
+    /// делегирует в [`PmoveHost::pm_move`] (хосты, владеющие миром
+    /// внутри себя, и старые DLL-stand-ins не ломаются); хост, которому
+    /// нужен именно мир движка, переопределяет метод и зовёт
+    /// [`pm_move_step`].
+    fn pm_move_with_world(&mut self, pm: &mut PlayerMove, server: bool, _world: &dyn PmHullTrace) {
+        self.pm_move(pm, server);
+    }
     fn cmd_start(&mut self, _ent: usize, _ucmd: &UserCmd, _seed: i32) {}
     fn cmd_end(&mut self, _ent: usize) {}
     fn player_pre_think(&mut self, _ent: usize) {}
@@ -789,6 +801,506 @@ pub trait PmoveHost {
     }
     fn dev_error(&mut self, msg: &str) {
         eprintln!("{}", msg);
+    }
+}
+
+// --- PM RUN: реальный шаг игрока (локальная адаптация W2-B074 player_step) ---
+//
+// Сама `PM_Move` в C живёт в game DLL (pm_shared) и в `sv_pmove.c` видна
+// только как `svgame.dllFuncs.pfnPM_Move(svgame.pmove, true)` между
+// SV_SetupPMove и SV_FinishPMove. Здесь — локальная реализация той же
+// семантики поверх типов этого батча (без зависимости от w2_b074):
+// gravity -> ground friction -> accelerate (земля/воздух) -> jump ->
+// moving-ground импульс -> bump-move по hull-трейсу мира -> ground probe.
+// Константы — cvar-дефолты sv_main.c (sv_gravity=800, sv_friction=4,
+// sv_stopspeed=100, sv_maxspeed=320, sv_accelerate/sv_airaccelerate=10,
+// sv_maxvelocity=2000); jump 270 — HL SDK PM_JumpVelocity (как в W2-B074).
+
+pub const PLAYER_GRAVITY: f32 = 800.0; // Cvar_Get("sv_gravity","800") sv_main.c
+pub const PLAYER_FRICTION: f32 = 4.0; // Cvar_Get("sv_friction","4")
+pub const PLAYER_STOPSPEED: f32 = 100.0; // Cvar_Get("sv_stopspeed","100")
+pub const PLAYER_MAXSPEED: f32 = 320.0; // Cvar_Get("sv_maxspeed","320")
+pub const PLAYER_ACCELERATE: f32 = 10.0; // Cvar_Get("sv_accelerate","10")
+pub const PLAYER_AIRACCELERATE: f32 = 10.0; // Cvar_Get("sv_airaccelerate","10")
+pub const PLAYER_MAXVELOCITY: f32 = 2000.0; // Cvar_Get("sv_maxvelocity","2000")
+pub const PLAYER_STEPSIZE: f32 = 18.0; // Cvar_Get("sv_stepsize","18"); step-up не портирован
+pub const PLAYER_JUMP_VELOCITY: f32 = 270.0; // HL SDK PM_JumpVelocity; в engine C нет
+
+pub const IN_JUMP: u16 = 1 << 1;
+pub const IN_DUCK: u16 = 1 << 2;
+
+pub const PLAYER_HULL1_MINS: Vec3 = [-16.0, -16.0, -36.0]; // GI client_mins[1]
+pub const PLAYER_HULL1_MAXS: Vec3 = [16.0, 16.0, 36.0]; // GI client_maxs[1]
+pub const PLAYER_VIEW_OFS: Vec3 = [0.0, 0.0, 28.0]; // standing eye
+pub const PLAYER_DUCK_VIEW_OFS: Vec3 = [0.0, 0.0, 12.0]; // duck eye (как W2-B074)
+
+pub const PM_DIST_EPSILON: f32 = 1.0 / 32.0; // mod_local.h DIST_EPSILON
+
+/// Конфиг шага [`pm_move_step`]; Default = cvar-дефолты sv_main.c.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PmStepConfig {
+    pub gravity: f32,
+    pub friction: f32,
+    pub stopspeed: f32,
+    pub maxspeed: f32,
+    pub accelerate: f32,
+    pub airaccelerate: f32,
+    pub maxvelocity: f32,
+    pub jump_velocity: f32,
+    pub ent_gravity: f32,
+    pub view_ofs: Vec3,
+    pub duck_view_ofs: Vec3,
+}
+impl Default for PmStepConfig {
+    fn default() -> Self {
+        PmStepConfig {
+            gravity: PLAYER_GRAVITY,
+            friction: PLAYER_FRICTION,
+            stopspeed: PLAYER_STOPSPEED,
+            maxspeed: PLAYER_MAXSPEED,
+            accelerate: PLAYER_ACCELERATE,
+            airaccelerate: PLAYER_AIRACCELERATE,
+            maxvelocity: PLAYER_MAXVELOCITY,
+            jump_velocity: PLAYER_JUMP_VELOCITY,
+            ent_gravity: 1.0,
+            view_ofs: PLAYER_VIEW_OFS,
+            duck_view_ofs: PLAYER_DUCK_VIEW_OFS,
+        }
+    }
+}
+
+/// Шов hull-трейса для [`pm_move_step`]: трейс халла игрока от `start`
+/// до `end` в world-координатах центра. Бланкетно реализован для любого
+/// [`PmoveWorld`] поверх `player_trace_ext` (реальный мир/BSP
+/// переопределяет именно его, как `PM_PlayerTraceExt` в C).
+pub trait PmHullTrace {
+    fn pm_hull_trace(&self, pm: &PlayerMove, start: Vec3, end: Vec3) -> PmTrace;
+}
+
+impl<W: PmoveWorld> PmHullTrace for W {
+    fn pm_hull_trace(&self, pm: &PlayerMove, start: Vec3, end: Vec3) -> PmTrace {
+        let n = pm.numphysent.min(pm.physents.len());
+        self.player_trace_ext(pm, start, end, 0, &pm.physents[..n], -1, None)
+    }
+}
+
+/// Синтетический плоский пол для тестов и fallback (аналог
+/// `FlatHullWorld` из W2-B074, типы этого батча): твёрдая
+/// полуплоскость ниже `floor_z` в p-space (`p = pos + player_mins`,
+/// как hull1 при `clip_mins == player_mins`); центр игрока встаёт на
+/// `floor_z - player_mins.z` (hull1: пол 0 -> центр 36). Опциональная
+/// стена `wall_x` — в centre-space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatPmWorld {
+    pub floor_z: f32,
+    pub wall_x: Option<f32>,
+    pub player_mins: Vec3,
+}
+
+impl FlatPmWorld {
+    pub fn new(floor_z: f32) -> Self {
+        FlatPmWorld {
+            floor_z,
+            wall_x: None,
+            player_mins: PLAYER_HULL1_MINS,
+        }
+    }
+    pub fn with_wall_x(floor_z: f32, wall_x: f32) -> Self {
+        FlatPmWorld {
+            floor_z,
+            wall_x: Some(wall_x),
+            player_mins: PLAYER_HULL1_MINS,
+        }
+    }
+    fn seg_hit(a: f32, b: f32, level: f32) -> Option<f32> {
+        if b < level && a >= level {
+            let span = a - b;
+            if span > 0.0 {
+                return Some((a - level) / span);
+            }
+        }
+        None
+    }
+    fn contents_at(&self, pos: Vec3) -> i32 {
+        let off = [
+            -self.player_mins[0],
+            -self.player_mins[1],
+            -self.player_mins[2],
+        ];
+        let p = vec_sub(pos, off);
+        if p[2] < self.floor_z || self.wall_x.map_or(false, |wx| p[0] > wx - off[0]) {
+            CONTENTS_SOLID
+        } else {
+            CONTENTS_EMPTY
+        }
+    }
+}
+
+impl PmoveWorld for FlatPmWorld {
+    fn player_trace_ext(
+        &self,
+        _pm: &PlayerMove,
+        start: Vec3,
+        end: Vec3,
+        _flags: i32,
+        _ents: &[PhysEnt],
+        _ignore_pe: i32,
+        _filter: Option<&dyn Fn(&PhysEnt) -> bool>,
+    ) -> PmTrace {
+        let off = [
+            -self.player_mins[0],
+            -self.player_mins[1],
+            -self.player_mins[2],
+        ];
+        let p1 = vec_sub(start, off);
+        let p2 = vec_sub(end, off);
+        let mut fraction = 1.0f32;
+        let mut normal: Vec3 = [0.0, 0.0, 1.0];
+        if let Some(f) = Self::seg_hit(p1[2], p2[2], self.floor_z) {
+            if f < fraction {
+                fraction = f;
+                normal = [0.0, 0.0, 1.0];
+            }
+        }
+        if let Some(wx) = self.wall_x {
+            let level = wx - off[0];
+            if let Some(f) = Self::seg_hit(p2[0], p1[0], level) {
+                if f < fraction {
+                    fraction = f;
+                    normal = [-1.0, 0.0, 0.0];
+                }
+            }
+        }
+        let startsolid =
+            p1[2] < self.floor_z || self.wall_x.map_or(false, |wx| p1[0] > wx - off[0]);
+        if startsolid {
+            return PmTrace {
+                fraction: 0.0,
+                endpos: start,
+                plane: PmPlane { normal, dist: 0.0 },
+                startsolid: true,
+                ..Default::default()
+            };
+        }
+        PmTrace {
+            fraction,
+            endpos: vec_ma(start, fraction, vec_sub(end, start)),
+            plane: PmPlane { normal, dist: 0.0 },
+            inopen: fraction >= 1.0,
+            ..Default::default()
+        }
+    }
+    fn true_point_contents(&self, p: Vec3) -> i32 {
+        self.contents_at(p)
+    }
+    fn hull_point_contents(&self, _hull: i32, _num: i32, p: Vec3) -> i32 {
+        self.contents_at(p)
+    }
+}
+
+fn pm_fin(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn pm_fin3(v: Vec3) -> Vec3 {
+    [pm_fin(v[0]), pm_fin(v[1]), pm_fin(v[2])]
+}
+
+fn pm_dot(a: Vec3, b: Vec3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `SV_ClipVelocity` (overbounce=1.0 в [`pm_move_step`]): скорость
+/// минус проекция на нормаль, компоненты (-1,1) зануляются.
+pub fn pm_clip_velocity(vel: Vec3, normal: Vec3, overbounce: f32) -> Vec3 {
+    let backoff = pm_dot(vel, normal) * overbounce;
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        out[i] = vel[i] - normal[i] * backoff;
+        if out[i] > -1.0 && out[i] < 1.0 {
+            out[i] = 0.0;
+        }
+    }
+    out
+}
+
+fn pm_clamp_velocity(v: Vec3, maxv: f32) -> Vec3 {
+    let m = if maxv.is_finite() && maxv > 0.0 {
+        maxv
+    } else {
+        PLAYER_MAXVELOCITY
+    };
+    [v[0].clamp(-m, m), v[1].clamp(-m, m), v[2].clamp(-m, m)]
+}
+
+/// Трение земли (`SV_Physics_Step`): `newspeed = speed -
+/// dt*max(speed,stopspeed)*friction`, масштаб только XY.
+fn pm_ground_friction(vel: &mut Vec3, dt: f32, cfg: &PmStepConfig) {
+    let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+    if speed <= 0.0 || !speed.is_finite() {
+        return;
+    }
+    let control = if speed < cfg.stopspeed {
+        cfg.stopspeed
+    } else {
+        speed
+    };
+    let mut newspeed = speed - dt * control * cfg.friction;
+    if newspeed < 0.0 {
+        newspeed = 0.0;
+    }
+    let scale = newspeed / speed;
+    vel[0] *= scale;
+    vel[1] *= scale;
+}
+
+/// `PM_Accelerate`: рост скорости к wishspeed вдоль wishdir не
+/// быстрее, чем `accel*wishspeed*dt`.
+fn pm_accelerate(vel: &mut Vec3, wishdir: Vec3, wishspeed: f32, accel: f32, dt: f32) {
+    let wishspeed = if wishspeed.is_finite() && wishspeed > 0.0 {
+        wishspeed
+    } else {
+        0.0
+    };
+    if wishspeed <= 0.0 {
+        return;
+    }
+    let len = (wishdir[0] * wishdir[0] + wishdir[1] * wishdir[1] + wishdir[2] * wishdir[2]).sqrt();
+    if len <= 0.0 || !len.is_finite() {
+        return;
+    }
+    let dir = [wishdir[0] / len, wishdir[1] / len, wishdir[2] / len];
+    let current = pm_dot(*vel, dir);
+    let add = wishspeed - current;
+    if add <= 0.0 {
+        return;
+    }
+    let accel_speed = accel * wishspeed * dt;
+    let f = if accel_speed < add { accel_speed } else { add };
+    *vel = vec_ma(*vel, f, dir);
+}
+
+/// Один реальный шаг игрока по `PlayerMove` этого батча — тело
+/// серверного `pfnPM_Move`. Семантика 1-в-1 с `w2_b074::player_step`
+/// (gravity/friction/accelerate/jump/bump/probe), типы локальные:
+/// origin — центр халла; `onground` на выходе — индекс physent земли
+/// (мир после setup всегда `physents[0]`, поэтому 0) или -1 в воздухе,
+/// что `finish_pmove` превращает в FL_ONGROUND/groundentity; duck даёт
+/// `usehull=1`/`view_ofs` z=12, стойка — `0`/28 (индексы массивов
+/// этого батча, не HL hull-номера 1/3 из W2-B074). Эффективный конфиг:
+/// `pm.gravity>0` перебивает ent_gravity, `pm.friction>0` — friction,
+/// `pm.maxspeed>0` — maxspeed с клампом `clientmaxspeed>0`. dt:
+/// `pm.frametime`, если >0, иначе `cmd.msec/1000` (SV_SetupPMove в C
+/// frametime не ставит — только globals; setup_pmove здесь теперь
+/// ставит). Нет water/swim, step-up и лестниц (deviations как в
+/// W2-B074); `dead`/`spectator`/`movetype` игнорируются.
+pub fn pm_move_step(pm: &mut PlayerMove, world: &dyn PmHullTrace, cfg_in: &PmStepConfig) {
+    let mut cfg = *cfg_in;
+    if pm.gravity.is_finite() && pm.gravity > 0.0 {
+        cfg.ent_gravity = pm.gravity;
+    }
+    if pm.friction.is_finite() && pm.friction > 0.0 {
+        cfg.friction = pm.friction;
+    }
+    if pm.maxspeed.is_finite() && pm.maxspeed > 0.0 {
+        cfg.maxspeed = pm.maxspeed;
+    }
+    if pm.clientmaxspeed.is_finite() && pm.clientmaxspeed > 0.0 {
+        cfg.maxspeed = cfg.maxspeed.min(pm.clientmaxspeed);
+    }
+    let dt_raw = if pm.frametime.is_finite() && pm.frametime > 0.0 {
+        pm.frametime
+    } else {
+        pm.cmd.msec as f32 * 0.001
+    };
+    let dt = if dt_raw.is_finite() && dt_raw > 0.0 {
+        dt_raw
+    } else {
+        0.0
+    };
+    let mut origin = pm_fin3(pm.origin);
+    let mut vel = pm_fin3(pm.velocity);
+    let mut basevel = pm_fin3(pm.basevelocity);
+    let ducked = pm.cmd.buttons & IN_DUCK != 0;
+    let usehull: i32 = if ducked { 1 } else { 0 };
+    let view_ofs = if ducked {
+        cfg.duck_view_ofs
+    } else {
+        cfg.view_ofs
+    };
+    let was_onground = pm.onground >= 0 || pm.flags & FL_ONGROUND != 0;
+    let mut ground_ent: i32 = 0;
+
+    if dt > 0.0 {
+        // gravity (SV_AddGravity) + basevelocity-z fold
+        vel[2] -= cfg.ent_gravity * cfg.gravity * dt;
+        vel[2] += basevel[2] * dt;
+        basevel[2] = 0.0;
+        vel = pm_clamp_velocity(vel, cfg.maxvelocity);
+        // ground friction только если был на земле
+        if was_onground {
+            pm_ground_friction(&mut vel, dt, &cfg);
+        }
+        // accelerate по wishdir (yaw-only базис, pitch игнорируется —
+        // то же отклонение, что в W2-B074)
+        let yaw = pm_fin(pm.cmd.viewangles[YAW]).to_radians();
+        let (sy, cy) = yaw.sin_cos();
+        let forward = [cy, sy, 0.0];
+        let right = [-sy, cy, 0.0];
+        let fmove = pm_fin(pm.cmd.forwardmove);
+        let smove = pm_fin(pm.cmd.sidemove);
+        let wish = [
+            forward[0] * fmove + right[0] * smove,
+            forward[1] * fmove + right[1] * smove,
+            0.0,
+        ];
+        let wishspeed = (wish[0] * wish[0] + wish[1] * wish[1]).sqrt();
+        if wishspeed > 0.0 {
+            let accel = if was_onground {
+                cfg.accelerate
+            } else {
+                cfg.airaccelerate
+            };
+            let cap = if was_onground {
+                cfg.maxspeed
+            } else {
+                cfg.maxspeed.min(30.0)
+            };
+            pm_accelerate(&mut vel, wish, wishspeed.min(cap), accel, dt);
+        }
+        // jump только с земли
+        if was_onground && pm.cmd.buttons & IN_JUMP != 0 {
+            vel[2] = cfg.jump_velocity;
+        }
+        vel = pm_clamp_velocity(vel, cfg.maxvelocity);
+        // moving-ground импульс
+        if !(basevel[0] == 0.0 && basevel[1] == 0.0 && basevel[2] == 0.0) {
+            vel = vec_ma(vel, 1.0 + dt * 0.5, basevel);
+        }
+        // bump-move до 4 попыток
+        let mut time_left = dt;
+        let mut bump = 0;
+        while bump < 4 && time_left > 0.0 {
+            bump += 1;
+            let end = vec_ma(origin, time_left, vel);
+            let trace = world.pm_hull_trace(pm, origin, end);
+            if trace.allsolid {
+                vel = [0.0; 3];
+                break;
+            }
+            let descent = end[2] < origin[2];
+            origin = trace.endpos;
+            if trace.fraction >= 1.0 {
+                break;
+            }
+            if trace.plane.normal[2] > 0.7 && trace.ent >= 0 {
+                ground_ent = trace.ent;
+            }
+            time_left -= time_left * trace.fraction;
+            let n = trace.plane.normal;
+            vel = pm_clip_velocity(vel, n, 1.0);
+            if n[2] > 0.7 && vel[2] < cfg.gravity * dt && descent {
+                vel[2] = 0.0;
+            }
+            if vec_is_null(vel) {
+                break;
+            }
+        }
+        origin = pm_fin3(origin);
+        vel = pm_fin3(vel);
+        pm.oldbuttons = pm.cmd.buttons as i32;
+    }
+
+    // ground probe на 2*DIST_EPSILON вниз
+    let mut onground = false;
+    if dt > 0.0 {
+        let under = [origin[0], origin[1], origin[2] - PM_DIST_EPSILON * 2.0];
+        let probe = world.pm_hull_trace(pm, origin, under);
+        if probe.fraction < 1.0 || probe.startsolid {
+            onground = true;
+            if probe.ent >= 0 {
+                ground_ent = probe.ent;
+            }
+        }
+        if onground && vel[2] < 0.0 {
+            vel[2] = 0.0;
+        }
+    } else if was_onground {
+        onground = true;
+    }
+
+    pm.origin = origin;
+    pm.velocity = pm_fin3(vel);
+    pm.basevelocity = basevel;
+    pm.view_ofs = view_ofs;
+    pm.usehull = usehull;
+    pm.b_in_duck = ducked;
+    pm.onground = if onground { ground_ent } else { -1 };
+    if ducked {
+        pm.flags |= FL_DUCKING;
+    } else {
+        pm.flags &= !FL_DUCKING;
+    }
+    if onground {
+        pm.flags |= FL_ONGROUND;
+    } else {
+        pm.flags &= !FL_ONGROUND;
+    }
+}
+
+/// Реальный хост шага с синтетическим плоским полом: `pm_move` зовёт
+/// [`pm_move_step`] по своему [`FlatPmWorld`]. Для `SvPmove` пол хоста
+/// должен совпадать с геометрией мира (для FlatPmWorld — тот же
+/// floor_z); для реального BSP-мира — [`WorldStepHost`] либо
+/// переопределение `pm_move_with_world`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerStepHost {
+    pub world: FlatPmWorld,
+    pub cfg: PmStepConfig,
+}
+
+impl PlayerStepHost {
+    pub fn new(floor_z: f32) -> Self {
+        PlayerStepHost {
+            world: FlatPmWorld::new(floor_z),
+            cfg: PmStepConfig::default(),
+        }
+    }
+    pub fn with_config(world: FlatPmWorld, cfg: PmStepConfig) -> Self {
+        PlayerStepHost { world, cfg }
+    }
+}
+
+impl PmoveHost for PlayerStepHost {
+    fn pm_move(&mut self, pm: &mut PlayerMove, _server: bool) {
+        pm_move_step(pm, &self.world, &self.cfg);
+    }
+}
+
+/// Реальный хост шага поверх собственного мира (клон мира движка у
+/// интегратора): `pm_move` зовёт [`pm_move_step`] по хранимому миру.
+#[derive(Clone, Debug)]
+pub struct WorldStepHost<W: PmoveWorld> {
+    pub world: W,
+    pub cfg: PmStepConfig,
+}
+
+impl<W: PmoveWorld> WorldStepHost<W> {
+    pub fn new(world: W) -> Self {
+        WorldStepHost {
+            world,
+            cfg: PmStepConfig::default(),
+        }
+    }
+}
+
+impl<W: PmoveWorld> PmoveHost for WorldStepHost<W> {
+    fn pm_move(&mut self, pm: &mut PlayerMove, _server: bool) {
+        pm_move_step(pm, &self.world, &self.cfg);
     }
 }
 
@@ -1611,6 +2123,12 @@ impl<W: PmoveWorld, H: PmoveHost> SvPmove<W, H> {
         self.global_frametime = ucmd.msec as f32 * 0.001;
 
         let pm = &mut self.pmove;
+        // В C SV_SetupPMove ставит только globals->frametime (см. выше),
+        // pmove->frametime не трогает; портированный setup ставит его из
+        // msec (как клиентский CL_SetupPMove), чтобы локальный pm_move_step
+        // видел то же значение: pm_move_step предпочитает frametime>0,
+        // иначе cmd.msec/1000.
+        pm.frametime = self.global_frametime;
         pm.player_index = clent_idx as i32 - 1;
         pm.multiplayer = self.config.maxclients > 1;
         pm.time = (cl.timebase * 1000.0) as f32;
@@ -2028,7 +2546,11 @@ impl<W: PmoveWorld, H: PmoveHost> SvPmove<W, H> {
         }
         let physinfo = self.clients[cl_idx].physinfo.clone();
         self.setup_pmove(cl_idx, ucmd, &physinfo, area);
-        self.host.pm_move(&mut self.pmove, true);
+        // PM RUN: мир движка передаётся шагу; дефолт метода делегирует в
+        // pm_move (Fake-хосты/stand-ins целы), PlayerStepHost/WorldStepHost
+        // дают реальный шаг.
+        self.host
+            .pm_move_with_world(&mut self.pmove, true, &self.world);
         self.finish_pmove(cl_idx);
         self.host.link_edict(clent_idx, true);
         let oldvel = self.edicts[clent_idx].v.velocity;

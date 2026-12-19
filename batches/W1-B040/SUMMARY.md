@@ -178,3 +178,110 @@ predicted-state и в `w2_b026::FrameViewState` (view_ofs=28 стоя/12
 `cl_predict_movement` (глобалы cls/cl — интегратор собирает из
 `run_prediction_loop`). BSP-трейс для шага — `w2_b074::BspHullWorld`.
 Тесты батча без изменений: 24 passed.
+
+## PM RUN (W1-B040 — собранный `cl_predict_movement`)
+
+**Аудит трейтов против C.** Клиентский шаг — `CL_RunUsercmd`:
+setup -> `clgame.dllFuncs.pfnPlayerMove(pmove, false)`
+(cl_pmove.c:1012) -> finish -> `pfnPostRunCmd`. Шаг DLL внутри
+ползвала те же колбэки `playermove_t` (pm_defs.h), что серверный:
+`PM_PlayerTrace[Ex]`, `PM_TestPlayerPosition[Ex]`, `PM_TraceLine[Ex]`,
+point/hull contents, `PM_HullForBsp`, `PM_TraceModel`,
+trace texture/surface, model bounds, particle/sound/event,
+`PM_StuckTouch` — в трейсе `PmoveEngine` это
+`player_trace_ext/test_player_position/hull_point_contents/
+hull_for_bsp/world_point_contents/recursive_hull_check/
+trace_texture/trace_surface/clip_move_to_entity/play_sound/
+playback_event_full` (+ свободные `pfn_*` обёртки батча). Самому
+`CL_PredictMovement` из DLL нужны только `player_move` (+ `post_run_cmd`
+в fake/unpredicted ветках); движковых швов у него три:
+`CL_SetSolidEntities()`, `CL_SetSolidPlayers(playernum)`,
+`CL_SetIdealPitch()`.
+
+**Реализовано.** Старая сигнатура `cl_predict_movement(_engine)`
+нести состояние не могла (это и была причина no-op), поэтому тело
+собрано с состоянием параметром — сигнатура заменена (breaking;
+внешних вызывающих в репозитории нет — проверено grep по всем
+`*.rs`, фасад крейт только реэкспортирует):
+
+```rust
+pub fn cl_predict_movement(
+    engine: &dyn PmoveEngine,
+    pmove: &mut PlayerMove,
+    state: &mut PredictMovementState,
+    params: SetupParams,
+) -> Option<(usize, usize)>
+```
+
+`PredictMovementState` — все бывшие глобалы полями: `active`
+(cls.state), `demoplayback/refdef_cmd/cl_viewangles` (refdef),
+`predict_enabled/local_client/local_weapons/is_predicted` (cvars +
+`CL_IsPredicted()`), `frame: LocalState` + `frame_time`
+(cl.frame), `playernum/parsecountmod/parsecount`, `ack/
+outgoing_command` (netchan), `realtime/frametime` (host),
+`cl_time/last_outgoing_command` (unpredicted PostRunCmd),
+`maxclients/maxvelocity/nosmooth/smoothtime/showerror`,
+`ground_entity_origins: Option<(Vec3,Vec3)>` (cur/prev земли),
+`predict: Vec<LocalState>(128)`, `commands: Vec<RunCmd>(128)`,
+`predicted: PredictedState`, `last_prediction_error{,_msg}`.
+В трейт добавлены дефолт-no-op швы (интегратор оборачивает
+существующие свободные `cl_set_solid_entities`/
+`cl_set_solid_players`):
+
+```rust
+fn set_solid_entities(&self, _pmove: &mut PlayerMove) {}
+fn set_solid_players(&self, _pmove: &mut PlayerMove, _playernum: i32) {}
+fn set_ideal_pitch(&self) {}
+```
+
+Все три ветки C собраны на существующих хелперах батча:
+(1) fake `cl_lw` (`(!predict_enabled || local_client) &&
+local_weapons`): seed `predict[parsecountmod]` из frame, solids,
+`run_prediction_loop`, predicted напрямую из frame client
+(usehull — из последнего `to`, как post-loop `from` в C;
+correction/moving сброшены, onground=-1);
+(2) unpredicted (`!is_predicted`): один
+`engine.post_run_cmd(from, to, refdef_cmd, !predict_enabled,
+cl_time, last_outgoing_command)` по frame-копиям, predicted из
+результата;
+(3) predicted: seed, solids, `run_prediction_loop`, затем
+`calc_prediction_t` по senttime слотов `(parsecountmod+k)`/
+`(+k+1)` (k восстановлен по слотам), `interpolate_predicted`,
+`update_predicted_onground(ground_entity_origins)`,
+`apply_correction_smoothing`, `lastorigin=origin`,
+`set_ideal_pitch()`, и `cl_check_prediction_error` безусловно в
+конце ветки (outcome+лог — в state). Возвращает слоты цикла
+`(prev_from, last_to)` или `None`.
+
+**Отклонение (осознанное):** интерполяция берёт *предыдущий* слот
+`prev_from` от `run_prediction_loop`, а не C-шные post-loop
+`from==to` (нулевая дельта — баг оригинала, см. отклонение 4 выше);
+в остальном порядок/поля как в C. Запись cvar `cl_smoothtime=0.1`
+при `<=0` внутри smoothing-ветки остаётся за интегратором
+(`apply_correction_smoothing` возвращает эффективное значение,
+здесь оно игнорируется). `AngleVectors` по refdef и
+`CL_SetUpPlayerPrediction(0,0)` — no-op/внешнее состояние
+интегратора, как было.
+
+**Остаток:** дефолт `PmoveEngine::player_move` по-прежнему identity
+(DLL `pfnPlayerMove` в репозитории нет): с голым движком предсказание
+не двигает игрока — реальный клиентский шаг даёт реализация
+`player_move` интегратора (тот же алгоритм, что серверный
+`pm_move_step` в W1-B049, на типах этого батча; либо адаптер
+`w2_b074::player_step`). `post_run_cmd`-дефолт тоже identity.
+
+**Тесты** (baseline 24 passed -> +3 новых): 
+`predict_movement_predicted_branch_interpolates` (2 команды по
+1 unit: predicted.x=1.5 при t=0.5, solids/pitch по одному разу,
+ошибка предсказания Corrected{0}),
+`predict_movement_fake_and_unpredicted_branches` (fake: predicted
+из frame client; unpredicted: один PostRunCmd с
+runfuncs=!predict, без player_move; inactive: полный no-op),
+`predict_movement_flat_floor_forward_gravity_jump` (тестовый
+FlatEngine-stand-in DLL-шага: падение с z=100 садится на пол z=36
+с onground=0, forwardmove с земли двигает predicted.x>20, прыжок
+с земли уводит predicted.z>40 при vz>0 и onground=-1).
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-w1b040pm cargo test` —
+**27 passed, 0 failed** (doc 0; предупреждения только из dep
+xtypes, своего крейта 0), `cargo fmt` применён. Разделы выше про
+no-op `cl_predict_movement` настоящим superseded.
