@@ -2402,6 +2402,12 @@ pub struct SpawnState {
     /// `server_commands`); `pfnServerExecute` — счётчик применений.
     pub server_command_count: u32,
     pub server_execute_calls: u32,
+    /// VARIADIC+EXECUTE: команды, дренированные `pfnServerExecute` в
+    /// pending-список консоли (исполняет интегратор/`RealSvInitHost`
+    /// W2-B070 через CmdSystem; `server_commands` при этом пуст).
+    pub server_executed_commands: Vec<String>,
+    /// Сколько команд всего ушло через `pfnServerExecute` (дренировано).
+    pub server_executed_count: u32,
     /// `pfnAddServerCommand` отдельно (очередь в будущее; C хранит
     /// `szCmdBuffer`, здесь — та же очередь `server_commands`).
     pub add_server_command_calls: u32,
@@ -2429,6 +2435,10 @@ pub struct SpawnState {
     pub vfs_files: std::collections::HashMap<String, Vec<u8>>,
     /// Время файлов (сек) для `COM_CompareFileTime` (FS_FileTime).
     pub vfs_times: std::collections::HashMap<String, c_int>,
+    /// Текущий spawncount сервера (C `sv.spawncount`, инкремент на каждый
+    /// спавн — ставит W2-B070 `spawn_live_entities` через
+    /// [`SpawnState::bump_spawncount`]). Гейт `pfnChangeLevel` читает его.
+    pub spawncount: u32,
     /// `pfnChangeLevel` гейт (sv_game.c `last_spawncount` + `0.5f` rest).
     pub change_level_last_spawncount: c_int,
     pub change_level_next_time: f32,
@@ -2539,6 +2549,8 @@ impl SpawnState {
             alert_log: Vec::new(),
             server_command_count: 0,
             server_execute_calls: 0,
+            server_executed_commands: Vec::new(),
+            server_executed_count: 0,
             add_server_command_calls: 0,
             net_messages: Vec::new(),
             cur_net_msg: None,
@@ -2550,6 +2562,7 @@ impl SpawnState {
             sound_msg_pending: Vec::new(),
             vfs_files: std::collections::HashMap::new(),
             vfs_times: std::collections::HashMap::new(),
+            spawncount: 0,
             change_level_last_spawncount: 0,
             change_level_next_time: 0.0,
             get_spawn_parms_calls: 0,
@@ -2567,6 +2580,40 @@ impl SpawnState {
     /// База пула для `globals.pStringBase` (C `SV_AllocStringPool`:3149).
     pub fn string_base(&self) -> *const u8 {
         self.string_arena.as_ptr()
+    }
+
+    /// VARIADIC+EXECUTE: `sv.spawncount += 1` на каждый спавн (ставит
+    /// W2-B070 в начале `spawn_live_entities`; интегратор может дёргать
+    /// сам при спавне без B070).
+    pub fn bump_spawncount(&mut self) {
+        self.spawncount = self.spawncount.saturating_add(1);
+    }
+
+    /// VARIADIC+EXECUTE: забрать очередь `server_commands` целиком
+    /// (очередь пуста после вызова; executed-счётчики не трогаются —
+    /// это чистый доступ для интегратора, в отличие от
+    /// [`SpawnState::execute_server_commands`]).
+    pub fn drain_server_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.server_commands)
+    }
+
+    /// VARIADIC+EXECUTE: семантика тела `pfnServerExecute` — дренировать
+    /// очередь в pending-список `server_executed_commands` (исполняет
+    /// консоль интегратора: W2-B070 `RealSvInitHost::execute_server_commands`
+    /// через CmdSystem) + счётчик `server_executed_count`. Возврат —
+    /// сколько команд дренировано этим вызовом.
+    pub fn execute_server_commands(&mut self) -> usize {
+        let drained = self.drain_server_commands();
+        let n = drained.len();
+        self.server_executed_count = self.server_executed_count.saturating_add(n as u32);
+        self.server_executed_commands.extend(drained);
+        n
+    }
+
+    /// VARIADIC+EXECUTE: забрать pending-список `pfnServerExecute`
+    /// (команды, ждущие исполнения консолью интегратора).
+    pub fn take_server_executed_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.server_executed_commands)
     }
 
     fn alloc_string_bytes(&mut self, value: &str) -> c_int {
@@ -3050,13 +3097,261 @@ mod spawn_bodies {
             ent.v.oldorigin = ent.v.origin;
         }
     }
-    extern "C" fn client_command(ent: *mut c_void, fmt: *const u8) {
-        hit(41);
-        let _ = ent;
+    /// VARIADIC (stable Rust, x86_64 SysV): ручной walk по va_list.
+    /// Каждая точка входа обязана первой инструкцией сохранить регистры
+    /// в reg_save_area (rdi/rsi/rdx/rcx/r8/r9 + xmm0-7) и передать сюда
+    /// указатель на неё + overflow-стек. Форматы: %d/%i/%u/%x/%f/%s/%c/%%,
+    /// остальные — честно как есть (и без потребления аргумента).
+    #[repr(C)]
+    struct VaListShim {
+        gp_offset: u32,
+        fp_offset: u32,
+        overflow_arg_area: *mut u8,
+        reg_save_area: *mut u8,
+    }
+    unsafe fn va_arg_int(ap: *mut VaListShim) -> u64 {
+        let ap = &mut *ap;
+        if ap.gp_offset < 48 {
+            let v = std::ptr::read_unaligned(ap.reg_save_area.add(ap.gp_offset as usize) as *const u64);
+            ap.gp_offset += 8;
+            v
+        } else {
+            let v = std::ptr::read_unaligned(ap.overflow_arg_area as *const u64);
+            ap.overflow_arg_area = ap.overflow_arg_area.add(8);
+            v
+        }
+    }
+    unsafe fn va_arg_float(ap: *mut VaListShim) -> f64 {
+        let ap = &mut *ap;
+        if ap.fp_offset < 176 {
+            let v = std::ptr::read_unaligned(ap.reg_save_area.add(ap.fp_offset as usize) as *const f64);
+            ap.fp_offset += 16;
+            v
+        } else {
+            let v = std::ptr::read_unaligned(ap.overflow_arg_area as *const f64);
+            ap.overflow_arg_area = ap.overflow_arg_area.add(8);
+            v
+        }
+    }
+    unsafe fn vformat(fmt: &str, ap: &mut VaListShim) -> String {
+        let mut out = String::with_capacity(fmt.len() + 32);
+        let mut chars = fmt.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.peek().copied() {
+                None => out.push('%'),
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some(_) => {
+                    // Флаги/ширина/точность/длина (`%-08.3lld` и т.п.):
+                    // в выводе игнорируются, но ОБЯЗАТЕЛЬНО пропускаются,
+                    // иначе конверсия ниже съест не тот символ и все
+                    // последующие аргументы разъедутся. `*` в ширине —
+                    // int-аргумент (потребляем и выбрасываем).
+                    loop {
+                        match chars.peek().copied() {
+                            Some('#' | '0' | '-' | ' ' | '+' | '\'') => {
+                                chars.next();
+                            }
+                            Some('*') => {
+                                chars.next();
+                                let _ = va_arg_int(ap);
+                            }
+                            Some(d) if d.is_ascii_digit() => {
+                                chars.next();
+                            }
+                            Some('.') => {
+                                chars.next();
+                                if chars.peek() == Some(&'*') {
+                                    chars.next();
+                                    let _ = va_arg_int(ap);
+                                }
+                                while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                                    chars.next();
+                                }
+                            }
+                            Some('h' | 'l' | 'j' | 'z' | 't' | 'L') => {
+                                chars.next();
+                            }
+                            _ => break,
+                        }
+                    }
+                    match chars.next() {
+                        None => out.push('%'),
+                        Some('d') | Some('i') => {
+                            let v = va_arg_int(ap) as u64 as i32;
+                            out.push_str(&v.to_string())
+                        }
+                        Some('u') => {
+                            let v = va_arg_int(ap) as u32;
+                            out.push_str(&v.to_string())
+                        }
+                        Some('x') => {
+                            let v = va_arg_int(ap) as u32;
+                            out.push_str(&format!("{v:x}"))
+                        }
+                        Some('X') => {
+                            let v = va_arg_int(ap) as u32;
+                            out.push_str(&format!("{v:X}"))
+                        }
+                        Some('f') | Some('F') | Some('g') | Some('G') | Some('e') | Some('E') => {
+                            let v = va_arg_float(ap);
+                            out.push_str(&format!("{v}"))
+                        }
+                        Some('s') => {
+                            let p = va_arg_int(ap) as usize as *const u8;
+                            out.push_str(&fstr(p).unwrap_or_default())
+                        }
+                        Some('c') => {
+                            let v = va_arg_int(ap) as i32;
+                            out.push(char::from_u32(v as u32).unwrap_or('?'))
+                        }
+                        Some('p') => {
+                            let v = va_arg_int(ap);
+                            out.push_str(&format!("0x{v:x}"))
+                        }
+                        Some(other) => {
+                            out.push('%');
+                            out.push(other);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// reg_save_area раскладка SysV: GP 0..48 (rdi,rsi,rdx,rcx,r8,r9),
+    /// FP 48..176 (xmm0..7 по 16 байт). Overflow — стек выше ret-адреса.
+    /// Стабильный путь без nightly C-variadic: naked-обёртки ниже сами
+    /// сохраняют регистры в стековый буфер и зовут Rust-impl.
+    // Uniform-сигнатура impl-тел: (ap, named1, named2, named3) — именно
+    // так их зовёт naked-шаблон ниже (а1..а3 восстанавливаются из
+    // сохранённых слотов reg_save_area, ap — указатель на VaListShim).
+    // NULL ap = fallback без подстановки (не-x86_64 plain-обёртки).
+    fn impl_line(fmt: *const u8, ap: *mut VaListShim) -> String {
         let raw = fstr(fmt).unwrap_or_default();
-        // Variadic формат C (`pfnClientCommand(edict, const char*, ...)`)
-        // при статическом слоте не распечатывается: пишем сырой format.
-        with_spawn_state(|st| st.client_command_lines.push(raw));
+        if ap.is_null() {
+            raw
+        } else {
+            // SAFETY: ap построен naked-шаблоном на живом стеке кадра.
+            unsafe { vformat(&raw, &mut *ap) }
+        }
+    }
+    fn ent_index(ent: u64) -> c_int {
+        let p = ent as *mut c_void;
+        if p.is_null() {
+            -1
+        } else {
+            with_spawn_state(|st| index_of_ptr(st, p as *mut EdictFfi))
+        }
+    }
+    extern "C" fn client_command_impl(ap: *mut VaListShim, ent: u64, fmt: u64, _a3: u64) {
+        hit(41);
+        let idx = ent_index(ent);
+        let line = impl_line(fmt as *const u8, ap);
+        with_spawn_state(|st| st.client_command_lines.push(format!("ent={idx}:{line}")));
+    }
+
+    extern "C" fn alert_message_impl(ap: *mut VaListShim, level: u64, fmt: u64, _a3: u64) {
+        let names = ["at_notice", "at_warning", "at_error", "at_console", "at_aiconsole", "at_sentencelog"];
+        let p = names.get(level as usize).copied().unwrap_or("at_?");
+        hit(61);
+        let line = impl_line(fmt as *const u8, ap);
+        with_spawn_state(|st| st.alert_log.push(format!("{p}:{line}")));
+    }
+
+    extern "C" fn engine_fprintf_impl(ap: *mut VaListShim, _file: u64, fmt: u64, _a3: u64) {
+        hit(62);
+        let line = impl_line(fmt as *const u8, ap);
+        with_spawn_state(|st| st.alert_log.push(format!("fprintf:{line}")));
+    }
+
+    extern "C" fn server_print_impl(ap: *mut VaListShim, fmt: u64, _a2: u64, _a3: u64) {
+        hit(81);
+        let line = impl_line(fmt as *const u8, ap);
+        with_spawn_state(|st| st.alert_log.push(format!("server:{line}")));
+    }
+
+    extern "C" fn client_printf_impl(ap: *mut VaListShim, ent: u64, level: u64, fmt: u64) {
+        let idx = ent_index(ent);
+        let names = ["print_console", "print_center", "print_chat"];
+        let p = names.get(level as usize).copied().unwrap_or("print_?");
+        hit(80);
+        let line = impl_line(fmt as *const u8, ap);
+        with_spawn_state(|st| st.alert_log.push(format!("{p}:ent={idx}:{line}")));
+    }
+
+    // SysV naked-обёртки. gp_offset: число уже занятых GP-аргументов *8:
+    // client_command(ent,fmt,...)=16, alert(level,fmt,...)=16,
+    // fprintf(file,fmt,...)=16, server_print(fmt,...)=8,
+    // client_printf(ent,level,fmt,...)=24. FP: 48 + fp_used*16 (fp_used=0).
+    macro_rules! variadic_wrapper {
+        ($name:ident, $impl_name:ident, $gp:expr) => {
+            #[cfg(target_arch = "x86_64")]
+            #[unsafe(naked)]
+            pub unsafe extern "C" fn $name() {
+                std::arch::naked_asm!(
+                    "sub rsp, 216",
+                    "mov [rsp], rdi",
+                    "mov [rsp+8], rsi",
+                    "mov [rsp+16], rdx",
+                    "mov [rsp+24], rcx",
+                    "mov [rsp+32], r8",
+                    "mov [rsp+40], r9",
+                    "movaps [rsp+48], xmm0",
+                    "movaps [rsp+64], xmm1",
+                    "movaps [rsp+80], xmm2",
+                    "movaps [rsp+96], xmm3",
+                    "movaps [rsp+112], xmm4",
+                    "movaps [rsp+128], xmm5",
+                    "movaps [rsp+144], xmm6",
+                    "movaps [rsp+160], xmm7",
+                    // VaListShim на стеке по 216: gp/fp/overflow/regsave.
+                    // overflow = [rsp+216]+8: на входе [rsp]=ret-адрес,
+                    // первый стековый аргумент — entry_rsp+8.
+                    "mov eax, {gp}",
+                    "mov [rsp+176], eax",
+                    "mov eax, 48",
+                    "mov [rsp+180], eax",
+                    "lea rax, [rsp+224]",
+                    "mov [rsp+184], rax",
+                    "mov rax, rsp",
+                    "mov [rsp+192], rax",
+                    // uniform-вызов impl(ap=rdi, a1=rsi, a2=rdx, a3=rcx):
+                    // a1..а3 = исходные rdi/rsi/rdx из слотов выше.
+                    "mov rsi, qword ptr [rsp]",
+                    "mov rdx, qword ptr [rsp+8]",
+                    "mov rcx, qword ptr [rsp+16]",
+                    "lea rdi, [rsp+176]",
+                    "call {impl_fn}",
+                    "add rsp, 216",
+                    "ret",
+                    gp = const $gp,
+                    impl_fn = sym $impl_name,
+                )
+            }
+        };
+    }
+    variadic_wrapper!(client_command_variadic, client_command_impl, 16);
+    variadic_wrapper!(alert_message_variadic, alert_message_impl, 16);
+    variadic_wrapper!(engine_fprintf_variadic, engine_fprintf_impl, 16);
+    variadic_wrapper!(server_print_variadic, server_print_impl, 8);
+    variadic_wrapper!(client_printf_variadic, client_printf_impl, 24);
+
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn client_command(ent: *mut c_void, fmt: *const u8) {
+        client_command_impl(std::ptr::null_mut(), ent as u64, fmt as u64, 0)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    extern "C" fn client_command(ent: *mut c_void, fmt: *const u8) {
+        let idx = ent_index(ent as u64);
+        let raw = fstr(fmt).unwrap_or_default();
+        with_spawn_state(|st| st.client_command_lines.push(format!("ent={idx}:{raw}")));
     }
     extern "C" fn cvar_register(p: *mut DllCvarT) {
         hit(56);
@@ -3331,8 +3626,11 @@ mod spawn_bodies {
         hit(40);
         with_spawn_state(|st| {
             st.server_execute_calls = st.server_execute_calls.saturating_add(1);
-            // C исполняет очередь консолю; здесь очередь остаётся
-            // видимой (консоль — периметр интегратора), но счётчик растёт.
+            // C `SV_ServerExecute`: Cmd_ExecuteString на каждую строку
+            // очереди. Консоль (CmdSystem) живёт в W2-B070 — здесь
+            // дренируем очередь в pending-список (см. SpawnState::
+            // execute_server_commands), интегратор исполняет и чистит.
+            let _ = st.execute_server_commands();
         });
     }
     extern "C" fn add_server_command(cmd: *const u8) {
@@ -3350,26 +3648,51 @@ mod spawn_bodies {
     // пишем сырой format-шаблон + префикс уровня/типа — интегратор с
     // реальным printf-хостом заменит. NB `with_spawn_state` паникует
     // без install — вызываются только после install_live/spawn.
-    fn log_line(slot: usize, prefix: &str, fmt: *const u8) {
-        hit(slot);
-        let raw = fstr(fmt).unwrap_or_default();
-        with_spawn_state(|st| st.alert_log.push(format!("{prefix}:{raw}")));
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn alert_message(level: c_int, fmt: *const u8) {
+        alert_message_impl(std::ptr::null_mut(), level as u64, fmt as u64, 0)
     }
+    #[cfg(not(target_arch = "x86_64"))]
     extern "C" fn alert_message(level: c_int, fmt: *const u8) {
         let names = ["at_notice", "at_warning", "at_error", "at_console", "at_aiconsole", "at_sentencelog"];
         let p = names.get(level as usize).copied().unwrap_or("at_?");
-        log_line(61, p, fmt);
+        hit(61);
+        let raw = fstr(fmt).unwrap_or_default();
+        with_spawn_state(|st| st.alert_log.push(format!("{p}:{raw}")));
     }
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn engine_fprintf(file: *mut c_void, fmt: *const u8) {
+        engine_fprintf_impl(std::ptr::null_mut(), file as u64, fmt as u64, 0)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     extern "C" fn engine_fprintf(file: *mut c_void, fmt: *const u8) {
         let _ = file;
-        log_line(62, "fprintf", fmt);
+        hit(62);
+        let raw = fstr(fmt).unwrap_or_default();
+        with_spawn_state(|st| st.alert_log.push(format!("fprintf:{raw}")));
     }
-    extern "C" fn server_print(fmt: *const u8) { log_line(81, "server", fmt); }
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn server_print(fmt: *const u8) {
+        server_print_impl(std::ptr::null_mut(), fmt as u64, 0, 0)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    extern "C" fn server_print(fmt: *const u8) {
+        hit(81);
+        let raw = fstr(fmt).unwrap_or_default();
+        with_spawn_state(|st| st.alert_log.push(format!("server:{raw}")));
+    }
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn client_printf(ent: *mut c_void, level: c_int, fmt: *const u8) {
+        client_printf_impl(std::ptr::null_mut(), ent as u64, level as u64, fmt as u64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     extern "C" fn client_printf(ent: *mut c_void, level: c_int, fmt: *const u8) {
         let _ = ent;
         let names = ["print_console", "print_center", "print_chat"];
         let p = names.get(level as usize).copied().unwrap_or("print_?");
-        log_line(80, p, fmt);
+        hit(80);
+        let raw = fstr(fmt).unwrap_or_default();
+        with_spawn_state(|st| st.alert_log.push(format!("{p}:{raw}")));
     }
     // net-сообщения: MessageBegin(idx, dest, origin?) — origin игнорим
     // (нет PVS); Write* копят байты в cur буфере SpawnState.
@@ -3794,7 +4117,8 @@ mod spawn_bodies {
     /// `spawncount == last`), затем очередь `changelevel …`.
     /// Интегратору: `next_time` ставится ДО проверки spawncount (C) —
     /// сохранено; `time` здесь — `host_realtime` SpawnState, а
-    /// `spawncount` — `max_entities` (точного поля в SpawnState нет).
+    /// `spawncount` — настоящее поле `SpawnState::spawncount` (u32;
+    /// инкремент — W2-B070 в начале `spawn_live_entities`).
     extern "C" fn change_level(s1: *const u8, s2: *const u8) {
         hit(6);
         let a = fstr(s1).unwrap_or_default();
@@ -4083,6 +4407,9 @@ mod spawn_bodies {
         put(4, model_frames as *const () as usize);
         put(5, set_size as *const () as usize);
         put(28, set_origin as *const () as usize);
+        #[cfg(target_arch = "x86_64")]
+        put(41, client_command_variadic as *const () as usize);
+        #[cfg(not(target_arch = "x86_64"))]
         put(41, client_command as *const () as usize);
         put(56, cvar_register as *const () as usize);
         put(57, cvar_get_float as *const () as usize);
@@ -4158,7 +4485,13 @@ mod spawn_bodies {
         put(53, write_coord as *const () as usize);
         put(54, write_string as *const () as usize);
         put(55, write_entity as *const () as usize);
+        #[cfg(target_arch = "x86_64")]
+        put(61, alert_message_variadic as *const () as usize);
+        #[cfg(not(target_arch = "x86_64"))]
         put(61, alert_message as *const () as usize);
+        #[cfg(target_arch = "x86_64")]
+        put(62, engine_fprintf_variadic as *const () as usize);
+        #[cfg(not(target_arch = "x86_64"))]
         put(62, engine_fprintf as *const () as usize);
         put(74, get_model_ptr as *const () as usize);
         put(75, reg_user_msg as *const () as usize);
@@ -4166,7 +4499,13 @@ mod spawn_bodies {
         put(77, get_bone_position as *const () as usize);
         put(78, function_from_name as *const () as usize);
         put(79, name_for_function as *const () as usize);
+        #[cfg(target_arch = "x86_64")]
+        put(80, client_printf_variadic as *const () as usize);
+        #[cfg(not(target_arch = "x86_64"))]
         put(80, client_printf as *const () as usize);
+        #[cfg(target_arch = "x86_64")]
+        put(81, server_print_variadic as *const () as usize);
+        #[cfg(not(target_arch = "x86_64"))]
         put(81, server_print as *const () as usize);
         put(82, cmd_args as *const () as usize);
         put(83, cmd_argv as *const () as usize);
@@ -5238,5 +5577,33 @@ mod tests {
 
         w3_b081::dlclose_native(handle);
     }
-}
 
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn variadic_naked_wrappers_substitute_args() {
+        let mut st = SpawnState::new(16, 4);
+        let mut table = stub_enginefuncs_table();
+        install_spawn_enginefuncs(&mut table, &mut st);
+        // slot 81 server_print(fmt, ...)
+        let f: unsafe extern "C" fn(*const u8, i32, *const u8, f64) =
+            unsafe { std::mem::transmute(table.words[81]) };
+        let fmt = b"x=%d s=%s f=%f %%\0";
+        let hi = b"hi\0";
+        unsafe { f(fmt.as_ptr(), -42, hi.as_ptr(), 1.5) };
+        assert!(
+            st.alert_log.iter().any(|l| l.contains("x=-42") && l.contains("s=hi") && l.contains("f=1.5") && l.contains("%")),
+            "no substitution: {:?}",
+            st.alert_log
+        );
+        // slot 61 alert_message(level, fmt, ...)
+        let g: unsafe extern "C" fn(c_int, *const u8, i32) =
+            unsafe { std::mem::transmute(table.words[61]) };
+        let fmt2 = b"code=%d\0";
+        unsafe { g(2, fmt2.as_ptr(), 7) };
+        assert!(
+            st.alert_log.iter().any(|l| l.contains("at_error") && l.contains("code=7")),
+            "alert no substitution: {:?}",
+            st.alert_log
+        );
+    }
+}
