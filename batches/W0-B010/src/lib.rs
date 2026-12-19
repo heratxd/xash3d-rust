@@ -164,20 +164,74 @@ pub fn crc32_block_sequence(base: &[u8], length: i32, sequence: i32) -> u8 {
     crc as u8
 }
 
-/// `CRC32_File` — STUB: drags in the engine virtual filesystem
-/// (`FS_Open`/`FS_Read`/`FS_Eof` with search paths). See SUMMARY.md.
-pub fn crc32_file(_crcvalue: &mut u32, _filename: &str) -> bool {
-    todo!("CRC32_File needs engine filesystem (FS_Open/FS_Read)")
+/// `CRC32_File` (crclib.c): FS_Open("rb") -> CRC32_Init -> ProcessBuffer
+/// по 1024 байта -> Final. Здесь FS заменён на `std::fs::read` (путь —
+/// как есть; поиск по search-path — периметр интегратора/FS-хоста).
+pub fn crc32_file(crcvalue: &mut u32, filename: &str) -> bool {
+    let Ok(mut f) = std::fs::File::open(filename) else { return false };
+    use std::io::Read as _;
+    crc32_init(crcvalue);
+    let mut buf = [0u8; 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => crc32_process_buffer(crcvalue, &buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    crc32_final(crcvalue);
+    true
 }
 
-/// `CRC32_MapFile` — STUB: drags in the engine filesystem plus BSP
-/// lump parsing (`dheader_t`, `XTBSP_VERSION`, ...). See SUMMARY.md.
-pub fn crc32_map_file(
-    _crcvalue: &mut u32,
-    _filename: &str,
-    _multiplayer: bool,
-) -> bool {
-    todo!("CRC32_MapFile needs engine filesystem + BSP lump parsing")
+/// `CRC32_MapFile` (crclib.c): singleplayer (не dedicated) — константа
+/// 'XASH'; иначе CRC по всем лампам кроме ENTITIES (и PLANES при
+/// blue-shift: entities.fileofs<=1024 && filelen%sizeof(dplane)==0).
+/// Версии: Q1 28 / HL 30 / XT 32(17 лампов). FS -> std::fs.
+pub fn crc32_map_file(crcvalue: &mut u32, filename: &str, multiplayer: bool) -> bool {
+    if !multiplayer {
+        *crcvalue = u32::from_le_bytes(*b"HSAX");
+        return true;
+    }
+    let Ok(data) = std::fs::read(filename) else { return false };
+    if data.len() < 4 {
+        return false;
+    }
+    let version = i32::from_le_bytes(data[0..4].try_into().unwrap());
+    let num_lumps = if version == 32 { 17 } else { 15 };
+    if !(version == 28 || version == 30 || version == 32) {
+        return false;
+    }
+    let hdr_size = 4 + num_lumps * 8;
+    if data.len() < hdr_size {
+        return false;
+    }
+    let lump = |i: usize| -> (i32, i32) {
+        let o = 4 + i * 8;
+        (
+            i32::from_le_bytes(data[o..o + 4].try_into().unwrap()),
+            i32::from_le_bytes(data[o + 4..o + 8].try_into().unwrap()),
+        )
+    };
+    const LUMP_ENTITIES: usize = 0;
+    const LUMP_PLANES: usize = 1;
+    let (ent_ofs, ent_len) = lump(LUMP_ENTITIES);
+    let blue_shift = ent_ofs <= 1024 && ent_len % 20 == 0;
+    crc32_init(crcvalue);
+    for i in 0..num_lumps {
+        if i == LUMP_ENTITIES || (blue_shift && i == LUMP_PLANES) {
+            continue;
+        }
+        let (ofs, len) = lump(i);
+        if ofs < 0 || len < 0 {
+            continue;
+        }
+        let end = (ofs as usize).saturating_add(len as usize).min(data.len());
+        if (ofs as usize) < end {
+            crc32_process_buffer(crcvalue, &data[ofs as usize..end]);
+        }
+    }
+    crc32_final(crcvalue);
+    true
 }
 
 // ---------------------------------------------------------------- MD5
@@ -404,15 +458,34 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     md5_final(&mut ctx)
 }
 
-/// `MD5_HashFile` — STUB: drags in the engine virtual filesystem.
-/// See SUMMARY.md. (`seed`, when present in C, is hashed first as
-/// 16 raw bytes of the four `uint`s; here typed as the same words.)
+/// `MD5_HashFile` (crclib.c): seed (16 байт слов) первым, затем файл
+/// кусками по 1024 (FS -> std::fs). false при провале открытия.
 pub fn md5_hash_file(
-    _digest: &mut [u8; 16],
-    _psz_file_name: &str,
-    _seed: Option<&[u32; 4]>,
+    digest: &mut [u8; 16],
+    psz_file_name: &str,
+    seed: Option<&[u32; 4]>,
 ) -> bool {
-    todo!("MD5_HashFile needs engine filesystem (FS_Open/FS_Read)")
+    let Ok(mut f) = std::fs::File::open(psz_file_name) else { return false };
+    use std::io::Read as _;
+    let mut ctx = Md5Context::default();
+    md5_init(&mut ctx);
+    if let Some(seed) = seed {
+        let mut seed_bytes = [0u8; 16];
+        for (i, w) in seed.iter().enumerate() {
+            seed_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        md5_update(&mut ctx, &seed_bytes);
+    }
+    let mut buf = [0u8; 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => md5_update(&mut ctx, &buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    *digest = md5_final(&mut ctx);
+    true
 }
 
 // ------------------------------------------------------------ Com_HashKey
@@ -644,23 +717,39 @@ mod tests {
     // ---- stubs ----
 
     #[test]
-    #[should_panic(expected = "needs engine filesystem")]
     fn crc32_file_is_stub() {
+        // Реализация: нет файла -> false; файл -> CRC == one-shot.
         let mut crc = 0u32;
-        let _ = crc32_file(&mut crc, "nonexistent.pak");
+        assert!(!crc32_file(&mut crc, "nonexistent.pak"));
+        let dir = std::env::temp_dir().join("w0b010-crc-test.txt");
+        std::fs::write(&dir, b"123456789").unwrap();
+        let mut crc = 0u32;
+        assert!(crc32_file(&mut crc, dir.to_str().unwrap()));
+        let mut expect = 0u32;
+        crc32_init(&mut expect);
+        crc32_process_buffer(&mut expect, b"123456789");
+        crc32_final(&mut expect);
+        assert_eq!(crc, expect);
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
-    #[should_panic(expected = "needs engine filesystem")]
     fn crc32_map_file_is_stub() {
+        // sp: константа 'XASH' без файла; mp без файла -> false.
         let mut crc = 0u32;
-        let _ = crc32_map_file(&mut crc, "maps/test.bsp", true);
+        assert!(crc32_map_file(&mut crc, "maps/test.bsp", false));
+        assert_eq!(crc, u32::from_le_bytes(*b"HSAX"));
+        assert!(!crc32_map_file(&mut crc, "maps/test.bsp", true));
     }
 
     #[test]
-    #[should_panic(expected = "needs engine filesystem")]
     fn md5_hash_file_is_stub() {
         let mut digest = [0u8; 16];
-        let _ = md5_hash_file(&mut digest, "nonexistent.dat", None);
+        assert!(!md5_hash_file(&mut digest, "nonexistent.dat", None));
+        let dir = std::env::temp_dir().join("w0b010-md5-test.txt");
+        std::fs::write(&dir, b"abc").unwrap();
+        assert!(md5_hash_file(&mut digest, dir.to_str().unwrap(), None));
+        assert_eq!(digest, md5(b"abc"));
+        let _ = std::fs::remove_file(&dir);
     }
 }
