@@ -1,0 +1,7 @@
+[package]
+name = "w2_b074"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+w2_b054 = { path = "../W2-B054" }

@@ -1,0 +1,7 @@
+[package]
+name = "w3_b207"
+version = "0.1.0"
+edition = "2021"
+description = "Port of xash3d mainui miniutl fmtstr.h (CNumStr + FmtStrVSNPrintf macro)"
+
+[dependencies]

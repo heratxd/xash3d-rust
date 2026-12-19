@@ -1,0 +1,8 @@
+[package]
+name = "w3_b060"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+w3_b052 = { path = "../W3-B052" }
+w3_b067 = { path = "../W3-B067" }

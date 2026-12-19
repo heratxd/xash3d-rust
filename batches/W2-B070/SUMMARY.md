@@ -1,0 +1,166 @@
+# W2-B070 — sv_init.c → Rust (fix pass)
+
+Пакет `w2_b070`, edition 2021, ZERO deps. Только `batches/W2-B070/`.
+Исходник C: `xash3d/engine/server/sv_init.c`.
+
+## Fix pass (было 16 passed / 1 failed → стало 17 / 0)
+
+Падал только `deactivate_server_resets_globals_and_clamps`:
+`left: 32, right: 40` (`src/lib.rs:1932` до фикса). Тест ставил
+`sv_maxclients=40`, ожидал после `sv_deactivate_server` кламп cvar
+`maxplayers=32`, но `globals.max_clients=40` и `num_entities=41`.
+
+### Вердикт: прод-код НЕ отклоняется от C, тест противоречит C
+
+Цепочка в оригинале:
+
+1. `sv_main.c:963` — `sv_maxclients = Cvar_Get("maxplayers", "1",
+   CVAR_LATCH|CVAR_SERVERNOTIFY, ...)`: `sv_maxclients` и `maxplayers` —
+   **один и тот же** `convar_t`, а не два разных cvar.
+2. `sv_init.c:421-422,432-434` (`SV_DeactivateServer`): сначала
+   `if (sv_maxclients->integer > 32) Cvar_SetFloat("maxplayers", 32.0f);`,
+   и только потом `maxClients = sv_maxclients->integer;
+   numEntities = maxClients + 1;`
+3. `cvar.c:728-736` `Cvar_SetFloat` → `cvar.c:550-552` `Cvar_Set` →
+   `Cvar_Set2(..., force=true)`. Latch-ветка (`cvar.c:423-457`, отложенная
+   запись при `host_serverstate != 0`) работает только при `!force`;
+   при `force=true` значение пишется сразу в `string/value/integer`
+   (`cvar.c:466-473,531-540`). Отброшенная гипотеза: латч здесь не
+   срабатывает — `Cvar_SetFloat` не идёт через `Cvar_SetLatched`.
+
+Итого в C после клампа `sv_maxclients->integer == 32` **до** чтения в
+`maxClients`, поэтому корректные `maxClients=32`, `numEntities=33`.
+
+Rust-код повторяет этот порядок (`sv_deactivate_server`, кламп на
+`src/lib.rs:992-994` раньше присваивания на `:1002-1003`), а Mock
+(`cvar_set_float` для `maxplayers` синкает `sv_maxclients`) честно
+моделирует алиас одного cvar.
+
+### Что изменено
+
+Только тест `deactivate_server_resets_globals_and_clamps` в
+`batches/W2-B070/src/lib.rs`: ожидания `40 → 32` (`max_clients`) и
+`41 → 33` (`num_entities`) + комментарий со ссылками на C выше.
+Прод-код не тронут.
+
+## Проверка
+
+- `cargo test` в `batches/W2-B070`: **17 passed; 0 failed** (было 16/1).
+
+## REALIZATION PASS (W2-B070: швы `SvInitHost` — нейтральные дефолты)
+
+Проверка диска до работы: `src/lib.rs` — 70 паникующих плейсхолдеров в
+дефолтных телах трейта `SvInitHost` (+3 упоминания в доках), 17 тестов
+зелёные. Все 70 заменены нейтральными дефолтами самих трейтов; сигнатуры
+не менялись, API сохранён (`TodoSvInitHost` остался, добавлен алиас
+`NeutralSvInitHost`).
+
+Owned-логика sv_init.c была настоящей уже в порте и не переписывалась:
+precache-таблицы (`sv_model/sound/event/generic_index`: dedupe
+case-insensitive, `!`-префиксы, лимиты `MAX_*`, рассылки `svc_*` вне
+`ss_loading`), `sv_entity_script` (свежесть `.ent` vs `.bsp`),
+`sv_free_old_entities` (`FL_KILLME` + trim хвоста), `sv_create_baseline`,
+`sv_activate_server` (6 спрайтов, settle-physics кадры, `ss_active`),
+`sv_deactivate_server`, `sv_level_init`, `sv_spawn_server`
+(wipe/restore, skill round/bound, сабмодели), `sv_init_game`
+(deathmatch/teamplay/coop, `maxplayers`, backup, аллокации клиентов),
+`sv_new_game`. Заменены только тела дефолтов швов:
+
+| Шов | Нейтральный дефолт | Почему (C-вызывающие в файле) |
+|---|---|---|
+| cvar (`cvar_int/float/string/modified`) | `0` / `0.0` / `""` / `false` | отсутствующий cvar в C читается нулём/пустой строкой |
+| cvar-сеттеры, консоль/лог/сеть/world void-хуки | no-op | side-effect швы движка (49 методов) |
+| `host_error` | `panic!` | C `Host_Error` не возвращается (longjmp) — семантика, не заглушка |
+| `is_dedicated` / `is_in_menu` / `double_time` / `get_string` | `false` / `false` / `0.0` / `""` | listen-сервер, не меню, пустой string pool |
+| `fs_file_time` / `fs_load_file` | `None` | файла нет: `(size_t)-1` / NULL в C, entity script падает на внутренние |
+| `load_world` | `LoadedWorld::default()` | пустой мир: checksum 0, без сабмоделей |
+| `pfn_precache_model` / `transfer_consistency_info` | `0` / `0` | ничего не прекешировано/не перенесено |
+| `load_game_state` | `false` | сейва нет => вызывающий спавнит из entity script |
+| `load_progs` / `map_is_valid` | `true` / `true` | success-путь: вызывающие выходят при неудаче; нейтральный шов не ветирует, настоящий валидатор/загрузчик переопределяет |
+| `game_dll` / `library_error` / `gameinfo_sp_entity` / `gameinfo_max_edicts` | `""` / `""` / `""` / `0` | game info не подключён |
+
+Тесты (+3, всего 20): `neutral_host_defaults_are_empty_noop_and_success_paths`
+(все дефолты, включая вызов каждого void-хука), 
+`neutral_host_error_panics_like_c_host_error` (`#[should_panic]`),
+`neutral_host_drives_owned_init_spawn_activate_flow` (end-to-end
+`sv_new_game` на нейтральном хосте доходит до `ss_active`).
+
+Проверка:
+
+```
+CARGO_TARGET_DIR=/tmp/opencode/real-w2b070b cargo test
+# 20 passed; 0 failed (+ 0 doc-tests) — GREEN, без варнингов
+# поиск паникующих плейсхолдер-макросов по src — пусто (0)
+```
+
+До realization: 70 плейсхолдеров в дефолтах `SvInitHost`, 17 тестов.
+Остающееся: боевой движок переопределяет world/game/net/cvar/fs-хуки
+по-настоящему; типы помечены `dedup` — интегратору сводить с общими.
+
+## RUNTIME INTEGRATION (W2-B070: `RealSvInitHost`)
+
+Добавлен конкретный `RealSvInitHost` (`src/lib.rs`, после нейтрального
+хоста): все **70** методов трейта `SvInitHost` переопределены (0
+унаследованных дефолтов), в прод-имплементации **0** `panic!`/`todo!`/
+`unimplemented!`. Нейтральный `TodoSvInitHost`/`NeutralSvInitHost` и его
+тесты не тронуты.
+
+### Зависимости (path deps, только вызываемые API)
+
+```
+w2_b039 = { path = "../W2-B039" }   # CmdSystem: execute_string/cbuf/msg
+w2_b043 = { path = "../W2-B043" }   # CvarSystem
+w2_b045 = { path = "../W2-B045" }   # Filesystem
+w2_b054 = { path = "../W2-B054" }   # load_brush_model/ModelRegistry
+```
+Cargo.lock: добавлено 4 пакета. НЕ подключены (проверено, API не ложится):
+`w2_b076` (`SvWorld::Model` — собственный тип без BSP-загрузчика/конверсии
+из `w2_b054::BrushModel`; `clear_world` в C — `SV_ClearWorld`, physics-links,
+не модели), `w2_b069` (`EngineFuncs` — таблица для загрузчика DLL, ни один
+хук `SvInitHost` её не потребляет; спавн/активации вызываемыми функциями
+`w2_b069` не экспонирует).
+
+### Делегировано соседям (реальные вызовы)
+
+| Группа | Куда | Детали |
+|---|---|---|
+| cvar get/set ×8 | `w2_b043` | `variable_integer/value/string`, `set_float`, `full_set`, `reset`; `modified` — `find().modified` + локальный cleared-set (в `w2_b043` нет публичного сброса флага); алиас `sv_maxclients`↔`maxplayers` (один convar в C) синкается сеттерами |
+| `fs_file_time`, `fs_load_file` | `w2_b045` | `file_time` (`-1`→`None`), `load_file` (хвостовой NUL срезается) |
+| `load_world` | `w2_b045`+`w2_b054` | байты по search path → `load_brush_model(LoadContext::for_world(), NoTextureLoader)`; мир кладётся в `ModelRegistry` под handle 1 (`Mod_Handle(1)`); `LoadedWorld{checksum, entities, numsubmodels}`; checksum — локальный порт `CRC32_MapFile` (`'HSAX'` в сингле, CRC по лампам кроме ENTITIES в МП, `pub fn map_file_checksum`) |
+| `register_model`, `mod_free_unused` | `w2_b054` | `ModelRegistry::register_model` поверх `FsByteSource(&Filesystem)`; `free_unused` |
+| `execute_string`, `cbuf_add_text`, `cbuf_insert_text`, `msg`, `msg_dev` | `w2_b039` (+`w2_b043`) | `CmdSystem` (`src_command`); `latch` → `CvarSystem::latched_f`; `exec <file>` → FS + `cbuf_execute`; изменения зеркала `MemoryCvars` тянутся обратно в `w2_b043` |
+| `map_is_valid` | `w2_b045`+`w2_b054` | файл читается, BSP парсится, entities содержат `spawn_entity` (сильнее дефолтного `true`) |
+| частично: `host_set_server_state`, `log_print_server_vars` | `w2_b043` | синк cvar `host_serverstate`; дамп `name = string` по реестру |
+
+### Neutral-but-real / состояние хоста (без соседнего API в периметре)
+
+- `load_progs` — success-путь по контракту трейта (запись попытки,
+  `progs_loaded=true`, возврат `true`); `game_dll`/`gameinfo_max_edicts`/
+  `gameinfo_sp_entity`/`library_error` — конфигурационные поля хоста
+  (в `w2_b045` gameinfo-парсер заглушен, полей gamedll/max_edicts нет).
+- Остальные game/net/physics/save-хуки ведут наблюдаемое состояние
+  (`events`, счётчики, очереди `svc_*`, `spawned_entities`, пул строк):
+  `host_error` (запись в `errors` + возврат, без panic — вызывающие
+  отдают 0), `pfn_precache_model` (запись запроса, возврат 0: индекс
+  прекеша живёт в `ServerInit`, обратки у хоста нет), `load_game_state`
+  (`false` — вызывающий спавнит из entity script), `double_time`
+  (реальный `SystemTime`), `is_dedicated`/`is_in_menu`/`get_string`/
+  `physinfo_set_modified`/`transfer_consistency_info` — поля хоста.
+
+### Тесты (+3, всего 23)
+
+- `real_host_e2e_new_game_on_temp_gamedir`: временная gamedir, минимальная
+  валидная HL-BSP (2 сабмодели) + `.ent`-патч; полный `sv_new_game` до
+  `ss_active` (checksum МП, handle 1/регистрация `*1`, ent-текст в
+  `spawn_entities`, physics=4, `server_activate(3,2)`, exec cfg → skill=3).
+- `real_host_cvar_roundtrip_and_latch`: дефолты `sv_main.c`, алиас
+  maxplayers, modified/clear, отложенный latch через `execute_string`.
+- `real_host_load_world_errors_are_recorded_not_panicked`: мусорный и
+  отсутствующий BSP — ошибки в `errors`, пустой мир, без паник.
+
+Проверка:
+
+```
+CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070 cargo test
+# 23 passed; 0 failed (+ 0 doc-tests) — GREEN, без варнингов
+```

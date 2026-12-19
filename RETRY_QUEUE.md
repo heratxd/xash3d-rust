@@ -1,0 +1,260 @@
+# RETRY QUEUE
+
+Порядок: lib-only -> tiny -> cargo-only -> empty -> missing, по волнам внутри категории.
+
+Один агент = одна папка batches/<id>/. После всех — ./run_batch_tests.sh, фиксы по FIX_QUEUE.
+
+## lib-only(no SUMMARY) (35)
+- W1-B042: engine/common/net_encode.c, engine/common/net_encode.h
+- W1-B047: engine/common/pm_trace.c
+- W2-B008: engine/Sequence.h
+- W2-B017: engine/client/cl_frame.c
+- W2-B018: engine/client/cl_game.c
+- W2-B020: engine/client/cl_menu.c
+- W2-B024: engine/client/cl_scrn.c
+- W2-B025: engine/client/cl_tent.c, engine/client/cl_tent.h
+- W2-B027: engine/client/client.h
+- W2-B030: engine/client/input.c, engine/client/input.h
+- W2-B035: engine/common/avikit.c
+- W2-B039: engine/common/cmd.c
+- W2-B040: engine/common/common.c, engine/common/common.h
+- W2-B044: engine/common/dedicated.c
+- W2-B045: engine/common/filesystem.c, engine/common/filesystem.h
+- W2-B046: engine/common/host.c
+- W2-B050: engine/common/library.c, engine/common/library.h
+- W2-B054: engine/common/model.c
+- W2-B059: engine/common/system.c, engine/common/system.h
+- W2-B061: engine/common/world.c, engine/common/world.h
+- W2-B065: engine/server/sv_cmds.c
+- W2-B067: engine/server/sv_filter.c
+- W2-B070: engine/server/sv_init.c
+- W2-B073: engine/server/sv_move.c
+- W3-B001: engine/client/cl_mobile.c
+- W3-B004: engine/client/gl_beams.c
+- W3-B013: engine/client/gl_refrag.c
+- W3-B025: engine/client/gl_warp.c
+- W3-B027: engine/client/joyinput.c, engine/client/joyinput.h
+- W3-B036: engine/client/s_vox.c
+- W3-B041: engine/common/imagelib/img_dds.c
+- W3-B047: engine/common/soundlib/snd_main.c
+- W3-B051: engine/common/soundlib/soundlib.h
+- W3-B053: engine/common/soundlib/libmpg/dct64.c
+- W3-B072: engine/platform/android/dlsym-weak.cpp, engine/platform/android/dlsym-weak.h
+
+## cargo-only (25)
+- W0-B004: common/mathlib.h
+- W2-B053: engine/common/mod_studio.c
+- W2-B056: engine/common/network.c
+- W2-B057: engine/common/Sequence.c
+- W2-B064: engine/server/sv_client.c
+- W2-B068: engine/server/sv_frame.c
+- W2-B072: engine/server/sv_main.c
+- W2-B074: engine/server/sv_phys.c
+- W2-B075: engine/server/sv_save.c
+- W2-B076: engine/server/sv_world.c
+- W3-B003: engine/client/gl_backend.c
+- W3-B018: engine/client/gl_rpart.c
+- W3-B021: engine/client/gl_sprite.c
+- W3-B030: engine/client/s_main.c
+- W3-B031: engine/client/s_mix.c
+- W3-B035: engine/client/s_utils.c
+- W3-B038: engine/client/vgui/vgui_draw.c, engine/client/vgui/vgui_draw.h
+- W3-B040: engine/common/imagelib/img_bmp.c
+- W3-B042: engine/common/imagelib/img_main.c
+- W3-B045: engine/common/imagelib/img_utils.c
+- W3-B049: engine/common/soundlib/snd_utils.c
+- W3-B050: engine/common/soundlib/snd_wav.c
+- W3-B055: engine/common/soundlib/libmpg/format.c
+- W3-B056: engine/common/soundlib/libmpg/frame.c, engine/common/soundlib/libmpg/frame.h
+- W3-B057: engine/common/soundlib/libmpg/getbits.h
+
+## empty-dir (2)
+- W2-B063: engine/server/server.h
+- W3-B015: engine/client/gl_rmain.c
+
+## missing (185)
+- W2-B069: engine/server/sv_game.c
+- W3-B006: engine/client/gl_decals.c
+- W3-B010: engine/client/gl_image.c
+- W3-B014: engine/client/gl_rlight.c
+- W3-B019: engine/client/gl_rstrobe.c
+- W3-B020: engine/client/gl_rsurf.c
+- W3-B023: engine/client/gl_studio.c
+- W3-B029: engine/client/s_load.c
+- W3-B037: engine/client/touch.c, engine/client/touch.h
+- W3-B043: engine/common/imagelib/img_quant.c
+- W3-B046: engine/common/imagelib/img_wad.c
+- W3-B058: engine/common/soundlib/libmpg/huffman.h
+- W3-B060: engine/common/soundlib/libmpg/layer3.c
+- W3-B061: engine/common/soundlib/libmpg/libmpg.c, engine/common/soundlib/libmpg/libmpg.h
+- W3-B063: engine/common/soundlib/libmpg/mpg123.c, engine/common/soundlib/libmpg/mpg123.h
+- W3-B064: engine/common/soundlib/libmpg/parse.c
+- W3-B065: engine/common/soundlib/libmpg/reader.c, engine/common/soundlib/libmpg/reader.h
+- W3-B067: engine/common/soundlib/libmpg/synth.c, engine/common/soundlib/libmpg/synth.h
+- W3-B068: engine/common/soundlib/libmpg/tabinit.c
+- W3-B069: engine/common/stb/stb_sprintf.h
+- W3-B071: engine/platform/android/android_nosdl.c
+- W3-B073: engine/platform/android/linker.h
+- W3-B074: engine/platform/android/snd_opensles.c
+- W3-B075: engine/platform/android/vid_android.c
+- W3-B076: engine/platform/sdl/events.c, engine/platform/sdl/events.h
+- W3-B077: engine/platform/sdl/gl_sdl.c
+- W3-B078: engine/platform/sdl/snd_sdl.c
+- W3-B079: engine/platform/sdl/vid_sdl.c
+- W3-B080: engine/platform/win32/con_win.c
+- W3-B081: game_launch/xash.c
+- W3-B082: loader/com.h
+- W3-B083: loader/config.h
+- W3-B084: loader/debug.h
+- W3-B085: loader/elfdll.c
+- W3-B086: loader/ext.c, loader/ext.h
+- W3-B087: loader/glvars.h
+- W3-B088: loader/ldt_keeper.c, loader/ldt_keeper.h
+- W3-B089: loader/loader.c, loader/loader.h
+- W3-B090: loader/mangle.h
+- W3-B091: loader/mmap_anon.c, loader/mmap_anon.h
+- W3-B092: loader/module.c
+- W3-B093: loader/pe_image.c
+- W3-B094: loader/pe_resource.c
+- W3-B095: loader/registry.c, loader/registry.h
+- W3-B096: loader/resource.c
+- W3-B097: loader/win32.c, loader/win32.h
+- W3-B098: loader/wrapper.h
+- W3-B099: loader/wine/avifmt.h
+- W3-B100: loader/wine/basetsd.h
+- W3-B101: loader/wine/debugtools.h
+- W3-B102: loader/wine/driver.h
+- W3-B103: loader/wine/elfdll.h
+- W3-B104: loader/wine/heap.h
+- W3-B105: loader/wine/ldt.h
+- W3-B106: loader/wine/mmreg.h
+- W3-B107: loader/wine/module.h
+- W3-B108: loader/wine/msacm.h
+- W3-B109: loader/wine/msacmdrv.h
+- W3-B110: loader/wine/ntdef.h
+- W3-B111: loader/wine/objbase.h
+- W3-B112: loader/wine/pe_image.h
+- W3-B113: loader/wine/poppack.h
+- W3-B114: loader/wine/pshpack1.h
+- W3-B115: loader/wine/pshpack2.h
+- W3-B116: loader/wine/pshpack4.h
+- W3-B117: loader/wine/pshpack8.h
+- W3-B118: loader/wine/vfw.h
+- W3-B119: loader/wine/winbase.h
+- W3-B120: loader/wine/windef.h
+- W3-B121: loader/wine/windows.h
+- W3-B122: loader/wine/winerror.h
+- W3-B123: loader/wine/winestring.h
+- W3-B124: loader/wine/winnt.h
+- W3-B125: loader/wine/winreg.h
+- W3-B126: loader/wine/winuser.h
+- W3-B127: mainui/BaseMenu.cpp, mainui/BaseMenu.h
+- W3-B128: mainui/BMPUtils.h
+- W3-B129: mainui/Btns.cpp
+- W3-B130: mainui/BtnsBMPTable.h
+- W3-B131: mainui/CFGScript.cpp, mainui/CFGScript.h
+- W3-B132: mainui/Color.cpp, mainui/Color.h
+- W3-B133: mainui/Coord.h
+- W3-B134: mainui/EngineCallback.cpp
+- W3-B135: mainui/enginecallback_menu.h
+- W3-B136: mainui/EventSystem.cpp, mainui/EventSystem.h
+- W3-B137: mainui/extdll_menu.h
+- W3-B138: mainui/menufont.h
+- W3-B139: mainui/MenuStrings.cpp, mainui/MenuStrings.h
+- W3-B140: mainui/Primitive.h
+- W3-B141: mainui/Scissor.cpp, mainui/Scissor.h
+- W3-B142: mainui/udll_int.cpp
+- W3-B143: mainui/unicode_strtools.cpp, mainui/unicode_strtools.h
+- W3-B144: mainui/Utils.cpp, mainui/Utils.h
+- W3-B145: mainui/WindowSystem.cpp, mainui/WindowSystem.h
+- W3-B146: mainui/controls/Action.cpp, mainui/controls/Action.h
+- W3-B147: mainui/controls/BackgroundBitmap.cpp, mainui/controls/BackgroundBitmap.h
+- W3-B148: mainui/controls/BaseClientWindow.cpp, mainui/controls/BaseClientWindow.h
+- W3-B149: mainui/controls/BaseItem.cpp, mainui/controls/BaseItem.h
+- W3-B150: mainui/controls/BaseWindow.cpp, mainui/controls/BaseWindow.h
+- W3-B151: mainui/controls/Bitmap.cpp, mainui/controls/Bitmap.h
+- W3-B152: mainui/controls/CheckBox.cpp, mainui/controls/CheckBox.h
+- W3-B153: mainui/controls/Editable.cpp, mainui/controls/Editable.h
+- W3-B154: mainui/controls/Field.cpp, mainui/controls/Field.h
+- W3-B155: mainui/controls/Framework.cpp, mainui/controls/Framework.h
+- W3-B156: mainui/controls/ItemsHolder.cpp, mainui/controls/ItemsHolder.h
+- W3-B157: mainui/controls/MessageBox.cpp, mainui/controls/MessageBox.h
+- W3-B158: mainui/controls/PicButton.cpp, mainui/controls/PicButton.h
+- W3-B159: mainui/controls/PlayerModelView.cpp, mainui/controls/PlayerModelView.h
+- W3-B160: mainui/controls/ProgressBar.cpp, mainui/controls/ProgressBar.h
+- W3-B161: mainui/controls/ScrollView.cpp, mainui/controls/ScrollView.h
+- W3-B162: mainui/controls/Slider.cpp, mainui/controls/Slider.h
+- W3-B163: mainui/controls/SpinControl.cpp, mainui/controls/SpinControl.h
+- W3-B164: mainui/controls/Switch.cpp, mainui/controls/Switch.h
+- W3-B165: mainui/controls/Table.cpp, mainui/controls/Table.h
+- W3-B166: mainui/controls/TabView.cpp, mainui/controls/TabView.h
+- W3-B167: mainui/controls/YesNoMessageBox.cpp, mainui/controls/YesNoMessageBox.h
+- W3-B168: mainui/font/BaseFontBackend.cpp, mainui/font/BaseFontBackend.h
+- W3-B169: mainui/font/BitmapFont.cpp, mainui/font/BitmapFont.h
+- W3-B170: mainui/font/FontManager.cpp, mainui/font/FontManager.h
+- W3-B171: mainui/font/FontRenderer.h
+- W3-B172: mainui/font/FreeTypeFont.cpp, mainui/font/FreeTypeFont.h
+- W3-B173: mainui/font/stb_truetype.h
+- W3-B174: mainui/font/StbFont.cpp, mainui/font/StbFont.h
+- W3-B175: mainui/font/WinAPIFont.cpp, mainui/font/WinAPIFont.h
+- W3-B176: mainui/menus/AdvancedControls.cpp
+- W3-B177: mainui/menus/Audio.cpp
+- W3-B178: mainui/menus/Configuration.cpp
+- W3-B179: mainui/menus/ConnectionProgress.cpp, mainui/menus/ConnectionProgress.h
+- W3-B180: mainui/menus/ConnectionWarning.cpp, mainui/menus/ConnectionWarning.h
+- W3-B181: mainui/menus/Controls.cpp
+- W3-B182: mainui/menus/CreateGame.cpp
+- W3-B183: mainui/menus/Credits.cpp
+- W3-B184: mainui/menus/CustomGame.cpp
+- W3-B185: mainui/menus/FileDialog.cpp
+- W3-B186: mainui/menus/GameOptions.cpp
+- W3-B187: mainui/menus/Gamepad.cpp
+- W3-B188: mainui/menus/InputDevices.cpp
+- W3-B189: mainui/menus/LoadGame.cpp
+- W3-B190: mainui/menus/Main.cpp
+- W3-B191: mainui/menus/Multiplayer.cpp
+- W3-B192: mainui/menus/NewGame.cpp
+- W3-B193: mainui/menus/PlayerIntroduceDialog.cpp, mainui/menus/PlayerIntroduceDialog.h
+- W3-B194: mainui/menus/PlayerSetup.cpp
+- W3-B195: mainui/menus/SaveLoad.cpp
+- W3-B196: mainui/menus/ServerBrowser.cpp
+- W3-B197: mainui/menus/Touch.cpp
+- W3-B198: mainui/menus/TouchButtons.cpp
+- W3-B199: mainui/menus/TouchEdit.cpp
+- W3-B200: mainui/menus/TouchOptions.cpp
+- W3-B201: mainui/menus/Video.cpp
+- W3-B202: mainui/menus/VideoModes.cpp
+- W3-B203: mainui/menus/VideoOptions.cpp
+- W3-B204: mainui/menus/Zoo.cpp
+- W3-B205: mainui/menus/dynamic/ScriptMenu.cpp
+- W3-B206: mainui/miniutl/bitstring.cpp, mainui/miniutl/bitstring.h
+- W3-B207: mainui/miniutl/fmtstr.h
+- W3-B208: mainui/miniutl/generichash.h
+- W3-B209: mainui/miniutl/ipv6text.c, mainui/miniutl/ipv6text.h
+- W3-B210: mainui/miniutl/minbase_endian.h
+- W3-B211: mainui/miniutl/miniutl.h
+- W3-B212: mainui/miniutl/strtools.cpp, mainui/miniutl/strtools.h
+- W3-B213: mainui/miniutl/utlbuffer.cpp, mainui/miniutl/utlbuffer.h
+- W3-B214: mainui/miniutl/utlhashmap.h
+- W3-B215: mainui/miniutl/utllinkedlist.h
+- W3-B216: mainui/miniutl/utlmap.h
+- W3-B217: mainui/miniutl/utlmemory.cpp, mainui/miniutl/utlmemory.h
+- W3-B218: mainui/miniutl/utlpriorityqueue.h
+- W3-B219: mainui/miniutl/utlrbtree.h
+- W3-B220: mainui/miniutl/utlstring.cpp, mainui/miniutl/utlstring.h
+- W3-B221: mainui/miniutl/utlvector.h
+- W3-B222: mainui/model/BaseArrayModel.h
+- W3-B223: mainui/model/BaseModel.h
+- W3-B224: mainui/model/StringArrayModel.h
+- W3-B225: ports/msvc6/dbghelp.h
+- W3-B226: ports/msvc6/psapi.h
+- W3-B227: ports/msvc6/stdint.h
+- W3-B228: vgui_support/utlmemory.h
+- W3-B229: vgui_support/utlrbtree.h
+- W3-B230: vgui_support/utlvector.h
+- W3-B231: vgui_support/vgui_clip.cpp
+- W3-B232: vgui_support/vgui_font.cpp
+- W3-B233: vgui_support/vgui_input.cpp
+- W3-B234: vgui_support/vgui_int.cpp
+- W3-B235: vgui_support/vgui_main.h
+- W3-B236: vgui_support/vgui_surf.cpp

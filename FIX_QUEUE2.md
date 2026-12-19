@@ -1,0 +1,97 @@
+# FIX_QUEUE2 (проход 2 прогона)
+Источник: BATCH_TEST_REPORT2.md pass=295 fail=89
+
+## Переписать/начать с нуля, lib нет или tiny (0)
+
+## Чинить компиляцию (54)
+- W1-B042 :: error[E0502]: cannot borrow `data` as immutable because it is also borrowed as mutable
+- W2-B053 :: error[E0506]: cannot assign to `buf[_]` because it is borrowed
+- W2-B056 :: error[E0308]: `match` arms have incompatible types
+- W2-B064 :: error[E0502]: cannot borrow `*self` as immutable because it is also borrowed as mutable
+- W2-B067 :: error[E0308]: mismatched types
+- W2-B068 :: error[E0119]: conflicting implementations of trait `Default` for type `NetChanStub`
+- W2-B074 :: error[E0502]: cannot borrow `*host` as immutable because it is also borrowed as mutable
+- W2-B075 :: error[E0277]: the size for values of type `str` cannot be known at compilation time
+- W3-B006 :: error[E0502]: cannot borrow `*list` as immutable because it is also borrowed as mutable
+- W3-B010 :: error: could not compile `w3_b010` (lib) due to 3 previous errors; 6 warnings emitted
+- W3-B012 :: error[E0308]: mismatched types
+- W3-B014 :: error[E0277]: the trait bound `Vec3: Default` is not satisfied
+- W3-B015 :: error[E0277]: the trait bound `ModType: Default` is not satisfied
+- W3-B017 :: error[E0106]: missing lifetime specifier
+- W3-B018 :: error[E0502]: cannot borrow `s.particles` as mutable because it is also borrowed as immutable
+- W3-B019 :: error: could not compile `w3_b019` (lib test) due to 2 previous errors; 25 warnings emitted
+- W3-B020 :: error[E0061]: this method takes 5 arguments but 6 arguments were supplied
+- W3-B031 :: error[E0502]: cannot borrow `self.streambuffer` as immutable because it is also borrowed as mutable
+- W3-B035 :: error[E0606]: casting `&u8` as `i8` is invalid
+- W3-B042 :: error: could not compile `w3_b042` (lib) due to 4 previous errors
+- W3-B045 :: error: could not compile `w3_b045` (lib) due to 9 previous errors
+- W3-B046 :: error: could not compile `w3_b046` (lib) due to 3 previous errors; 4 warnings emitted
+- W3-B047 :: error[E0382]: use of partially moved value: `pack`
+- W3-B049 :: error[E0308]: mismatched types
+- W3-B050 :: error[E0308]: mismatched types
+- W3-B056 :: error[E0277]: `{integer}` is not an iterator
+- W3-B060 :: error[E0308]: mismatched types
+- W3-B067 :: error[E0277]: cannot subtract-assign `i32` from `isize`
+- W3-B071 :: error[E0053]: method `egl_get_current_surface` has an incompatible type for trait
+- W3-B074 :: error[E0369]: binary operation `==` cannot be applied to type `dma_t`
+- W3-B078 :: error[E0502]: cannot borrow `*stream` as immutable because it is also borrowed as mutable
+- W3-B095 :: error[E0503]: cannot use `count_tmp` because it was mutably borrowed
+- W3-B100 :: error[E0599]: no method named `to_bits` found for type `i32` in the current scope
+- W3-B101 :: error[E0277]: `*const i8` cannot be shared between threads safely
+- W3-B102 :: error[E0277]: the trait bound `[i8; 128]: Default` is not satisfied
+- W3-B128 :: error[E0793]: reference to field of packed struct is unaligned
+- W3-B130 :: error: could not compile `w3_b130` (lib) due to 1 previous error
+- W3-B131 :: error[E0384]: cannot assign twice to immutable variable `c`
+- W3-B142 :: error[E0277]: `unsafe extern "C" fn() -> i32 {dummy_mouse_in_rect}` doesn't implement `Debug`
+- W3-B151 :: error: 9 positional arguments in format string, but there are 8 arguments
+- W3-B155 :: error[E0499]: cannot borrow `mock` as mutable more than once at a time
+- W3-B161 :: error[E0283]: type annotations needed for `ScrollView<_>`
+- W3-B163 :: error: literal out of range for `i32`
+- W3-B168 :: error[E0506]: cannot assign to `data[_]` because it is borrowed
+- W3-B170 :: error: lifetime may not live long enough
+- W3-B179 :: error[E0308]: mismatched types
+- W3-B190 :: error[E0277]: the trait bound `MenuBaseItem: Eq` is not satisfied
+- W3-B193 :: error[E0277]: `(dyn MenuWindow + 'static)` doesn't implement `Debug`
+- W3-B211 :: error: expected item, found `!`
+- W3-B214 :: error[E0599]: the method `element_mut` exists for mutable reference `&mut CUtlHashMap<K, T, L, H>`, but its tr
+- W3-B218 :: error[E0308]: mismatched types
+- W3-B219 :: error[E0207]: the type parameter `L` is not constrained by the impl trait, self type, or predicates
+- W3-B221 :: error[E0599]: no method named `num_allocated` found for mutable reference `&mut CUtlVector<T>` in the current 
+- W3-B230 :: error[E0599]: no method named `clone_from` found for mutable reference `&mut T` in the current scope
+
+## Чинить падающие тесты (35)
+- W0-B004: passed=15 failed=1 :: error: test failed, to rerun pass `--lib`
+- W2-B017: passed=43 failed=7 :: error: test failed, to rerun pass `--test frame`
+- W2-B027: passed=13 failed=1 :: error: test failed, to rerun pass `--test smoke`
+- W2-B046: passed=30 failed=2 :: error: test failed, to rerun pass `--lib`
+- W2-B050: passed=18 failed=4 :: error: test failed, to rerun pass `--lib`
+- W2-B051: passed=11 failed=2 :: error: test failed, to rerun pass `--lib`
+- W2-B055: passed=18 failed=1 :: error: test failed, to rerun pass `--lib`
+- W2-B059: passed=37 failed=1 :: error: test failed, to rerun pass `--lib`
+- W2-B070: passed=16 failed=1 :: error: test failed, to rerun pass `--lib`
+- W2-B072: passed=18 failed=1 :: error: test failed, to rerun pass `--lib`
+- W2-B073: passed=21 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B001: passed=16 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B003: passed=16 failed=3 :: error: test failed, to rerun pass `--lib`
+- W3-B029: passed=21 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B036: passed=6 failed=5 :: error: test failed, to rerun pass `--lib`
+- W3-B037: passed=22 failed=4 :: error: test failed, to rerun pass `--lib`
+- W3-B040: passed=19 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B043: passed=14 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B044: passed=17 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B065: passed=16 failed=5 :: error: test failed, to rerun pass `--lib`
+- W3-B112: passed=5 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B137: passed=2 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B141: passed=8 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B145: passed=19 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B152: passed=20 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B156: passed=20 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B162: passed=17 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B165: passed=16 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B167: passed=19 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B172: passed=16 failed=2 :: error: test failed, to rerun pass `--lib`
+- W3-B194: passed=15 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B198: passed=20 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B204: passed=9 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B215: passed=23 failed=1 :: error: test failed, to rerun pass `--lib`
+- W3-B220: passed=28 failed=2 :: error: test failed, to rerun pass `--lib`

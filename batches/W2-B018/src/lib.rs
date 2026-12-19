@@ -1,0 +1,1820 @@
+//! Порт `xash3d/engine/client/cl_game.c` (4128 строк) — client-DLL взаимодействие.
+//!
+//! Что это за файл в оригинале: НЕ игровой `CL_CreateMove` (его реализация
+//! живёт в client.dll мода; здесь только строка `"CL_CreateMove"` в таблице
+//! `cdll_exports`), а движковая сторона: таблицы экспортов client.dll
+//! (`cdll_exports`/`cdll_new_exports`), `gEngfuncs`/`gTriApi`/`gEfxApi`/
+//! `gEventApi`/`gDemoApi`/`gNetApi`/`gVoiceApi`, HUD-отрисовка (centerprint,
+//! screenfade, crosshair, loading), shake, sprite-хосты для HUD,
+//! `CL_LoadProgs`/`CL_UnloadProgs` (загрузка DLL, резолв экспортов).
+//!
+//! Подход порта (best effort, честно):
+//! - Чистая логика (математика adjust/scissor/fade/shake, парсеры
+//!   TextMessage/HudSprite/CD-треков, слотирование спрайтов и usermsg,
+//!   таблицы экспортов, резолв критичных экспортов, Tri*-преобразования) —
+//!   РЕАЛЬНАЯ, покрыта тестами.
+//! - Всё, что требует живого движка/GL/звука/FS/сети/DLL, идёт через трейты
+//!   [`EngineHost`] (+ `RenderHost`/`SoundHost` ниже объединены в нём),
+//!   `pmove`-трейс и `CL_CreateMove` мода — тоже через хост. Методы трейта
+//!   по умолчанию — нейтральные (no-op / нули / `None` / `false`, а где
+//!   логика чистая и полная — настоящая): дефолт не притворяется сделанным
+//!   за живой движок, нужное переопределяет интегратор.
+//! - Типы из других заголовков движка помечены `dedup` (интегратор мёржит с
+//!   главными в крейтах `const.h`/`cdll_int.h`/`client.h`/`triangleapi.h`).
+//! - Баги оригинала сохранены там, где они наблюдаемы, и отмечены
+//!   `// BUG(original):` (см. `CL_ClearUserMessage`, `CL_ClearEdicts`,
+//!   резолв экспортов через `F` в `CL_LoadProgs`, `pfnGetTrackerIDForPlayer`
+//!   без проверки границ — в Rust возвращаем 0 вместо UB).
+
+#![allow(non_camel_case_types, non_snake_case, dead_code, clippy::too_many_arguments)]
+
+use std::collections::HashSet;
+
+// ============================== константы ==============================
+// Источник: сам cl_game.c (#define в начале файла)
+
+/// `MAX_LINELENGTH` (cl_game.c:35)
+pub const MAX_LINELENGTH: usize = 80;
+/// `MAX_TEXTCHANNELS` (cl_game.c:36) — степень двойки обязательна.
+pub const MAX_TEXTCHANNELS: usize = 8;
+/// Формат имени канала: `TEXT_MSGNAME` (cl_game.c:37).
+pub const TEXT_MSGNAME: &str = "TextMessage%i";
+
+// Источник: client.h
+/// `MAX_CDTRACKS` (client.h:39)
+pub const MAX_CDTRACKS: usize = 32;
+/// `MAX_IMAGES` (client.h:40) — слоты HUD-спрайтов, слот 0 не используется.
+pub const MAX_IMAGES: usize = 256;
+/// `MAX_REQUESTS` (client.h:42) — слоты net_requests.
+pub const MAX_REQUESTS: usize = 32;
+
+// Источник: protocol.h
+pub const MAX_CLIENTS: usize = 32; // (1<<5)
+pub const MAX_EVENTS: usize = 1024; // (1<<10)
+pub const MAX_MODELS: usize = 2048; // (1<<11)
+pub const MAX_SOUNDS: usize = 2048; // (1<<11)
+pub const MAX_USER_MESSAGES: usize = 191;
+pub const SVC_LASTMSG: i32 = 64; // svc_lastmsg — user messages начинаются тут
+pub const PROTOCOL_VERSION: i32 = 48;
+
+// Источник: netchan.h
+pub const MULTIPLAYER_BACKUP: i32 = 128;
+pub const SINGLEPLAYER_BACKUP: i32 = 16;
+
+// Источник: common.h / world.h / const.h
+pub const MAX_STATIC_ENTITIES: usize = 512;
+pub const MAX_TEXTURES: i32 = 4096;
+pub const MAX_EVENT_QUEUE: usize = 64;
+
+// Источник: const.h (contents)
+pub const CONTENTS_EMPTY: i32 = -1;
+pub const CONTENTS_WATER: i32 = -3;
+pub const CONTENTS_CURRENT_0: i32 = -9;
+pub const CONTENTS_CURRENT_90: i32 = -10;
+pub const CONTENTS_CURRENT_180: i32 = -11;
+pub const CONTENTS_CURRENT_270: i32 = -12;
+pub const CONTENTS_CURRENT_UP: i32 = -13;
+pub const CONTENTS_CURRENT_DOWN: i32 = -14;
+
+// Источник: const.h (flags / movetype / solid / dead)
+pub const FL_FROZEN: u32 = 1 << 12;
+pub const MOVETYPE_PUSH: i32 = 7;
+pub const MOVETYPE_NOCLIP: i32 = 8;
+pub const SOLID_BSP: i32 = 4;
+pub const DEAD_NO: i32 = 0;
+
+// Источник: const.h (rendermode)
+pub const kRenderNormal: i32 = 0;
+pub const kRenderTransColor: i32 = 1;
+pub const kRenderTransTexture: i32 = 2;
+pub const kRenderGlow: i32 = 3;
+pub const kRenderTransAlpha: i32 = 4;
+pub const kRenderTransAdd: i32 = 5;
+pub const kRenderWorldGlow: i32 = 6;
+
+// Источник: shake.h (FFADE_*)
+pub const FFADE_IN: i32 = 0x0000;
+pub const FFADE_OUT: i32 = 0x0001;
+pub const FFADE_MODULATE: i32 = 0x0002;
+pub const FFADE_STAYOUT: i32 = 0x0004;
+pub const FFADE_LONGFADE: i32 = 0x0008;
+
+// Источник: triangleapi.h (dedup)
+pub const TRI_API_VERSION: i32 = 1;
+pub const TRI_FRONT: i32 = 0; // TRICULLSTYLE::TRI_FRONT
+pub const TRI_NONE_CULL: i32 = 1; // TRICULLSTYLE::TRI_NONE
+pub const TRI_TRIANGLES: i32 = 0;
+pub const TRI_TRIANGLE_FAN: i32 = 1;
+pub const TRI_QUADS: i32 = 2;
+pub const TRI_POLYGON: i32 = 3;
+pub const TRI_LINES: i32 = 4;
+pub const TRI_TRIANGLE_STRIP: i32 = 5;
+pub const TRI_QUAD_STRIP: i32 = 6;
+pub const TRI_POINTS: i32 = 7;
+
+// Источник: cdll_int.h (dedup)
+pub const CLDLL_INTERFACE_VERSION: i32 = 7;
+pub const SCRINFO_SCREENFLASH: i32 = 1;
+pub const SCRINFO_STRETCHED: i32 = 2;
+pub const EVENT_API_VERSION: i32 = 1;
+
+// Источник: render_api.h (tex flags) (dedup)
+pub const TF_NEAREST: i32 = 1 << 0;
+pub const TF_NOPICMIP: i32 = 1 << 4;
+
+// Источник: sprite.h (dedup)
+pub const SPR_NORMAL: i32 = 0;
+pub const SPR_ADDITIVE: i32 = 1;
+pub const SPR_INDEXALPHA: i32 = 2;
+pub const SPR_ALPHTEST: i32 = 3;
+
+// Источник: pm_defs.h (dedup)
+pub const PM_TRACELINE_PHYSENTSONLY: i32 = 0;
+pub const PM_TRACELINE_ANYVISIBLE: i32 = 1;
+
+// Источник: const.h (каналы/аттенюация/питч) (dedup)
+pub const CHAN_AUTO: i32 = 0;
+pub const CHAN_WEAPON: i32 = 1;
+pub const CHAN_VOICE: i32 = 2;
+pub const CHAN_ITEM: i32 = 3;
+pub const CHAN_NETWORKVOICE_END: i32 = 500;
+pub const ATTN_NORM: f32 = 0.8;
+pub const PITCH_NORM: i32 = 100;
+pub const SND_STOP_LOOPING: i32 = 1 << 10; // sound.h
+
+// Источник: crtlib.h — CVAR_USERINFO = BIT(1) (dedup)
+pub const CVAR_USERINFO: i32 = 1 << 1;
+
+// Источник: mathlib.h
+pub const ROLL: usize = 2;
+
+// Источник: net_api.h (dedup)
+pub const NETAPI_REQUEST_SERVERLIST: i32 = 0;
+
+// Источник: client.h, enum scrstate_t (dedup)
+pub const CL_LOADING: i32 = 1;
+pub const CL_ACTIVE: i32 = 2;
+pub const CL_PAUSED: i32 = 3;
+pub const CL_CHANGELEVEL: i32 = 4;
+// Источник: client.h, enum cstate_t (значения ca_*) (dedup): порядок
+// ca_uninitialized, ca_disconnected, ca_connected, ca_active... — в файле
+// используются только сравнения `>= ca_connected` и `== ca_active`.
+pub const CA_CONNECTED: i32 = 2;
+pub const CA_ACTIVE: i32 = 3;
+
+// GL-константы, используемые TriApi и HUD-кодом (стандартные значения GL).
+pub const GL_POINTS: i32 = 0x0000;
+pub const GL_LINES: i32 = 0x0001;
+pub const GL_TRIANGLES: i32 = 0x0004;
+pub const GL_TRIANGLE_STRIP: i32 = 0x0005;
+pub const GL_TRIANGLE_FAN: i32 = 0x0006;
+pub const GL_QUADS: i32 = 0x0007;
+pub const GL_QUAD_STRIP: i32 = 0x0008;
+pub const GL_POLYGON: i32 = 0x0009;
+pub const GL_BLEND: i32 = 0x0BE2;
+pub const GL_ALPHA_TEST: i32 = 0x0BC0;
+pub const GL_TEXTURE_ENV: i32 = 0x2300;
+pub const GL_TEXTURE_ENV_MODE: i32 = 0x2200;
+pub const GL_MODULATE: i32 = 0x2100;
+pub const GL_SRC_ALPHA: i32 = 0x0302;
+pub const GL_ONE_MINUS_SRC_ALPHA: i32 = 0x0303;
+pub const GL_ONE: i32 = 1;
+pub const GL_FRONT: i32 = 0x0404;
+pub const GL_NONE_GL: i32 = 0;
+pub const GL_FOG: i32 = 0x0B60;
+pub const GL_FOG_MODE: i32 = 0x0B65;
+pub const GL_FOG_START: i32 = 0x0B63;
+pub const GL_FOG_END: i32 = 0x0B64;
+pub const GL_FOG_COLOR: i32 = 0x0B66;
+pub const GL_LINEAR: i32 = 0x2601;
+pub const GL_HINT: i32 = 0x0C52;
+pub const GL_FOG_HINT: i32 = 0x0C56;
+pub const GL_NICEST: i32 = 0x1102;
+pub const GL_GREATER: i32 = 0x0204;
+pub const XASH_TEXTURE0: i32 = 0;
+
+// ============================== типы (dedup) ==============================
+
+/// dedup: `vec3_t` = `float[3]` (mathlib.h).
+pub type vec3_t = [f32; 3];
+/// dedup: `rgba_t` = `byte[4]`.
+pub type rgba_t = [u8; 4];
+/// dedup: `HSPRITE` (cdll_int.h) — индекс в `sprites[]`, 0 = не загружен.
+pub type HSPRITE = i32;
+/// dedup: `word` (pm_defs / com_model).
+pub type word = u16;
+
+/// dedup: `wrect_t` (wrect.h).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct wrect_t {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// dedup: `SCREENINFO` (cdll_int.h) — размер `iSize` важен для совместимости,
+/// `charWidths[256]` приводим к `[i16;256]`.
+#[derive(Debug, Clone)]
+#[repr(C)]
+pub struct SCREENINFO {
+    pub iSize: i32,
+    pub iWidth: i32,
+    pub iHeight: i32,
+    pub iFlags: i32,
+    pub iCharHeight: i32,
+    pub charWidths: [i16; 256],
+}
+impl Default for SCREENINFO {
+    fn default() -> Self {
+        SCREENINFO { iSize: 0, iWidth: 0, iHeight: 0, iFlags: 0, iCharHeight: 0, charWidths: [0; 256] }
+    }
+}
+
+/// dedup: `screenfade_t` (screenfade.h).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct screenfade_t {
+    pub fadeSpeed: f32,
+    pub fadeEnd: f32,
+    pub fadeTotalEnd: f32,
+    pub fadeReset: f32,
+    pub fader: u8,
+    pub fadeg: u8,
+    pub fadeb: u8,
+    pub fadealpha: u8,
+    pub fadeFlags: i32,
+}
+
+/// dedup: `client_sprite_t` (cdll_int.h) — одна запись hud.txt.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[repr(C)]
+pub struct client_sprite_t {
+    pub szName: String,
+    pub szSprite: String,
+    pub hspr: i32,
+    pub iRes: i32,
+    pub rc: wrect_t,
+}
+
+/// dedup: `client_textmessage_t` (cdll_int.h). В C `pName`/`pMessage` —
+/// указатели (во встроенных каналах pMessage указывает в статический
+/// `cl_textbuffer[ch][512]`); здесь — настоящие строки.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[repr(C)]
+pub struct client_textmessage_t {
+    pub effect: i32,
+    pub r1: u8, pub g1: u8, pub b1: u8, pub a1: u8,
+    pub r2: u8, pub g2: u8, pub b2: u8, pub a2: u8,
+    pub x: f32, pub y: f32,
+    pub fadein: f32, pub fadeout: f32, pub holdtime: f32, pub fxtime: f32,
+    pub pName: String,
+    pub pMessage: String,
+}
+
+/// dedup: `hud_player_info_t` (cdll_int.h) — поле `m_nSteamID` в C добавлено
+/// в конце и в `pfnGetPlayerInfo` не заполняется (memset в 0 на плохом пути
+/// зануляет и его).
+#[derive(Debug, Clone, Default, PartialEq)]
+#[repr(C)]
+pub struct hud_player_info_t {
+    pub name: String,
+    pub ping: i16,
+    pub thisplayer: u8,
+    pub spectator: u8,
+    pub packetloss: u8,
+    pub model: String,
+    pub topcolor: i16,
+    pub bottomcolor: i16,
+    pub m_nSteamID: u64,
+}
+
+/// dedup: обрезанный `player_info_t` (com_model.h) — только поля,
+/// читаемые cl_game.c.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayerInfo {
+    pub userid: i32,
+    pub userinfo: String,
+    pub name: String,
+    pub spectator: i32,
+    pub ping: i32,
+    pub packet_loss: i32,
+    pub model: String,
+    pub topcolor: i32,
+    pub bottomcolor: i32,
+}
+
+/// dedup: обрезанный `cl_entity_t` — только поля, читаемые/пишущие cl_game.c.
+/// `index == 0` — world/temp-энтити (важно для `CL_AddEntity`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClEntity {
+    pub index: i32,
+    pub spectator: bool,
+    pub movetype: i32,
+    pub effects: i32,
+    pub modelindex: i32,
+    pub solid: i32,
+    pub rendermode: i32,
+}
+
+/// dedup: `center_print_t` (client.h) — `message[2048]` как String с обрезкой.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CenterPrint {
+    pub time: f32,
+    pub y: i32,
+    pub lines: i32,
+    pub message: String,
+    pub totalWidth: i32,
+    pub totalHeight: i32,
+}
+
+/// dedup: `screen_shake_t` (client.h).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScreenShakeState {
+    pub time: f32,
+    pub duration: f32,
+    pub amplitude: f32,
+    pub frequency: f32,
+    pub next_shake: f32,
+    pub offset: vec3_t,
+    pub angle: f32,
+    pub applied_offset: vec3_t,
+    pub applied_angle: f32,
+}
+
+/// dedup: `cl_user_message_t` (client.h) без `func` (в Rust — `has_hook`,
+/// номер хука ведёт хост/DLL-интегратор).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClUserMessage {
+    pub name: String,
+    pub number: i32,
+    pub size: i32,
+    pub has_hook: bool,
+}
+
+/// dedup: `net_request_t`/ `net_response_t` (client.h + net_api.h) — обрезанно:
+/// адрес — `NetAdr`, callback заменён флагом `has_func`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetRequest {
+    pub context: i32,
+    pub req_type: i32,
+    pub remote: NetAdr,
+    pub flags: i32,
+    pub timesend: f64,
+    pub timeout: f64,
+    pub has_func: bool,
+}
+
+/// dedup: `netadr_t` (netchan.h) — минимальный.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetAdr {
+    pub kind: u8, // 0 = NA_NOT_SET
+    pub addr: [u8; 4],
+    pub port: u16,
+}
+
+/// dedup: `usercmd_t` (cdll_int.h / const.h) — только для сигнатуры
+/// `CL_CreateMove` из таблицы экспортов (реализация — в client.dll мода).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct usercmd_t {
+    pub msec: i32,
+    pub viewangles: vec3_t,
+    pub forwardmove: f32,
+    pub sidemove: f32,
+    pub upmove: f32,
+    pub lightlevel: u8,
+    pub buttons: i32,
+    pub impulse: u8,
+    pub weaponselect: i32,
+    pub impact_index: i32,
+}
+
+/// dedup: `pmtrace_t` (pm_defs.h) — обрезанно.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PmTrace {
+    pub ent: i32,
+    pub fraction: f32,
+    pub endpos: vec3_t,
+    pub plane_normal: vec3_t,
+    pub startsolid: bool,
+    pub allsolid: bool,
+    pub inopen: bool,
+    pub inwater: bool,
+}
+
+/// dedup: `physent_t` (pm_defs.h) — только `info` (номер сущности) и `solid`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PhysEnt {
+    pub info: i32,
+    pub solid: i32,
+}
+
+/// dedup: `event_info_t` (world.h) — обрезанно.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EventInfo {
+    pub index: i32, // word event index; -1 = пусто (CL_ResetEvent)
+    pub entity_index: i32,
+}
+
+// ============================== pure helpers ==============================
+
+/// `bound(low, num, high)` из mathlib.h: `boundmin(boundmax(num,high),low)`.
+pub fn bound<T: PartialOrd + Copy>(low: T, num: T, high: T) -> T {
+    let v = if num < high { num } else { high };
+    if v >= low { v } else { low }
+}
+
+/// `Q_atoi` — strtol-подобный: пробелы, знак, цифры; нет цифр = 0.
+pub fn q_atoi(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') { neg = b[i] == b'-'; i += 1; }
+    let mut v: i64 = 0;
+    let mut any = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        v = v * 10 + (b[i] - b'0') as i64;
+        any = true;
+        i += 1;
+    }
+    if !any { return 0; }
+    let v = if neg { -v } else { v };
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// `Q_strncpy(dst, src, size)`: обрезка до size-1 (последний байт — NUL в C).
+pub fn trunc_str(s: &str, size: usize) -> String {
+    if size == 0 { return String::new(); }
+    s.chars().take(size - 1).collect()
+}
+
+/// `COM_FixSlashes` (common.c): заменяет `\` на `/` в строке.
+pub fn com_fix_slashes(s: &str) -> String {
+    s.chars().map(|c| if c == '\\' { '/' } else { c }).collect()
+}
+
+/// `Info_ValueForKey` (infostring.c, порт 1:1 по логике): ищет пару
+/// `\key\value` в строке, возвращает `""` если не найдено. Пустой ключ в C
+/// совпал бы с первым пустым pkey — тут так же (первый сегмент).
+pub fn info_value_for_key<'a>(s: &'a str, key: &str) -> &'a str {
+    let mut rest = s;
+    if let Some(r) = rest.strip_prefix('\\') { rest = r; }
+    loop {
+        // pkey: до '\' или '\n' или конца
+        let (pkey, after) = split_info_seg(rest);
+        let (value, after2) = split_info_seg(after);
+        if pkey == key { return value; }
+        if after2.is_empty() { return ""; }
+        rest = after2;
+    }
+}
+fn split_info_seg(s: &str) -> (&str, &str) {
+    // ключевой сегмент до '\' или '\n'; остаток — после разделителя.
+    // Если строка кончилась — остаток "" (в C считывается как \0 и цикл завершается).
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b'\\' && bytes[i] != b'\n' { i += 1; }
+    let seg = &s[..i];
+    let after = if i < bytes.len() { &s[i + 1..] } else { "" };
+    (seg, after)
+}
+
+/// `Info_RemoveKey` (infostring.c) — ядро: удаляет первую пару `\key\value`.
+/// Возвращает false, если ключа нет или ключ содержит `\`. Ограничение
+/// порта: в C значение читается до `\` (без учёта `\n` в середине) — тут то же.
+pub fn info_remove_key(s: &mut String, key: &str) -> bool {
+    if key.contains('\\') { return false; }
+    let orig = s.clone();
+    let bytes = orig.as_bytes();
+    let mut pos = 0usize;
+    if pos < bytes.len() && bytes[pos] == b'\\' { pos += 1; }
+    let start_of_pair = pos.saturating_sub(1); // позиция возможного '\' или 0
+    let mut cur = pos;
+    loop {
+        // pkey
+        let mut i = cur;
+        while i < bytes.len() && bytes[i] != b'\\' { i += 1; }
+        if i >= bytes.len() { return false; }
+        let pkey = &orig[cur..i];
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] != b'\\' { j += 1; }
+        let matched = pkey == key;
+        if matched {
+            // C: strcpy(start, s) где start — начало пары (с '\' если был), s — после значения
+            let remove_from = if start_of_pair < cur { start_of_pair } else { cur };
+            let tail = if j < bytes.len() { &orig[j..] } else { "" };
+            // Если пара была не первой, перед ней остаётся разделитель '\' —
+            // C копирует с позиции start, где start указывает после предыдущего
+            // разделителя только для первой пары; сохраняем поведение простым
+            // срезом: всё до remove_from (без завершающего '\' пары) + tail.
+            let head = &orig[..remove_from];
+            *s = format!("{}{}", head, tail);
+            return true;
+        }
+        if j >= bytes.len() { return false; }
+        cur = j + 1;
+        let _ = start_of_pair;
+    }
+}
+
+/// `Info_SetValueForStarKey` (infostring.c) — УПРОЩЁННАЯ версия ядра:
+/// те же проверки (`\`, `;` в ключе, `"`), пустое значение = очистить ключ,
+/// иначе `\key\value` в конец, если влезает в `maxsize`. Эвристика
+/// вытеснения больших ключей (`Info_KeyImportance`) НЕ портирована (другой
+/// файл) — при переполнении возвращаем false. Пометить при интеграции.
+pub fn info_set_value_for_star_key(s: &mut String, key: &str, value: &str, maxsize: usize) -> bool {
+    if key.contains('\\') || value.contains('\\') || key.contains(';') || key.contains('"') || value.contains('"') {
+        return false;
+    }
+    if key.len() > 31 || value.len() > 63 { return false; } // MAX_INFO_KEY-1 / MAX_INFO_VALUE-1 (dedup, infostring.h)
+    let _ = info_remove_key(s, key);
+    if value.is_empty() { return true; }
+    let add = format!("\\{}\\{}", key, value);
+    if add.len() + s.len() > maxsize { return false; }
+    s.push_str(&add);
+    true
+}
+
+/// `VectorIsNull` (mathlib.h).
+pub fn vector_is_null(v: vec3_t) -> bool { v == [0.0, 0.0, 0.0] }
+/// `VectorAdd`.
+pub fn vector_add(a: vec3_t, b: vec3_t) -> vec3_t { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+/// `VectorScale` / `VectorMA` (утилиты для shake/crosshair).
+pub fn vector_scale(a: vec3_t, s: f32) -> vec3_t { [a[0] * s, a[1] * s, a[2] * s] }
+pub fn vector_ma(a: vec3_t, s: f32, b: vec3_t) -> vec3_t { [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s] }
+
+// ============================== хост-трейты ==============================
+
+/// Что движок обязан дать client-слое, которого нет в этом файле:
+/// GL, звук, FS, модельный загрузчик, консоль, pmove-трейсы, сеть,
+/// загрузчик DLL, сама client.dll мода. Методы по умолчанию нейтральны:
+/// void-хуки — no-op, возвратные — нули/`None`/`false` (NULL-путь C),
+/// а чистые вычисления (AngleVectors-forward, utf-ASCII, net-adr
+/// compare/format/parse, no-hit pmove-трейс, граница random_float)
+/// повторяют C-логику. Живой движок переопределяет нужное по-настоящему.
+pub trait EngineHost {
+    // --- render / GL ---
+    fn draw_stretch_pic(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _s1: f32, _t1: f32, _s2: f32, _t2: f32, _tex: i32) { }
+    fn set_render_mode(&mut self, _mode: i32) { }
+    fn color4ub(&mut self, _r: u8, _g: u8, _b: u8, _a: u8) { }
+    fn gl_enable(&mut self, _cap: i32) { }
+    fn gl_disable(&mut self, _cap: i32) { }
+    fn gl_blend_func(&mut self, _s: i32, _d: i32) { }
+    fn gl_tex_envi_modulate(&mut self) { }
+    fn gl_begin(&mut self, _mode: i32) { }
+    fn gl_end(&mut self) { }
+    fn gl_tex_coord2f(&mut self, _u: f32, _v: f32) { }
+    fn gl_vertex3f(&mut self, _x: f32, _y: f32, _z: f32) { }
+    fn gl_vertex3fv(&mut self, _v: vec3_t) { }
+    fn gl_alpha_func_greater_0(&mut self) { }
+    fn gl_cull(&mut self, _mode: i32) { }
+    fn gl_bind_texture(&mut self, _unit: i32, _tex: i32) { }
+    fn gl_get_floatv(&mut self, _pname: i32, _out: &mut [f32; 16]) { }
+    fn gl_fogi(&mut self, _pname: i32, _v: i32) { }
+    fn gl_fogf(&mut self, _pname: i32, _v: f32) { }
+    fn gl_fogfv_color(&mut self, _c: [f32; 3]) { }
+    fn gl_hint(&mut self, _t: i32, _h: i32) { }
+    /// `R_GetSpriteParms(&w,&h,&numFrames,frame,model)` из gl_sprite.c.
+    fn get_sprite_parms(&mut self, _hsprite: HSPRITE, _frame: i32) -> (i32, i32, i32) { (0, 0, 0) }
+    fn get_sprite_texture(&mut self, _hsprite: HSPRITE, _frame: i32) -> i32 { 0 }
+    /// texFormat спрайта: SPR_ALPHTEST?
+    fn get_sprite_tex_format(&mut self, _hsprite: HSPRITE) -> i32 { 0 }
+    fn get_texture_parms(&mut self, _tex: i32) -> (i32, i32) { (0, 0) }
+    fn world_to_screen(&mut self, _w: vec3_t) -> (vec3_t, i32) { ([0.0, 0.0, 0.0], 0) }
+    fn angle_vectors_forward(&mut self, _a: vec3_t) -> vec3_t { let (sp, cp) = _a[0].to_radians().sin_cos(); let (sy, cy) = _a[1].to_radians().sin_cos(); [cp * cy, cp * sy, -sp] }
+    fn light_for_point(&mut self, _pos: vec3_t) -> [u8; 3] { [0, 0, 0] }
+    fn box_in_pvs(&mut self, _mins: vec3_t, _maxs: vec3_t) -> i32 { 0 }
+    fn con_draw_character_len(&mut self, _c: u8) -> (i32, i32) { (0, 0) }
+    fn con_draw_character(&mut self, _x: i32, _y: i32, _c: u8, _col: rgba_t) -> i32 { 0 }
+    fn con_draw_string(&mut self, _x: i32, _y: i32, _s: &str, _col: rgba_t) -> i32 { 0 }
+    fn con_set_font(&mut self, _size: i32) { }
+    fn con_restore_font(&mut self) { }
+    fn pic_set(&mut self, _tex: i32, _r: i32, _g: i32, _b: i32, _a: i32) { }
+    fn pic_draw_additive(&mut self, _x: i32, _y: i32, _w: i32, _h: i32, _rc: &wrect_t) { }
+    fn utf_process_char(&mut self, _n: i32) -> i32 { if _n <= 0x7F { _n } else { 0 } }
+
+    // --- sound ---
+    fn register_sound(&mut self, _name: &str) -> i32 { 0 }
+    fn start_sound(&mut self, _org: Option<vec3_t>, _ent: i32, _chan: i32, _hsnd: i32, _vol: f32, _attn: f32, _pitch: i32, _flags: i32) { }
+    fn stop_sound(&mut self, _ent: i32, _chan: i32, _name: Option<&str>) { }
+    fn get_sfx_name(&mut self, _handle: i32) -> Option<String> { None }
+    fn stop_background_track(&mut self) { }
+    fn start_background_track(&mut self, _file: &str, _loop_file: Option<&str>, _offset: i32) { }
+
+    // --- FS / models ---
+    fn fs_file_exists(&mut self, _name: &str) -> bool { false }
+    fn fs_load_file(&mut self, _name: &str) -> Option<Vec<u8>> { None }
+    fn fs_write_file(&mut self, _name: &str, _content: &str) -> bool { false }
+    /// `Mod_LoadMapSprite`/`Mod_LoadSpriteModel` результат loaded.
+    fn mod_load_hud_sprite(&mut self, _name: &str, _buf: &[u8], _map_sprite: bool, _tex_flags: i32) -> bool { false }
+    fn mod_unload_sprite(&mut self, _hsprite: HSPRITE) { }
+    fn mod_handle(&mut self, _index: i32) -> Option<i32> { None }
+    /// `CL_TextMessageParse` (cl_main/textmessage, другой файл).
+    fn text_message_parse(&mut self, _data: &[u8]) -> Vec<client_textmessage_t> { Vec::new() }
+
+    // --- console / cmd / cvar / host ---
+    fn cbuf_add_text(&mut self, _s: &str) { }
+    fn msg_print(&mut self, _s: &str) { }
+    fn con_nprintf_0(&mut self, _s: &str) { }
+    fn msg_dev(&mut self, _level: i32, _s: &str) { }
+    fn cvar_find_flags(&mut self, _key: &str) -> Option<i32> { None }
+    fn cvar_direct_set(&mut self, _key: &str, _v: &str) { }
+    fn cvar_register(&mut self, _name: &str, _def: &str, _flags: i32) { }
+    fn cvar_full_set(&mut self, _name: &str, _v: &str, _flags: i32) { }
+    fn cvar_userinfo(&mut self) -> String { String::new() }
+    fn key_get_key(&mut self, _binding: &str) -> i32 { 0 }
+    fn key_keynum_to_string(&mut self, _k: i32) -> String { String::new() }
+    fn get_mouse_state(&mut self) -> (i32, i32) { (0, 0) }
+    fn warp_mouse(&mut self, _x: i32, _y: i32) { }
+    fn activate_mouse(&mut self, _capture: bool) { }
+    fn deactivate_mouse(&mut self) { }
+    /// SDL-оффсет позиции окна (не-SDL = 0); плоский вариант вместо #ifdef.
+    fn window_position_offset(&mut self) -> (i32, i32) { (0, 0) }
+    /// Win32 m_ignore-ветка: курсор как «центр окна».
+    fn cursor_pos_if_mignore(&mut self, _m_ignore: bool) -> Option<(i32, i32)> { None }
+    /// `Sys_GetParmFromCmdLine`: None=нет параметра, Some("")=параметр последний.
+    fn cmdline_parm(&mut self, _parm: &str) -> Option<String> { None }
+    fn random_float(&mut self, _min: f32, _max: f32) -> f32 { _min.min(_max) }
+
+    // --- pmove / predict / events (другие файлы движка) ---
+    fn true_point_contents(&mut self, _p: vec3_t) -> i32 { CONTENTS_EMPTY }
+    fn pm_player_trace_ext(&mut self, _start: vec3_t, _end: vec3_t, _flags: i32, _list: TraceList, _ignore_pe: i32, _usehull: i32, _ignore_fn: bool) -> PmTrace { PmTrace { ent: -1, fraction: 1.0, endpos: _end, plane_normal: [0.0, 0.0, 0.0], startsolid: false, allsolid: false, inopen: false, inwater: false } }
+    fn pm_trace_texture(&mut self, _ground: i32, _vs: vec3_t, _ve: vec3_t) -> Option<String> { None }
+    fn pm_trace_surface(&mut self, _ground: i32, _vs: vec3_t, _ve: vec3_t) -> Option<i32> { None }
+    fn event_index(&mut self, _name: &str) -> i32 { 0 }
+    fn register_event(&mut self, _slot: usize, _name: &str) { }
+    fn reset_event(&mut self, _queue_pos: usize) { }
+    fn add_visible_entity(&mut self, _ent: usize, _entity_type: i32) -> bool { false }
+    fn remove_efrags(&mut self, _ent: usize) { }
+    fn kill_dead_beams(&mut self, _ent: usize) { }
+    fn clear_all_remaps(&mut self) { }
+    fn init_particles(&mut self) { }
+    fn init_view_beams(&mut self) { }
+    fn init_temp_ents(&mut self) { }
+    fn free_temp_ents(&mut self) { }
+    fn free_view_beams(&mut self) { }
+    fn free_particles(&mut self) { }
+    fn init_client_move(&mut self) { }
+    fn init_studio_api(&mut self) { }
+    fn mod_clear_user_data(&mut self) { }
+    fn sequence_init(&mut self) { }
+    fn mobile_init(&mut self) { }
+    fn vgui_startup(&mut self, _w: i32, _h: i32) { }
+    fn vgui_shutdown(&mut self) { }
+    fn r_init_render_api(&mut self) -> bool { false }
+    fn write_demo_user_message(&mut self, _buf: &[u8]) { }
+
+    // --- сеть (netchan, другой файл) ---
+    fn net_config(&mut self, _allow_remote: bool, _loopback: bool) { }
+    fn net_is_local_address(&mut self, _a: &NetAdr) -> bool { false }
+    fn net_out_of_band_print(&mut self, _a: &NetAdr, _msg: &str) { }
+    fn net_adr_to_string(&mut self, _a: &NetAdr) -> String { if _a.kind == 1 { "loopback".to_string() } else if _a.kind == 3 { format!("{}.{}.{}.{}:{}", _a.addr[0], _a.addr[1], _a.addr[2], _a.addr[3], _a.port) } else { String::new() } }
+    fn net_compare_adr(&mut self, _a: &NetAdr, _b: &NetAdr) -> i32 { if _a.kind != _b.kind { 0 } else if _a.kind == 1 { 1 } else if _a.kind == 3 && _a.addr == _b.addr && _a.port == _b.port { 1 } else { 0 } }
+    fn net_string_to_adr(&mut self, _s: &str, _out: &mut NetAdr) -> bool { *_out = NetAdr::default(); if _s.eq_ignore_ascii_case("localhost") || _s.eq_ignore_ascii_case("loopback") { _out.kind = 1; return true; } let (host, port) = match _s.split_once(':') { Some((h, pp)) => (h, q_atoi(pp) as u16), None => (_s, 0) }; if !host.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) { return false; } let mut parts = host.split('.'); let mut addr = [0u8; 4]; for i in 0..4 { match parts.next().and_then(|x| x.parse::<u16>().ok()).filter(|v| *v <= 255) { Some(v) => addr[i] = v as u8, None => return false } } if parts.next().is_some() { return false; } _out.kind = 3; _out.addr = addr; _out.port = port; true }
+
+    // --- datagram (для pfnServerCmdUnreliable) ---
+    fn datagram_write_string_cmd(&mut self, _cmd: &str) { }
+
+    // --- загрузчик client DLL и сама DLL мода ---
+    fn load_library(&mut self, _name: &str) -> bool { false }
+    fn free_library(&mut self) { }
+    fn proc_exists(&mut self, _name: &str) -> bool { false }
+    /// Вызов экспорта `F` (&dllFuncs): хост заполняет `present`.
+    fn f_fill_exports(&mut self, _present: &mut HashSet<String>) { }
+    fn dll_initialize(&mut self, _version: i32) -> bool { false }
+    fn dll_shutdown(&mut self) { }
+    fn dll_init(&mut self) { }
+    fn dll_redraw(&mut self, _time: f32, _intermission: i32) { }
+    fn dll_studio_event(&mut self, _event_tag: i32, _ent: usize) { }
+    fn dll_get_user_entity(&mut self, _neg_index: i32) -> Option<usize> { None }
+    /// `CL_CreateMove` — реализация в client.dll мода (в cl_game.c только
+    /// строка таблицы). Сигнатура из cdll_int.h (dedup): (frametime, ucmd, active).
+    fn dll_create_move(&mut self, _frametime: f32, _ucmd: &mut usercmd_t, _active: bool) { }
+    fn hudtext_dispatch(&mut self, _msg_name: &str) { }
+}
+
+/// Какой список pmove-трейса выбрать (`pfnTraceLine` в оригинале).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceList { PhysEnts, VisEnts }
+
+// ============================== состояние ==============================
+
+/// Слот HUD-спрайта (`model_t sprites[MAX_IMAGES]` в clgame_static_t,
+/// обрезанно до полей, нужных этому файлу).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpriteSlot {
+    pub name: String,
+    pub needload: i32,
+    pub flags: i32, // 256 = hud sprite (CL_LoadHudSprite)
+}
+
+/// `struct crosshair_s` (cl_game.c:42-48, file-static).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CrosshairState {
+    pub sprite: HSPRITE, // pCrosshair (NULL = 0)
+    pub rc: wrect_t,
+    pub rgba: rgba_t,
+}
+
+/// `client_draw_t ds` (client.h) — обрезанно.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DrawState {
+    pub p_sprite: HSPRITE,
+    pub scissor_x: i32,
+    pub scissor_y: i32,
+    pub scissor_width: i32,
+    pub scissor_height: i32,
+    pub scissor_test: bool,
+    pub adjust_size: bool,
+    pub cull_mode: i32,
+    pub text_color: rgba_t,
+    pub sprite_color: rgba_t,
+    pub tri_color: rgba_t,
+}
+
+/// `cl_font_t` обрезанно (только valid/hFontTexture/fontRc для DrawCharacter).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontState {
+    pub valid: bool,
+    pub texture: i32,
+    pub rects: [wrect_t; 256],
+}
+impl Default for FontState {
+    fn default() -> Self { FontState { valid: false, texture: 0, rects: [wrect_t::default(); 256] } }
+}
+
+/// RI: fog-состояние рендера (gl_local.h, dedup-обрезка).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FogState {
+    pub enabled: bool,      // RI.fogEnabled (глобальный туман уровня)
+    pub custom: bool,       // RI.fogCustom
+    pub color: [f32; 3],    // RI.fogColor
+    pub start: f32,
+    pub density: f32,
+    pub end: f32,
+}
+
+/// Объединённое состояние `clgame_static_t` + нужные куски `cl`/`cls`/`host`
+/// (client.h). Имена полей — как в C, где это возможно.
+#[derive(Debug, Clone)]
+pub struct ClGame {
+    // clgame_static_t (client.h)
+    pub h_instance: bool,
+    pub dll_funcs_present: HashSet<String>,
+    pub entities_present: bool,
+    pub entities: Vec<ClEntity>,
+    pub static_entities_present: bool,
+    pub max_entities: i32,
+    pub max_remap_infos: i32,
+    pub num_statics: i32,
+    pub mapname: String,
+    pub itemspath: String,
+    pub gamefolder: String,
+    pub game_version: f32,
+    pub movevars_gravity: f32,
+    pub cdtracks: [String; MAX_CDTRACKS],
+    pub sprites: Vec<SpriteSlot>,
+    pub load_sequence: i32,
+    pub msg: Vec<ClUserMessage>,
+    pub events_hooked: Vec<Option<String>>, // clgame.events[MAX_EVENTS] (имена)
+    pub titles: Vec<client_textmessage_t>,
+    pub ds: DrawState,
+    pub fade: screenfade_t,
+    pub shake: ScreenShakeState,
+    pub center_print: CenterPrint,
+    pub scr_info: SCREENINFO,
+    pub net_requests: Vec<NetRequest>,
+    pub viewent: usize, // индекс в entities (viewmodel)
+    // pmove (playermove_t gpMove в CL_LoadProgs — file-static)
+    pub pmove_usehull: i32,
+    pub pmove_physents: Vec<PhysEnt>,
+    pub pmove_visents: Vec<PhysEnt>,
+    pub pmove_numphysent: i32,   // если 0 — берётся len(vec)? нет: как в C, поле отдельно
+    pub pmove_numvisent: i32,
+    pub player_mins: [vec3_t; 4],
+    pub player_maxs: [vec3_t; 4],
+    // cl (client.h) — подмножество
+    pub mtime0: f32,
+    pub lerp_frac: f32,
+    pub thirdperson: bool,
+    pub maxclients: i32,
+    pub playernum: i32,
+    pub players: Vec<PlayerInfo>,
+    pub time: f32,
+    pub oldtime: f32,
+    pub serverinfo: String,
+    pub predicted_usehull: i32,
+    pub predicted_viewofs: vec3_t,
+    pub frame_view_ofs: vec3_t,
+    pub frame_physinfo: String,
+    pub frame_maxspeed: f32,
+    pub frame_deadflag: i32,
+    pub frame_flags: u32,
+    pub frame_latency: f32,
+    pub is_predicted: bool,
+    pub video_prepped: bool,
+    pub sound_index: Vec<i32>,
+    pub model_precache: Vec<String>,
+    pub event_queue: Vec<EventInfo>,
+    pub refdef_viewangles: vec3_t,
+    pub cl_viewangles: vec3_t,
+    pub refdef_vieworg: vec3_t,
+    pub refdef_crosshairangle: vec3_t,
+    pub refdef_viewentity: i32,
+    pub refdef_paused: bool,
+    pub refdef_intermission: i32,
+    pub refdef_viewport: [i32; 4],
+    // cls (client.h) — подмножество
+    pub cls_state: i32,
+    pub draw_changelevel: bool,
+    pub demo_recording: bool,
+    pub demo_playback: bool,
+    pub timedemo: bool,
+    pub packet_entities_count: i32,
+    pub packet_loss: i32,
+    pub netchan_rate: i32,
+    pub netchan_connect_time: f64,
+    pub netchan_remote: NetAdr,
+    pub net_local: NetAdr,
+    pub loading_bar_tex: (i32, i32), // (w,h) через get_texture_parms в реале
+    pub loading_bar_id: i32,
+    pub pause_icon: (i32, i32),
+    pub pause_icon_id: i32,
+    pub fill_image_id: i32,
+    pub default_texture: i32,
+    pub credits_font: FontState,
+    // host / cvars
+    pub frametime: f32,
+    pub realtime: f64,
+    pub window_center_x: i32,
+    pub window_center_y: i32,
+    pub scr_width_v: f32,
+    pub scr_height_v: f32,
+    pub scr_width_i: i32,
+    pub scr_height_i: i32,
+    pub scr_centertime: f32,
+    pub scr_loading: f32,
+    pub mempool_present: bool,
+    pub hud_scale: f32,
+    pub cl_crosshair: i32,
+    pub allow_levelshots: bool,
+    pub hud_utf8: bool,
+    pub m_ignore: bool,
+    pub con_fontsize: i32,
+    pub sprite_nearest: bool,
+    pub menu_scr_width: i32,
+    pub menu_scr_height: i32,
+    // file-statics из cl_game.c
+    pub crosshair: CrosshairState,
+    pub text_channels: [client_textmessage_t; MAX_TEXTCHANNELS],
+    pub text_buffers: [String; MAX_TEXTCHANNELS],
+    pub msg_auto_index: i32, // static int msgindex в CL_ParseTextMessage
+    pub fog: FogState,
+    // заполняется Host_Error-ветками вместо abort (см. CL_LinkUserMessage)
+    pub last_host_error: Option<String>,
+    pub last_warning: Option<String>,
+    pub checkparm_buf: String, // static char str[64]
+}
+
+impl Default for ClGame {
+    fn default() -> Self {
+        ClGame {
+            h_instance: false,
+            dll_funcs_present: HashSet::new(),
+            entities_present: false,
+            entities: Vec::new(),
+            static_entities_present: false,
+            max_entities: 2,
+            max_remap_infos: 0,
+            num_statics: 0,
+            mapname: String::new(),
+            itemspath: String::new(),
+            gamefolder: String::new(),
+            game_version: 0.0,
+            movevars_gravity: 0.0,
+            cdtracks: Default::default(),
+            sprites: vec![SpriteSlot::default(); MAX_IMAGES],
+            load_sequence: 0,
+            msg: Vec::new(),
+            events_hooked: vec![None; MAX_EVENTS],
+            titles: Vec::new(),
+            ds: DrawState::default(),
+            fade: screenfade_t::default(),
+            shake: ScreenShakeState::default(),
+            center_print: CenterPrint::default(),
+            scr_info: SCREENINFO::default(),
+            net_requests: vec![NetRequest::default(); MAX_REQUESTS],
+            viewent: 0,
+            pmove_usehull: 0,
+            pmove_physents: Vec::new(),
+            pmove_visents: Vec::new(),
+            pmove_numphysent: 0,
+            pmove_numvisent: 0,
+            player_mins: [[0.0; 3]; 4],
+            player_maxs: [[0.0; 3]; 4],
+            mtime0: 0.0,
+            lerp_frac: 0.0,
+            thirdperson: false,
+            maxclients: 0,
+            playernum: 0,
+            players: vec![PlayerInfo::default(); MAX_CLIENTS],
+            time: 0.0,
+            oldtime: 0.0,
+            serverinfo: String::new(),
+            predicted_usehull: 0,
+            predicted_viewofs: [0.0; 3],
+            frame_view_ofs: [0.0; 3],
+            frame_physinfo: String::new(),
+            frame_maxspeed: 0.0,
+            frame_deadflag: 0,
+            frame_flags: 0,
+            frame_latency: 0.0,
+            is_predicted: false,
+            video_prepped: false,
+            sound_index: vec![0; MAX_SOUNDS],
+            model_precache: vec![String::new(); MAX_MODELS],
+            event_queue: vec![EventInfo { index: -1, entity_index: 0 }; MAX_EVENT_QUEUE],
+            refdef_viewangles: [0.0; 3],
+            cl_viewangles: [0.0; 3],
+            refdef_vieworg: [0.0; 3],
+            refdef_crosshairangle: [0.0; 3],
+            refdef_viewentity: 0,
+            refdef_paused: false,
+            refdef_intermission: 0,
+            refdef_viewport: [0, 0, 0, 0],
+            cls_state: 0,
+            draw_changelevel: false,
+            demo_recording: false,
+            demo_playback: false,
+            timedemo: false,
+            packet_entities_count: 0,
+            packet_loss: 0,
+            netchan_rate: 0,
+            netchan_connect_time: 0.0,
+            netchan_remote: NetAdr::default(),
+            net_local: NetAdr::default(),
+            loading_bar_tex: (0, 0),
+            loading_bar_id: 0,
+            pause_icon: (0, 0),
+            pause_icon_id: 0,
+            fill_image_id: 0,
+            default_texture: 0,
+            credits_font: FontState::default(),
+            frametime: 0.0,
+            realtime: 0.0,
+            window_center_x: 0,
+            window_center_y: 0,
+            scr_width_v: 0.0,
+            scr_height_v: 0.0,
+            scr_width_i: 0,
+            scr_height_i: 0,
+            scr_centertime: 0.0,
+            scr_loading: 0.0,
+            mempool_present: false,
+            hud_scale: 0.0,
+            cl_crosshair: 0,
+            allow_levelshots: false,
+            hud_utf8: false,
+            m_ignore: false,
+            con_fontsize: 0,
+            sprite_nearest: false,
+            menu_scr_width: 0,
+            menu_scr_height: 0,
+            crosshair: CrosshairState::default(),
+            text_channels: Default::default(),
+            text_buffers: Default::default(),
+            msg_auto_index: 0,
+            fog: FogState::default(),
+            last_host_error: None,
+            last_warning: None,
+            checkparm_buf: String::new(),
+        }
+    }
+}
+
+impl ClGame {
+    pub fn new() -> Self { Self::default() }
+
+    fn host_error(&mut self, msg: String) -> String {
+        self.last_host_error = Some(msg.clone());
+        msg
+    }
+
+    // ---------- CL_GetEntityByIndex / CL_GetServerTime / ... (cl_game.c:117-183) ----------
+
+    /// `CL_EDICT_NUM(index)` — энтити по номеру (указатель в C).
+    fn edict_num(&self, index: i32) -> Option<usize> {
+        if index < 0 { return None; }
+        let i = index as usize;
+        if i < self.entities.len() { Some(i) } else { None }
+    }
+
+    /// CL_GetEntityByIndex (117): нет entities → None; 0 → world (index 0);
+    /// <0 → dllFuncs.pfnGetUserEntity(-index); >=maxEntities → None.
+    pub fn CL_GetEntityByIndex(&mut self, host: &mut dyn EngineHost, index: i32) -> Option<usize> {
+        if !self.entities_present { return None; }
+        if index == 0 { return Some(0); }
+        if index < 0 { return host.dll_get_user_entity(-index); }
+        if index >= self.max_entities { return None; }
+        self.edict_num(index)
+    }
+
+    /// CL_GetServerTime (141): `cl.mtime[0]` без клампов.
+    pub fn CL_GetServerTime(&self) -> f32 { self.mtime0 }
+    /// CL_GetLerpFrac (153).
+    pub fn CL_GetLerpFrac(&self) -> f32 { self.lerp_frac }
+    /// CL_IsThirdPerson (165).
+    pub fn CL_IsThirdPerson(&self) -> bool { self.thirdperson }
+    /// CL_GetPlayerInfo (177): вне [0,maxclients) → None, иначе players[i].
+    pub fn CL_GetPlayerInfo(&self, player_index: i32) -> Option<&PlayerInfo> {
+        if player_index < 0 || player_index >= self.maxclients { return None; }
+        self.players.get(player_index as usize)
+    }
+    /// CL_GetLocalPlayer (796): `CL_EDICT_NUM(cl.playernum + 1)`.
+    pub fn CL_GetLocalPlayer(&self) -> Option<usize> { self.edict_num(self.playernum + 1) }
+    /// CL_GetMaxClients (813).
+    pub fn CL_GetMaxClients(&self) -> i32 { self.maxclients }
+    /// CL_GetClientTime (1986, pfnGetClientTime): `cl.time`.
+    pub fn pfnGetClientTime(&self) -> f32 { self.time }
+    /// pfnGetClientOldTime (2721).
+    pub fn pfnGetClientOldTime(&self) -> f32 { self.oldtime }
+    /// pfnGetGravity (2732).
+    pub fn pfnGetGravity(&self) -> f32 { self.movevars_gravity }
+    /// pfnGetClientMaxspeed (1915).
+    pub fn pfnGetClientMaxspeed(&self) -> f32 { self.frame_maxspeed }
+    /// pfnGetViewModel (1975): `&clgame.viewent`.
+    pub fn pfnGetViewModel(&self) -> usize { self.viewent }
+    /// pfnIsLocal (2254).
+    pub fn pfnIsLocal(&self, playernum: i32) -> bool { playernum == self.playernum }
+    /// pfnLocalPlayerDucking (2267): `predicted.usehull == 1`.
+    pub fn pfnLocalPlayerDucking(&self) -> bool { self.predicted_usehull == 1 }
+    /// pfnIsSpectateOnly (2071).
+    pub fn pfnIsSpectateOnly(&self) -> bool {
+        match self.CL_GetLocalPlayer() {
+            Some(i) => self.entities.get(i).map(|e| e.spectator).unwrap_or(false),
+            None => false,
+        }
+    }
+    /// pfnIsNoClipping (1960).
+    pub fn pfnIsNoClipping(&self) -> bool {
+        match self.CL_GetLocalPlayer() {
+            Some(i) => self.entities.get(i).map(|e| e.movetype == MOVETYPE_NOCLIP).unwrap_or(false),
+            None => false,
+        }
+    }
+    /// pfnLocalPlayerViewheight (2278): predicted → predicted.viewofs,
+    /// иначе frame.client.view_ofs; NULL-указатель = no-op (None).
+    pub fn pfnLocalPlayerViewheight(&self) -> Option<vec3_t> {
+        if self.is_predicted { Some(self.predicted_viewofs) } else { Some(self.frame_view_ofs) }
+    }
+    /// pfnLocalPlayerBounds (2294): hull в [0,4) → (mins,maxs) из pmove.
+    pub fn pfnLocalPlayerBounds(&self, hull: i32) -> Option<(vec3_t, vec3_t)> {
+        if hull >= 0 && hull < 4 {
+            Some((self.player_mins[hull as usize], self.player_maxs[hull as usize]))
+        } else { None }
+    }
+    /// pfnGetViewAngles (1869) / pfnSetViewAngles (1881): NULL = no-op.
+    pub fn pfnGetViewAngles(&self) -> vec3_t { self.cl_viewangles }
+    pub fn pfnSetViewAngles(&mut self, angles: Option<vec3_t>) {
+        if let Some(a) = angles { self.cl_viewangles = a; }
+    }
+    /// pfnPhysInfo_ValueForKey (1892) / pfnServerInfo_ValueForKey (1903):
+    /// делегируют `Info_ValueForKey` (порт выше).
+    pub fn pfnPhysInfo_ValueForKey(&self, key: &str) -> &str {
+        info_value_for_key(&self.frame_physinfo, key)
+    }
+    pub fn pfnServerInfo_ValueForKey(&self, key: &str) -> &str {
+        info_value_for_key(&self.serverinfo, key)
+    }
+    /// LocalPlayerInfo_ValueForKey (2789) — нужен host (Cvar_Userinfo()).
+    pub fn LocalPlayerInfo_ValueForKey(&self, host: &mut dyn EngineHost, key: &str) -> String {
+        let ui = host.cvar_userinfo();
+        info_value_for_key(&ui, key).to_string()
+    }
+    /// pfnGetAppID (2959): Half-Life AppID = 70.
+    pub fn pfnGetAppID(&self) -> i32 { 70 }
+    /// Demo_IsRecording/IsPlayingback/IsTimeDemo (3349-3374).
+    pub fn Demo_IsRecording(&self) -> bool { self.demo_recording }
+    pub fn Demo_IsPlayingback(&self) -> bool { self.demo_playback }
+    pub fn Demo_IsTimeDemo(&self) -> bool { self.timedemo }
+    /// Demo_WriteBuffer (3382) — хост пишет в демку.
+    pub fn Demo_WriteBuffer(&self, host: &mut dyn EngineHost, buf: &[u8]) {
+        host.write_demo_user_message(buf);
+    }
+    /// pfnGetScreenFade (2496) / pfnSetScreenFade (2507): NULL = no-op.
+    pub fn pfnGetScreenFade(&self) -> screenfade_t { self.fade }
+    pub fn pfnSetScreenFade(&mut self, fade: Option<screenfade_t>) {
+        if let Some(f) = fade { self.fade = f; }
+    }
+}
+
+// ============================== impl: playlist / adjust / HUD ==============================
+
+/// Стандартный плейлист из `CL_CreatePlaylist` (cl_game.c:200-228), 28 строк.
+pub const DEFAULT_CDAUDIO_PLAYLIST: &[&str] = &[
+    "blank", "Half-Life01.mp3", "Prospero01.mp3", "Half-Life12.mp3", "Half-Life07.mp3",
+    "Half-Life10.mp3", "Suspense01.mp3", "Suspense03.mp3", "Half-Life09.mp3", "Half-Life02.mp3",
+    "Half-Life13.mp3", "Half-Life04.mp3", "Half-Life15.mp3", "Half-Life14.mp3", "Half-Life16.mp3",
+    "Suspense02.mp3", "Half-Life03.mp3", "Half-Life08.mp3", "Prospero02.mp3", "Half-Life05.mp3",
+    "Prospero04.mp3", "Half-Life11.mp3", "Half-Life06.mp3", "Prospero03.mp3", "Half-Life17.mp3",
+    "Prospero05.mp3", "Suspense05.mp3", "Suspense07.mp3",
+];
+
+/// Чистая часть `CL_InitCDAudio`: токены → треки. `"blank"` (без регистра)
+/// становится пустой строкой. Останавливается с флагом overflow, когда
+/// счётчик после записи превышает `MAX_CDTRACKS-1` (как в C: запись
+/// 32-го трека уже печатает warn и break).
+pub fn parse_cdtracks_tokens<'a, I: Iterator<Item = &'a str>>(tokens: I) -> (Vec<String>, bool) {
+    let mut out: Vec<String> = Vec::new();
+    let mut c: i32 = 0;
+    for token in tokens {
+        let t = if token.eq_ignore_ascii_case("blank") { "" } else { token };
+        if (c as usize) < MAX_CDTRACKS {
+            out.push(t.to_string());
+        }
+        c += 1;
+        if c > MAX_CDTRACKS as i32 - 1 {
+            return (out, true);
+        }
+    }
+    (out, false)
+}
+
+/// Чистая часть `CL_PointContents`/`pfnPointContents`: токи CURRENT → WATER.
+pub fn map_current_to_water(cont: i32) -> i32 {
+    if cont <= CONTENTS_CURRENT_0 && cont >= CONTENTS_CURRENT_DOWN {
+        CONTENTS_WATER
+    } else {
+        cont
+    }
+}
+
+impl ClGame {
+    /// CL_CreatePlaylist (192): пишет стандартный плейлист; FS_Open fail = no-op.
+    pub fn CL_CreatePlaylist(&self, host: &mut dyn EngineHost, filename: &str) {
+        let mut content = String::new();
+        for l in DEFAULT_CDAUDIO_PLAYLIST { content.push_str(l); content.push('\n'); }
+        let _ = host.fs_write_file(filename, &content);
+    }
+
+    /// CL_InitCDAudio (238): нет файла → создать дефолтный; парсинг токенов.
+    /// Возвращает true, если был warn о переполнении (>31 трека).
+    pub fn CL_InitCDAudio(&mut self, host: &mut dyn EngineHost, filename: &str) -> bool {
+        if !host.fs_file_exists(filename) {
+            self.CL_CreatePlaylist(host, filename);
+        }
+        let data = match host.fs_load_file(filename) { Some(d) => d, None => return false };
+        let text = String::from_utf8_lossy(&data);
+        // COM_ParseFile: пробельные токены (кавычки/комментарии не моделируем — dedup).
+        let (tracks, overflow) = parse_cdtracks_tokens(text.split_whitespace());
+        for (i, t) in tracks.iter().enumerate() {
+            if i < MAX_CDTRACKS { self.cdtracks[i] = t.clone(); }
+        }
+        if overflow {
+            self.last_warning = Some(format!(
+                "CD_Init: too many tracks {} in {} (only {} allowed)", MAX_CDTRACKS, filename, MAX_CDTRACKS));
+        }
+        overflow
+    }
+
+    /// CL_PointContents (278) против хостового CL_TruePointContents.
+    pub fn CL_PointContents(&self, host: &mut dyn EngineHost, p: vec3_t) -> i32 {
+        map_current_to_water(host.true_point_contents(p))
+    }
+    /// pfnPointContents (2083): дополнительно truecontents наружу (None = NULL).
+    pub fn pfnPointContents(&self, host: &mut dyn EngineHost, p: vec3_t) -> (i32, i32) {
+        let truecont = host.true_point_contents(p);
+        (map_current_to_water(truecont), truecont)
+    }
+
+    // ---------- CL_AdjustXPos / CL_AdjustYPos (306/340) ----------
+    fn x_scale(&self) -> f32 { self.scr_width_v / self.scr_info.iWidth as f32 }
+    fn y_scale(&self) -> f32 { self.scr_height_v / self.scr_info.iHeight as f32 }
+
+    pub fn CL_AdjustXPos(&self, x: f32, width: i32, total_width: i32) -> i32 {
+        let scale = self.x_scale();
+        let iw = self.scr_info.iWidth;
+        let x_pos: i32 = if x == -1.0 {
+            ((iw - width) as f32 * 0.5) as i32
+        } else if x < 0.0 {
+            ((1.0 + x) * iw as f32) as i32 - total_width
+        } else {
+            (x * iw as f32) as i32
+        };
+        let x_pos = if x_pos + width > iw { iw - width } else if x_pos < 0 { 0 } else { x_pos };
+        (x_pos as f32 * scale) as i32
+    }
+
+    pub fn CL_AdjustYPos(&self, y: f32, height: i32) -> i32 {
+        let scale = self.y_scale();
+        let ih = self.scr_info.iHeight;
+        let y_pos: i32 = if y == -1.0 {
+            ((ih - height) as f32 * 0.5) as i32
+        } else if y < 0.0 {
+            ((1.0 + y) * ih as f32) as i32 - height
+        } else {
+            (y * ih as f32) as i32
+        };
+        let y_pos = if y_pos + height > ih { ih - height } else if y_pos < 0 { 0 } else { y_pos };
+        (y_pos as f32 * scale) as i32
+    }
+
+    /// CL_CenterPrint (375). Y-скейл в C захардкожен в 1.
+    pub fn CL_CenterPrint(&mut self, text: &str, y: f32) {
+        self.center_print.lines = 1;
+        self.center_print.totalWidth = 0;
+        self.center_print.time = self.mtime0;
+        self.center_print.message = trunc_str(text, 2048);
+        let msg = self.center_print.message.clone();
+        let mut width: i32 = 0;
+        for &b in msg.as_bytes() {
+            if b == b'\n' {
+                self.center_print.lines += 1;
+                if width > self.center_print.totalWidth { self.center_print.totalWidth = width; }
+                width = 0;
+            } else {
+                // BUG(original): последняя строка после цикла в totalWidth не складывается.
+                width += self.scr_info.charWidths[b as usize] as i32; // yscale == 1
+            }
+        }
+        self.center_print.totalHeight = self.center_print.lines * self.scr_info.iCharHeight;
+        let th = self.center_print.totalHeight;
+        self.center_print.y = self.CL_AdjustYPos(y, th);
+    }
+
+    /// pfnCenterPrint (1806): пустая строка = no-op, иначе y=0.25.
+    pub fn pfnCenterPrint(&mut self, string: &str) {
+        if string.is_empty() { return; }
+        self.CL_CenterPrint(string, 0.25);
+    }
+
+    // ---------- SPR_AdjustSize / TextAdjustSize / PicAdjustSize (414/438/463) ----------
+    /// SPR_AdjustSize: всегда масштабирует (ASSERT(x||y||w||h) в C — в Rust
+    /// все-None просто ничего не делает).
+    pub fn SPR_AdjustSize(&self, x: Option<&mut f32>, y: Option<&mut f32>, w: Option<&mut f32>, h: Option<&mut f32>) {
+        let xs = self.x_scale();
+        let ys = self.y_scale();
+        if let Some(v) = x { *v *= xs; }
+        if let Some(v) = y { *v *= ys; }
+        if let Some(v) = w { *v *= xs; }
+        if let Some(v) = h { *v *= ys; }
+    }
+    /// TextAdjustSize: гейт `ds.adjust_size`.
+    pub fn TextAdjustSize(&self, x: Option<&mut i32>, y: Option<&mut i32>, w: Option<&mut i32>, h: Option<&mut i32>) {
+        if !self.ds.adjust_size { return; }
+        let xs = self.x_scale();
+        let ys = self.y_scale();
+        if let Some(v) = x { *v = (*v as f32 * xs) as i32; }
+        if let Some(v) = y { *v = (*v as f32 * ys) as i32; }
+        if let Some(v) = w { *v = (*v as f32 * xs) as i32; }
+        if let Some(v) = h { *v = (*v as f32 * ys) as i32; }
+    }
+    /// PicAdjustSize: гейт adjust_size + «все None = return» (в C раньше скейла).
+    pub fn PicAdjustSize(&self, x: Option<&mut f32>, y: Option<&mut f32>, w: Option<&mut f32>, h: Option<&mut f32>) {
+        if !self.ds.adjust_size { return; }
+        if x.is_none() && y.is_none() && w.is_none() && h.is_none() { return; }
+        self.SPR_AdjustSize(x, y, w, h);
+    }
+
+    // ---------- SPR_Scissor (480) ----------
+    /// SPR_Scissor: клиппит (x,y,w,h,u0,v0,u1,v1) к scissor-прямоугольнику ds.
+    /// BUG(original): проверка `(width == 0)` в C сравнивает УКАЗАТЕЛЬ с NULL —
+    /// мертва; нулевая ширина даст inf/nan в dudx. Здесь та же мёртвая логика
+    /// (нет проверки значения), вызывающие обязаны не передавать 0.
+    pub fn spr_scissor(ds: &DrawState, x: &mut f32, y: &mut f32, width: &mut f32, height: &mut f32,
+                       u0: &mut f32, v0: &mut f32, u1: &mut f32, v1: &mut f32) -> bool {
+        if *x + *width <= ds.scissor_x as f32 { return false; }
+        if *x >= (ds.scissor_x + ds.scissor_width) as f32 { return false; }
+        if *y + *height <= ds.scissor_y as f32 { return false; }
+        if *y >= (ds.scissor_y + ds.scissor_height) as f32 { return false; }
+        let dudx = (*u1 - *u0) / *width;
+        let dvdy = (*v1 - *v0) / *height;
+        if *x < ds.scissor_x as f32 {
+            *u0 += (ds.scissor_x as f32 - *x) * dudx;
+            *width -= ds.scissor_x as f32 - *x;
+            *x = ds.scissor_x as f32;
+        }
+        if *x + *width > (ds.scissor_x + ds.scissor_width) as f32 {
+            *u1 -= (*x + *width - (ds.scissor_x + ds.scissor_width) as f32) * dudx;
+            *width = (ds.scissor_x + ds.scissor_width) as f32 - *x;
+        }
+        if *y < ds.scissor_y as f32 {
+            *v0 += (ds.scissor_y as f32 - *y) * dvdy;
+            *height -= ds.scissor_y as f32 - *y;
+            *y = ds.scissor_y as f32;
+        }
+        if *y + *height > (ds.scissor_y + ds.scissor_height) as f32 {
+            *v1 -= (*y + *height - (ds.scissor_y + ds.scissor_height) as f32) * dvdy;
+            *height = (ds.scissor_y + ds.scissor_height) as f32 - *y;
+        }
+        true
+    }
+
+    /// SPR_DrawGeneric (536): rc-нормализация + UV — чистая часть.
+    /// Возвращает (width, height, s1, t1, s2, t2). `sprite_w/h` — из
+    /// `R_GetSpriteParms` (нужны только при width==-1 && height==-1).
+    pub fn spr_draw_generic_quad(width_in: f32, height_in: f32, prc: Option<&wrect_t>,
+                                 sprite_w: i32, sprite_h: i32) -> (f32, f32, f32, f32, f32, f32) {
+        let (mut width, mut height) = (width_in, height_in);
+        if width == -1.0 && height == -1.0 {
+            width = sprite_w as f32;
+            height = sprite_h as f32;
+        }
+        let (s1, t1, s2, t2);
+        if let Some(prc) = prc {
+            let mut rc = *prc;
+            // «some stupid modmakers set wrong rectangles in hud.txt»
+            if rc.left <= 0 || rc.left as f32 >= width { rc.left = 0; }
+            if rc.top <= 0 || rc.top as f32 >= height { rc.top = 0; }
+            if rc.right <= 0 || rc.right as f32 > width { rc.right = width as i32; }
+            if rc.bottom <= 0 || rc.bottom as f32 > height { rc.bottom = height as i32; }
+            s1 = rc.left as f32 / width;
+            t1 = rc.top as f32 / height;
+            s2 = rc.right as f32 / width;
+            t2 = rc.bottom as f32 / height;
+            width = (rc.right - rc.left) as f32;
+            height = (rc.bottom - rc.top) as f32;
+        } else {
+            s1 = 0.0; t1 = 0.0; s2 = 1.0; t2 = 1.0;
+        }
+        (width, height, s1, t1, s2, t2)
+    }
+
+    /// SPR_DrawGeneric с рендером через хост.
+    pub fn SPR_DrawGeneric(&mut self, host: &mut dyn EngineHost, frame: i32,
+                           mut x: f32, mut y: f32, width_in: f32, height_in: f32, prc: Option<&wrect_t>) {
+        let (mut width, mut height, mut s1, mut t1, mut s2, mut t2) =
+            if width_in == -1.0 && height_in == -1.0 {
+                let (w, h, _) = host.get_sprite_parms(self.ds.p_sprite, frame);
+                Self::spr_draw_generic_quad(width_in, height_in, prc, w, h)
+            } else {
+                Self::spr_draw_generic_quad(width_in, height_in, prc, 0, 0)
+            };
+        if self.ds.scissor_test && !Self::spr_scissor(&self.ds.clone(), &mut x, &mut y, &mut width, &mut height, &mut s1, &mut t1, &mut s2, &mut t2) {
+            return;
+        }
+        self.SPR_AdjustSize(Some(&mut x), Some(&mut y), Some(&mut width), Some(&mut height));
+        let texnum = host.get_sprite_texture(self.ds.p_sprite, frame);
+        let c = self.ds.sprite_color;
+        host.color4ub(c[0], c[1], c[2], c[3]);
+        host.draw_stretch_pic(x, y, width, height, s1, t1, s2, t2, texnum);
+    }
+}
+
+// ============================== impl: HUD-состояния ==============================
+
+/// Результат вычисления альфы screenfade (чистая часть CL_DrawScreenFade).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FadeEval { Inactive, Done, Draw { alpha: i32, modulate: bool } }
+
+/// CL_DrawScreenFade (659) — вычисление без рендера. Включает
+/// `fadeReset = time + 0.1` для STAYOUT (мутация в вызывающем коде).
+pub fn screen_fade_alpha(sf: &screenfade_t, time: f32) -> FadeEval {
+    if sf.fadeReset == 0.0 && sf.fadeEnd == 0.0 { return FadeEval::Inactive; }
+    if time > sf.fadeReset && time > sf.fadeEnd { return FadeEval::Done; }
+    let test_flags = sf.fadeFlags & !FFADE_MODULATE;
+    let alpha = if test_flags == FFADE_STAYOUT {
+        sf.fadealpha as i32
+    } else {
+        let mut a = (sf.fadeSpeed * (sf.fadeEnd - time)) as i32;
+        if sf.fadeFlags & FFADE_OUT != 0 { a += sf.fadealpha as i32; }
+        bound(0, a, sf.fadealpha as i32)
+    };
+    FadeEval::Draw { alpha, modulate: sf.fadeFlags & FFADE_MODULATE != 0 }
+}
+
+/// CL_DrawLoading (951): геометрия progress-bar (чистая часть).
+/// Возвращает (x, y, width, height_after_percent, s2).
+pub fn loading_geometry(scr_info_w: i32, scr_info_h: i32, scr_w: f32, scr_h: f32,
+                        tex_w: i32, tex_h: i32, percent: f32) -> (i32, i32, i32, i32, f32) {
+    let mut x = (scr_info_w - tex_w) >> 1;
+    let mut y = (scr_info_h - tex_h) >> 1;
+    let xs = scr_w / scr_info_w as f32;
+    let ys = scr_h / scr_info_h as f32;
+    x = (x as f32 * xs) as i32;
+    y = (y as f32 * ys) as i32;
+    let mut width = (tex_w as f32 * xs) as i32;
+    let height = (tex_h as f32 * ys) as i32;
+    let step = width as f32 / 100.0;
+    let right = (percent * step).ceil() as i32;
+    let s2 = right as f32 / width as f32;
+    width = right;
+    (x, y, width, height, s2)
+}
+
+/// CL_DrawHUD (1021): понижение состояния (чистая часть).
+pub fn cl_draw_hud_state(state: i32, video_prepped: bool, paused: bool) -> i32 {
+    let mut s = state;
+    if s == CL_ACTIVE && !video_prepped { s = CL_LOADING; }
+    if s == CL_ACTIVE && paused { s = CL_PAUSED; }
+    s
+}
+
+/// ByteReader для CL_ParseTextMessage (BF_Read* при EOF дают 0/"" — как в движке).
+pub struct ByteReader<'a> { pub data: &'a [u8], pub pos: usize }
+impl<'a> ByteReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self { ByteReader { data, pos: 0 } }
+    pub fn read_byte(&mut self) -> i32 {
+        if self.pos >= self.data.len() { return 0; }
+        let v = self.data[self.pos] as i32; self.pos += 1; v
+    }
+    pub fn read_short(&mut self) -> i16 {
+        let lo = self.read_byte() as u16;
+        let hi = self.read_byte() as u16;
+        ((hi << 8) | lo) as i16
+    }
+    pub fn read_string(&mut self) -> String {
+        let mut s = String::new();
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos]; self.pos += 1;
+            if b == 0 { break; }
+            s.push(b as char);
+        }
+        s
+    }
+}
+
+impl ClGame {
+    /// CL_DrawCenterPrint (596): срок жизни + построчный вывод через хост.
+    pub fn CL_DrawCenterPrint(&mut self, host: &mut dyn EngineHost) {
+        if self.center_print.time == 0.0 { return; }
+        if (self.time - self.center_print.time) >= self.scr_centertime {
+            self.center_print.time = 0.0;
+            return;
+        }
+        let mut y = self.center_print.y;
+        let color_default: rgba_t = [255, 255, 255, 255]; // g_color_table[7] (dedup)
+        let (_, char_height) = host.con_draw_character_len(0);
+        let text = self.center_print.message.clone();
+        let bytes = text.as_bytes();
+        let mut p = 0usize;
+        for _line in 0..self.center_print.lines {
+            let mut line: Vec<u8> = Vec::new();
+            let mut width = 0i32;
+            while p < bytes.len() && bytes[p] != b'\n' && line.len() < MAX_LINELENGTH {
+                let c = bytes[p];
+                line.push(c);
+                let (cw, _) = host.con_draw_character_len(c);
+                width += cw;
+                p += 1;
+            }
+            if line.len() == MAX_LINELENGTH { line.pop(); } // BUG(original): lineLength--
+            if p < bytes.len() { p += 1; } // skip '\n'
+            let mut x = self.CL_AdjustXPos(-1.0, width, self.center_print.totalWidth);
+            for &c in &line {
+                if x >= 0 && y >= 0 && x <= self.scr_info.iWidth {
+                    x += host.con_draw_character(x, y, c, color_default);
+                }
+            }
+            y += char_height;
+        }
+    }
+
+    /// CL_DrawScreenFade (659) с рендером.
+    pub fn CL_DrawScreenFade(&mut self, host: &mut dyn EngineHost) {
+        if self.fade.fadeFlags & FFADE_STAYOUT != 0 {
+            self.fade.fadeReset = self.time + 0.1;
+        }
+        match screen_fade_alpha(&self.fade, self.time) {
+            FadeEval::Inactive => return,
+            FadeEval::Done => { self.fade = screenfade_t::default(); return; }
+            FadeEval::Draw { alpha, modulate } => {
+                let sf = self.fade;
+                host.color4ub(sf.fader, sf.fadeg, sf.fadeb, alpha.clamp(0, 255) as u8);
+                host.set_render_mode(if modulate { kRenderTransAdd } else { kRenderTransTexture });
+                host.draw_stretch_pic(0.0, 0.0, self.scr_width_i as f32, self.scr_height_i as f32,
+                                      0.0, 0.0, 1.0, 1.0, self.fill_image_id);
+                host.color4ub(255, 255, 255, 255);
+            }
+        }
+    }
+
+    /// CL_InitTitles (709): имена/TextMessage%i каналам + парсинг titles.txt хостом.
+    pub fn CL_InitTitles(&mut self, host: &mut dyn EngineHost, filename: &str) {
+        for i in 0..MAX_TEXTCHANNELS {
+            self.text_channels[i].pName = format!("TextMessage{}", i);
+            self.text_channels[i].pMessage = String::new(); // указывает в textbuffer[i]
+        }
+        self.titles.clear();
+        if let Some(data) = host.fs_load_file(filename) {
+            self.titles = host.text_message_parse(&data);
+        }
+    }
+
+    /// CL_ParseTextMessage (742): разбор HudText из msg. Возвращает канал.
+    pub fn CL_ParseTextMessage(&mut self, host: &mut dyn EngineHost, msg: &mut ByteReader) -> usize {
+        let mut channel = msg.read_byte();
+        if channel <= 0 || channel > MAX_TEXTCHANNELS as i32 - 1 {
+            if channel != 0 {
+                let m = format!("HudText: invalid channel {}\n", channel);
+                self.last_warning = Some(m);
+            }
+            channel = self.msg_auto_index;
+            self.msg_auto_index = (self.msg_auto_index + 1) & (MAX_TEXTCHANNELS as i32 - 1);
+        }
+        let ch = channel as usize;
+        let name = self.text_channels[ch].pName.clone();
+        let t = &mut self.text_channels[ch];
+        t.x = msg.read_short() as f32 / 8192.0;
+        t.y = msg.read_short() as f32 / 8192.0;
+        t.effect = msg.read_byte();
+        t.r1 = msg.read_byte() as u8; t.g1 = msg.read_byte() as u8;
+        t.b1 = msg.read_byte() as u8; t.a1 = msg.read_byte() as u8;
+        t.r2 = msg.read_byte() as u8; t.g2 = msg.read_byte() as u8;
+        t.b2 = msg.read_byte() as u8; t.a2 = msg.read_byte() as u8;
+        t.fadein = msg.read_short() as f32 / 256.0;
+        t.fadeout = msg.read_short() as f32 / 256.0;
+        t.holdtime = msg.read_short() as f32 / 256.0;
+        if t.effect == 2 {
+            t.fxtime = msg.read_short() as f32 / 256.0;
+        } else { t.fxtime = 0.0; }
+        let s = trunc_str(&msg.read_string(), 512);
+        self.text_buffers[ch] = s.clone();
+        self.text_channels[ch].pMessage = s;
+        self.text_channels[ch].pName = name.clone();
+        host.hudtext_dispatch(&name);
+        ch
+    }
+
+    /// CL_SoundFromIndex (825): bound(0,index,MAX_SOUNDS), 0-handle → None.
+    pub fn CL_SoundFromIndex(&mut self, host: &mut dyn EngineHost, index: i32) -> Option<String> {
+        let idx = bound(0, index, MAX_SOUNDS as i32) as usize;
+        let h = self.sound_index.get(idx).copied().unwrap_or(0);
+        if h == 0 {
+            self.last_warning = Some(format!("CL_SoundFromIndex: invalid sound index {}\n", idx));
+            return None;
+        }
+        match host.get_sfx_name(h) {
+            Some(n) => Some(n),
+            None => {
+                self.last_warning = Some(format!("CL_SoundFromIndex: bad sfx for index {}\n", idx));
+                None
+            }
+        }
+    }
+
+    /// SPR_EnableScissor (856) / SPR_DisableScissor (877).
+    pub fn SPR_EnableScissor(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        let x = bound(0, x, self.scr_info.iWidth);
+        let y = bound(0, y, self.scr_info.iHeight);
+        let width = bound(0, width, self.scr_info.iWidth - x);
+        let height = bound(0, height, self.scr_info.iHeight - y);
+        self.ds.scissor_x = x;
+        self.ds.scissor_width = width;
+        self.ds.scissor_y = y;
+        self.ds.scissor_height = height;
+        self.ds.scissor_test = true;
+    }
+    pub fn SPR_DisableScissor(&mut self) {
+        self.ds.scissor_x = 0;
+        self.ds.scissor_width = 0;
+        self.ds.scissor_y = 0;
+        self.ds.scissor_height = 0;
+        self.ds.scissor_test = false;
+    }
+
+    /// CL_DrawCrosshair (893).
+    pub fn CL_DrawCrosshair(&mut self, host: &mut dyn EngineHost) {
+        if self.crosshair.sprite == 0 || self.refdef_crosshairangle[2] != 0.0 || self.cl_crosshair == 0 {
+            return;
+        }
+        let p_player = match self.CL_GetLocalPlayer() { Some(v) => v, None => return };
+        if self.frame_deadflag != DEAD_NO || self.frame_flags & FL_FROZEN != 0 { return; }
+        let p_idx = self.entities.get(p_player).map(|e| e.index).unwrap_or(0);
+        if self.refdef_viewentity != p_idx { return; }
+        let rc = self.crosshair.rc;
+        let width = rc.right - rc.left;
+        let height = rc.bottom - rc.top;
+        let mut x = self.scr_info.iWidth / 2;
+        let mut y = self.scr_info.iHeight / 2;
+        if !vector_is_null(self.refdef_crosshairangle) {
+            let angles = vector_add(self.refdef_viewangles, self.refdef_crosshairangle);
+            let forward = host.angle_vectors_forward(angles);
+            let point = vector_add(self.refdef_vieworg, forward);
+            let (screen, _) = host.world_to_screen(point);
+            x = (x as f32 + 0.5 * screen[0] * self.scr_width_v + 0.5) as i32;
+            y = (y as f32 + 0.5 * screen[1] * self.scr_height_v + 0.5) as i32;
+        }
+        self.ds.p_sprite = self.crosshair.sprite;
+        self.ds.sprite_color = self.crosshair.rgba;
+        host.set_render_mode(kRenderTransTexture);
+        let (sx, sy) = (x as f32 - 0.5 * width as f32, y as f32 - 0.5 * height as f32);
+        self.SPR_EnableScissor(sx as i32, sy as i32, width, height);
+        self.SPR_DrawGeneric(host, 0, sx, sy, -1.0, -1.0, Some(&rc));
+        self.SPR_DisableScissor();
+    }
+
+    /// CL_DrawLoading (951) с рендером.
+    pub fn CL_DrawLoading(&mut self, host: &mut dyn EngineHost, percent: f32) {
+        let (tw, th) = host.get_texture_parms(self.loading_bar_id);
+        if self.allow_levelshots {
+            // полный бар серым
+            let (x, y, w_full, h, _) = {
+                // геометрия полного бара: percent=100 даёт width=step*100≈width
+                let mut g = loading_geometry(self.scr_info.iWidth, self.scr_info.iHeight,
+                                             self.scr_width_v, self.scr_height_v, tw, th, 100.0);
+                // в C полный бар рисуется исходной (width,height) до усечения
+                let full_w = (tw as f32 * (self.scr_width_v / self.scr_info.iWidth as f32)) as i32;
+                g.2 = full_w;
+                g
+            };
+            host.color4ub(128, 128, 128, 255);
+            host.set_render_mode(kRenderTransTexture);
+            host.draw_stretch_pic(x as f32, y as f32, w_full_or(x, w_full), h as f32, 0.0, 0.0, 1.0, 1.0, self.loading_bar_id);
+            let (x2, y2, w2, h2, s2) = loading_geometry(self.scr_info.iWidth, self.scr_info.iHeight,
+                                                        self.scr_width_v, self.scr_height_v, tw, th, percent);
+            host.color4ub(208, 152, 0, 255);
+            host.set_render_mode(kRenderTransTexture);
+            host.draw_stretch_pic(x2 as f32, y2 as f32, w2 as f32, h2 as f32, 0.0, 0.0, s2, 1.0, self.loading_bar_id);
+            host.color4ub(255, 255, 255, 255);
+        } else {
+            let (x, y, w, h, _) = loading_geometry(self.scr_info.iWidth, self.scr_info.iHeight,
+                                                   self.scr_width_v, self.scr_height_v, tw, th, 100.0);
+            host.color4ub(255, 255, 255, 255);
+            host.set_render_mode(kRenderTransTexture);
+            host.draw_stretch_pic(x as f32, y as f32, w as f32, h as f32, 0.0, 0.0, 1.0, 1.0, self.loading_bar_id);
+        }
+    }
+
+    /// CL_DrawPause (999) с рендером.
+    pub fn CL_DrawPause(&mut self, host: &mut dyn EngineHost) {
+        let (tw, th) = host.get_texture_parms(self.pause_icon_id);
+        let mut x = (self.scr_info.iWidth - tw) >> 1;
+        let mut y = (self.scr_info.iHeight - th) >> 1;
+        x = (x as f32 * self.x_scale()) as i32;
+        y = (y as f32 * self.y_scale()) as i32;
+        let w = (tw as f32 * self.x_scale()) as i32;
+        let h = (th as f32 * self.y_scale()) as i32;
+        host.color4ub(255, 255, 255, 255);
+        host.set_render_mode(kRenderTransTexture);
+        host.draw_stretch_pic(x as f32, y as f32, w as f32, h as f32, 0.0, 0.0, 1.0, 1.0, self.pause_icon_id);
+    }
+
+    /// CL_DrawHUD (1021) с рендером.
+    pub fn CL_DrawHUD(&mut self, host: &mut dyn EngineHost, state: i32) {
+        let state = cl_draw_hud_state(state, self.video_prepped, self.refdef_paused);
+        match state {
+            x if x == CL_ACTIVE => {
+                self.CL_DrawScreenFade(host);
+                self.CL_DrawCrosshair(host);
+                self.CL_DrawCenterPrint(host);
+                let (t, i) = (self.time, self.refdef_intermission);
+                host.dll_redraw(t, i);
+            }
+            x if x == CL_PAUSED => {
+                self.CL_DrawScreenFade(host);
+                self.CL_DrawCrosshair(host);
+                self.CL_DrawCenterPrint(host);
+                let (t, i) = (self.time, self.refdef_intermission);
+                host.dll_redraw(t, i);
+                self.CL_DrawPause(host);
+            }
+            x if x == CL_LOADING => {
+                let p = self.scr_loading;
+                self.CL_DrawLoading(host, p);
+            }
+            x if x == CL_CHANGELEVEL => {
+                if self.draw_changelevel {
+                    self.CL_DrawLoading(host, 100.0);
+                    self.draw_changelevel = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- user messages (1057/1066/1543) ----------
+    fn msg_entry(&self, i: usize) -> ClUserMessage {
+        self.msg.get(i).cloned().unwrap_or_default()
+    }
+    fn msg_set(&mut self, i: usize, m: ClUserMessage) {
+        if self.msg.len() <= i { self.msg.resize(i + 1, ClUserMessage::default()); }
+        self.msg[i] = m;
+    }
+    /// CL_ClearUserMessage (1057).
+    /// BUG(original): условие `Q_strcmp(name, pszName)` ненулево при НЕсовпадении
+    /// имён — чистятся записи с тем же svc_num, но ДРУГИМ именем. Сохранено как есть.
+    pub fn CL_ClearUserMessage(&mut self, psz_name: &str, svc_num: i32) {
+        for i in 0..MAX_USER_MESSAGES {
+            let e = self.msg_entry(i);
+            if e.name.is_empty() { break; }
+            if e.number == svc_num && e.name != psz_name {
+                let mut ne = e.clone();
+                ne.number = 0;
+                self.msg_set(i, ne);
+            }
+        }
+    }
+    /// CL_LinkUserMessage (1066). Host_Error в C = abort; здесь — запись в
+    /// `last_host_error` и false (интегратор обязан проверять).
+    pub fn CL_LinkUserMessage(&mut self, psz_name: &str, svc_num: i32, i_size: i32) -> bool {
+        if psz_name.is_empty() {
+            self.host_error("CL_LinkUserMessage: bad message name\n".into());
+            return false;
+        }
+        if svc_num < SVC_LASTMSG {
+            self.host_error(format!("CL_LinkUserMessage: tried to hook a system message \"svc{}\"\n", svc_num));
+            return false;
+        }
+        for i in 0..MAX_USER_MESSAGES {
+            let e = self.msg_entry(i);
+            if e.name.is_empty() {
+                // новая запись в i
+                let mut ne = e.clone();
+                ne.name = trunc_str(psz_name, 32);
+                ne.number = svc_num;
+                ne.size = i_size;
+                self.msg_set(i, ne);
+                self.CL_ClearUserMessage(psz_name, svc_num);
+                return true;
+            }
+            if e.name == psz_name {
+                let mut ne = e.clone();
+                ne.number = svc_num;
+                ne.size = i_size;
+                self.msg_set(i, ne);
+                self.CL_ClearUserMessage(psz_name, svc_num);
+                return true;
+            }
+        }
+        self.host_error("CL_LinkUserMessage: MAX_USER_MESSAGES hit!\n".into());
+        false
+    }
+    /// pfnHookUserMsg (1543): 1 = ok/уже был, 0 = отказ.
+    pub fn pfnHookUserMsg(&mut self, psz_name: &str, has_fn: bool) -> i32 {
+        if psz_name.is_empty() || !has_fn { return 0; }
+        for i in 0..MAX_USER_MESSAGES {
+            let e = self.msg_entry(i);
+            if e.name.is_empty() {
+                let mut ne = e.clone();
+                ne.name = trunc_str(psz_name, 32);
+                ne.has_hook = true;
+                self.msg_set(i, ne);
+                return 1;
+            }
+            if e.name == psz_name { return 1; }
+        }
+        self.host_error("HookUserMsg: MAX_USER_MESSAGES hit!\n".into());
+        0
+    }
+
+    // ---------- edicts lifecycle (1102-1167) ----------
+    /// CL_FreeEntity (1102).
+    pub fn CL_FreeEntity(&self, host: &mut dyn EngineHost, ent: usize) {
+        host.remove_efrags(ent);
+        host.kill_dead_beams(ent);
+    }
+    /// CL_ClearWorld (1109).
+    pub fn CL_ClearWorld(&mut self) {
+        if self.entities.is_empty() { self.entities.push(ClEntity::default()); }
+        self.entities_present = true;
+        self.entities[0].modelindex = 1;
+        self.entities[0].solid = SOLID_BSP;
+        self.entities[0].movetype = MOVETYPE_PUSH;
+        self.entities[0].index = 0;
+        self.ds.cull_mode = GL_FRONT;
+        self.num_statics = 0;
+    }
+    /// CL_InitEdicts (1122): нет mempool → false (в C просто return).
+    /// BACKUP выбирается по maxclients==1.
+    pub fn CL_InitEdicts(&mut self, host: &mut dyn EngineHost) -> bool {
+        if self.entities_present { return false; } // ASSERT(entities==NULL)
+        if !self.mempool_present { return false; }
+        let backup = if self.maxclients == 1 { SINGLEPLAYER_BACKUP } else { MULTIPLAYER_BACKUP };
+        self.packet_entities_count = backup * 64;
+        self.entities = vec![ClEntity::default(); self.max_entities.max(0) as usize];
+        self.entities_present = true;
+        self.static_entities_present = true;
+        self.num_statics = 0;
+        if (self.max_remap_infos - 1) != self.max_entities {
+            host.clear_all_remaps();
+            self.max_remap_infos = self.max_entities + 1;
+        }
+        true
+    }
+    /// CL_FreeEdicts (1143).
+    pub fn CL_FreeEdicts(&mut self) {
+        self.entities.clear();
+        self.entities_present = false;
+        self.static_entities_present = false;
+        self.packet_entities_count = 0;
+        self.num_statics = 0;
+    }
+    /// CL_ClearEdicts (1159).
+    /// BUG(original): `if(entities != NULL) return;` — при живых эдиктах
+    /// функция ничего не делает; инициализирует только отсутствующие.
+    pub fn CL_ClearEdicts(&mut self, host: &mut dyn EngineHost) {
+        if self.entities_present { return; }
+        self.max_entities = 2;
+        self.CL_InitEdicts(host);
+    }
+}
+
+fn w_full_or(_x: i32, w: i32) -> f32 { w as f32 }
+
+
+
+

@@ -1,0 +1,14 @@
+[package]
+name = "w3_b171"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# C: #ifdef CS16CLIENT -> UI_BIG_CHAR_WIDTH/HEIGHT = 25/50 (иначе 20/40)
+cs16client = []
+# C: #ifdef CLIENT_DLL -> QM_DEFAULTFONT = 1 (иначе 0)
+client_dll = []
+# C: #ifdef MAINUI_RENDER_PICBUTTON_TEXT -> QM_LIGHTBLUR / QM_HEAVYBLUR
+mainui_render_picbutton_text = []
+
+[dependencies]

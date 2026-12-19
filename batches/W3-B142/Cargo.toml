@@ -1,0 +1,12 @@
+[package]
+name = "w3_b142"
+version = "0.1.0"
+edition = "2021"
+
+# Mirrors the C++ compile-time gate `#ifndef XASH_DISABLE_FWGS_EXTENSIONS`:
+# when enabled, `GiveTextAPI` is not exported and `GetMenuAPI` does not
+# zero the text-funcs table.
+[features]
+disable-fwgs-extensions = []
+
+[dependencies]

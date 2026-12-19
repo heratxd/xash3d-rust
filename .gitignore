@@ -1,0 +1,22 @@
+# build artifacts
+target/
+Cargo.lock
+**/target/
+
+# C reference clone (not part of this repo)
+xash3d/
+
+# game assets / local data — never commit
+*.bsp
+*.wad
+*.mdl
+*.spr
+*.tga
+*.bmp
+*.wav
+*.mp3
+*.dll
+*.so
+
+# logs / local reports
+*.log

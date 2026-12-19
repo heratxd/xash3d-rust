@@ -1,0 +1,2570 @@
+//! Port of Xash3D MainUI `BaseMenu.cpp` / `BaseMenu.h` (framework only).
+//!
+//! C++ virtuals / engine callbacks are behind local traits:
+//! - [`WindowStack`] — `CWindowStack` (WindowSystem.h, **dedup**);
+//! - [`FontBackend`] — `CFontManager` subset (`g_FontMgr`, **dedup**);
+//! - [`UiBackend`] — `EngFuncs` + `gpGlobals` + misc UI globals used here.
+//! Pure layout / logic (scaling, cursor, rects, string wrapping, colour
+//! and background-map list parsing, event routing) is implemented for real.
+//! Render / engine calls go exclusively through the traits.
+//!
+//! Deviations forced by Rust ownership (documented, see SUMMARY.md):
+//! - the C++ globals `uiStatic`, `gMenu`, `g_bCursorDown`, `cursorDY`,
+//!   colour globals and function-statics become fields of [`UiStatic`];
+//! - the `CMenuEntry` linked list (`s_pEntries`) becomes [`MenuRegistry`]
+//!   (still head-insertion, i.e. last registered runs first);
+//! - `bgmaps[32][80]` becomes `Vec<String>` capped at [`UI_MAX_BGMAPS`]
+//!   entries of 79 chars.
+
+use std::sync::OnceLock;
+use std::time::Instant;
+
+// ============================ constants (BaseMenu.h) ============================
+
+pub const UI_MAX_MENUDEPTH: usize = 64;
+pub const UI_MAX_MENUITEMS: usize = 64;
+pub const UI_PULSE_DIVISOR: f32 = 75.0;
+pub const UI_MAXGAMES: usize = 1024;
+pub const UI_MAX_BGMAPS: usize = 32;
+pub const MAX_HINT_TEXT: usize = 512;
+pub const UI_BUTTONS_WIDTH: i32 = 240;
+pub const UI_BUTTONS_HEIGHT: i32 = 40;
+
+/// Dialogs are 640px wide: `DLG_X = ((uiStatic.width - 640) / 2 - 192)`.
+pub fn dlg_x(st: &UiStatic) -> i32 {
+    (st.width - 640) / 2 - 192
+}
+
+// button / arrow pictures (BaseMenu.h)
+pub const UI_DESCEND: &str = "gfx/shell/down";
+pub const UI_ASCEND: &str = "gfx/shell/up";
+pub const UI_LEFTARROW: &str = "gfx/shell/larrowdefault";
+pub const UI_LEFTARROWFOCUS: &str = "gfx/shell/larrowflyover";
+pub const UI_LEFTARROWPRESSED: &str = "gfx/shell/larrowpressed";
+pub const UI_RIGHTARROW: &str = "gfx/shell/rarrowdefault";
+pub const UI_RIGHTARROWFOCUS: &str = "gfx/shell/rarrowflyover";
+pub const UI_RIGHTARROWPRESSED: &str = "gfx/shell/rarrowpressed";
+pub const UI_UPARROW: &str = "gfx/shell/uparrowd";
+pub const UI_UPARROWFOCUS: &str = "gfx/shell/uparrowf";
+pub const UI_UPARROWPRESSED: &str = "gfx/shell/uparrowp";
+pub const UI_DOWNARROW: &str = "gfx/shell/dnarrowd";
+pub const UI_DOWNARROWFOCUS: &str = "gfx/shell/dnarrowf";
+pub const UI_DOWNARROWPRESSED: &str = "gfx/shell/dnarrowp";
+
+// sounds (non-CS16CLIENT build, BaseMenu.cpp)
+pub const UI_SOUND_IN: &str = "media/launch_upmenu1.wav";
+pub const UI_SOUND_OUT: &str = "media/launch_dnmenu1.wav";
+pub const UI_SOUND_LAUNCH: &str = "media/launch_select2.wav";
+pub const UI_SOUND_ROLLOVER: &str = "";
+pub const UI_SOUND_GLOW: &str = "media/launch_glow1.wav";
+pub const UI_SOUND_BUZZ: &str = "media/launch_deny2.wav";
+pub const UI_SOUND_KEY: &str = "media/launch_select1.wav";
+pub const UI_SOUND_REMOVE_KEY: &str = "media/launch_deny1.wav";
+pub const UI_SOUND_MOVE: &str = ""; // Xash3D does not use move sound
+pub const UI_SOUND_NULL: &str = "";
+
+// default colours (ARGB-style packed, BaseMenu.cpp)
+pub const UI_COLOR_HELP: u32 = 0xFF7F7F7F;
+pub const UI_PROMPT_BG_COLOR: u32 = 0xFF383838;
+pub const UI_PROMPT_TEXT_COLOR: u32 = 0xFFF0B418;
+pub const UI_PROMPT_FOCUS_COLOR: u32 = 0xFFFFFF00;
+pub const UI_INPUT_TEXT_COLOR: u32 = 0xFFF0B418;
+pub const UI_INPUT_BG_COLOR: u32 = 0x80383838;
+pub const UI_INPUT_FG_COLOR: u32 = 0xFF555555;
+pub const UI_COLOR_WHITE: u32 = 0xFFFFFFFF;
+pub const UI_COLOR_DK_GREY: u32 = 0x80404040;
+pub const UI_COLOR_BLACK: u32 = 0x80000000;
+pub const UI_COLOR_CONSOLE: u32 = 0xFFF0B418;
+
+/// Colour presets for `^N` colour strings (BaseMenu.cpp `g_iColorTable`).
+pub const COLOR_TABLE: [u32; 8] = [
+    0xFF000000, // black
+    0xFFFF0000, // red
+    0xFF00FF00, // green
+    0xFFFFFF00, // yellow
+    0xFF0000FF, // blue
+    0xFF00FFFF, // cyan
+    0xFFF0B418, // dialog/button letters
+    0xFFFFFFFF, // white
+];
+
+// engine key constants used here (keydefs.h / Primitive.h, dedup)
+pub const K_MOUSE1: i32 = 241;
+pub const KEY_CONSOLE: i32 = 0;
+pub const KEY_GAME: i32 = 1;
+pub const KEY_MENU: i32 = 2;
+
+// update page pseudo-URLs (engine/menu_int.h, dedup)
+pub const PLATFORM_UPDATE_PAGE: &str = "PlatformUpdatePage";
+pub const GENERIC_UPDATE_PAGE: &str = "GenericUpdatePage";
+/// Used instead when built with `XASH_DISABLE_FWGS_EXTENSIONS`.
+pub const FALLBACK_UPDATE_PAGE: &str = "https://github.com/FWGS/xash3d/releases/latest";
+
+// alignment flags (Primitive.h QM_*, dedup)
+pub const QM_TOP: u32 = 1 << 0;
+pub const QM_BOTTOM: u32 = 1 << 1;
+pub const QM_LEFT: u32 = 1 << 2;
+pub const QM_RIGHT: u32 = 1 << 3;
+pub const QM_CENTER: u32 = 0;
+pub const QM_TOPLEFT: u32 = QM_TOP | QM_LEFT;
+pub const QM_TOPRIGHT: u32 = QM_TOP | QM_RIGHT;
+pub const QM_BOTTOMLEFT: u32 = QM_BOTTOM | QM_LEFT;
+pub const QM_BOTTOMRIGHT: u32 = QM_BOTTOM | QM_RIGHT;
+pub const QM_ALL_EDGES: u32 = QM_TOP | QM_BOTTOM | QM_LEFT | QM_RIGHT;
+
+// item flags subset actually read by BaseMenu (Primitive.h QMF_*, dedup)
+pub const QMF_GRAYED: u32 = 1 << 1;
+pub const QMF_HASMOUSEFOCUS: u32 = 1 << 6;
+
+/// Render modes (Primitive.h `ERenderMode`, dedup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ERenderMode {
+    DrawNormal = 0,
+    DrawHoles = 1,
+    DrawTrans = 2,
+    DrawAdditive = 3,
+}
+pub use ERenderMode::*;
+
+/// Text flags (BaseMenu.h `ETextFlags`).
+pub mod text_flags {
+    pub const FORCECOL: u32 = 1 << 0;
+    pub const SHADOW: u32 = 1 << 1;
+    pub const NOSIZELIMIT: u32 = 1 << 2;
+    pub const ADDITIVE: u32 = 1 << 3;
+}
+
+// btns_main.bmp button ids (BtnsBMPTable.h `EDefaultBtns`, dedup)
+pub const PC_NEW_GAME: i32 = 0;
+pub const PC_RESUME_GAME: i32 = 1;
+pub const PC_HAZARD_COURSE: i32 = 2;
+pub const PC_CONFIG: i32 = 3;
+pub const PC_LOAD_GAME: i32 = 4;
+pub const PC_SAVE_LOAD_GAME: i32 = 5;
+pub const PC_VIEW_README: i32 = 6;
+pub const PC_QUIT: i32 = 7;
+pub const PC_MULTIPLAYER: i32 = 8;
+pub const PC_EASY: i32 = 9;
+pub const PC_MEDIUM: i32 = 10;
+pub const PC_DIFFICULT: i32 = 11;
+pub const PC_SAVE_GAME: i32 = 12;
+pub const PC_LOAD_GAME2: i32 = 13;
+pub const PC_CANCEL: i32 = 14;
+pub const PC_GAME_OPTIONS: i32 = 15;
+pub const PC_VIDEO: i32 = 16;
+pub const PC_AUDIO: i32 = 17;
+pub const PC_CONTROLS: i32 = 18;
+pub const PC_DONE: i32 = 19;
+pub const PC_QUICKSTART: i32 = 20;
+pub const PC_USE_DEFAULTS: i32 = 21;
+pub const PC_OK: i32 = 22;
+pub const PC_VID_OPT: i32 = 23;
+pub const PC_VID_MODES: i32 = 24;
+pub const PC_ADV_CONTROLS: i32 = 25;
+pub const PC_ORDER_HL: i32 = 26;
+pub const PC_DELETE: i32 = 27;
+pub const PC_INET_GAME: i32 = 28;
+pub const PC_CHAT_ROOMS: i32 = 29;
+pub const PC_LAN_GAME: i32 = 30;
+pub const PC_CUSTOMIZE: i32 = 31;
+pub const PC_SKIP: i32 = 32;
+pub const PC_EXIT: i32 = 33;
+pub const PC_CONNECT: i32 = 34;
+pub const PC_REFRESH: i32 = 35;
+pub const PC_FILTER: i32 = 36;
+pub const PC_FILTER2: i32 = 37;
+pub const PC_CREATE: i32 = 38;
+pub const PC_CREATE_GAME: i32 = 39;
+pub const PC_CHAT_ROOMS2: i32 = 40;
+pub const PC_LIST_ROOMS: i32 = 41;
+pub const PC_SEARCH: i32 = 42;
+pub const PC_SERVERS: i32 = 43;
+pub const PC_JOIN: i32 = 44;
+pub const PC_FIND: i32 = 45;
+pub const PC_CREATE_ROOM: i32 = 46;
+pub const PC_JOIN_GAME: i32 = 47;
+pub const PC_SEARCH_GAMES: i32 = 48;
+pub const PC_FIND_GAME: i32 = 49;
+pub const PC_START_GAME: i32 = 50;
+pub const PC_VIEW_GAME_INFO: i32 = 51;
+pub const PC_UPDATE: i32 = 52;
+pub const PC_ADD_SERVER: i32 = 53;
+pub const PC_DISCONNECT: i32 = 54;
+pub const PC_CONSOLE: i32 = 55;
+pub const PC_CONTENT_CONTROL: i32 = 56;
+pub const PC_UPDATE2: i32 = 57;
+pub const PC_VISIT_WON: i32 = 58;
+pub const PC_PREVIEWS: i32 = 59;
+pub const PC_ADV_OPT: i32 = 60;
+pub const PC_3DINFO_SITE: i32 = 61;
+pub const PC_CUSTOM_GAME: i32 = 62;
+pub const PC_ACTIVATE: i32 = 63;
+pub const PC_INSTALL: i32 = 64;
+pub const PC_VISIT_WEB_SITE: i32 = 65;
+pub const PC_REFRESH_LIST: i32 = 66;
+pub const PC_DEACTIVATE: i32 = 67;
+pub const PC_ADV_OPT2: i32 = 68;
+pub const PC_SPECTATE_GAME: i32 = 69;
+pub const PC_SPECTATE_GAMES: i32 = 70;
+pub const PC_BUTTONCOUNT: usize = 71;
+
+// ============================ dedup minimal types ============================
+
+/// Font handle (FontManager.h: `typedef int HFont`). **dedup**
+pub type HFont = i32;
+/// Picture handle (engine `HIMAGE`). **dedup**; `0` means invalid.
+pub type HImage = i32;
+
+// DEDUP wave2-retry: канон `xtypes::{Point, Size, Rect}` (Primitive.h).
+pub use xtypes::{Point, Rect, Size};
+
+/// `Rect::IsInside(b)` (`Primitive.h`): `outer` полностью содержит `inner`
+/// (включительно по краям). Локальный хелпер вместо бывшего inherent
+/// `Rect::is_inside(&Rect)`: у канона `Rect::is_inside` принимает `Point`.
+pub fn rect_contains(outer: &Rect, inner: &Rect) -> bool {
+    let (l1, r1) = (outer.pt, Point::new(outer.pt.x + outer.sz.w, outer.pt.y + outer.sz.h));
+    let (l2, r2) = (inner.pt, Point::new(inner.pt.x + inner.sz.w, inner.pt.y + inner.sz.h));
+    l2.x >= l1.x && r2.x <= r1.x && l2.y >= l1.y && r2.y <= r1.y
+}
+
+// ---- colour packing helpers (Utils.h, dedup) ----
+
+pub const fn pack_rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+pub const fn pack_rgb(r: u32, g: u32, b: u32) -> u32 {
+    pack_rgba(r, g, b, 0xFF)
+}
+pub fn unpack_rgba(c: u32) -> (i32, i32, i32, i32) {
+    let (r, g, b) = unpack_rgb(c);
+    (r, g, b, ((c & 0xFF00_0000) >> 24) as i32)
+}
+pub fn unpack_rgb(c: u32) -> (i32, i32, i32) {
+    (
+        ((c & 0x00FF_0000) >> 16) as i32,
+        ((c & 0x0000_FF00) >> 8) as i32,
+        (c & 0xFF) as i32,
+    )
+}
+/// C++: `(ulRGB) | (ulAlpha << 24)` — note OR, not replace.
+pub const fn pack_alpha(rgb: u32, alpha: u32) -> u32 {
+    rgb | (alpha << 24)
+}
+pub const fn unpack_alpha(c: u32) -> u32 {
+    (c & 0xFF00_0000) >> 24
+}
+pub const fn color_index(c: u8) -> usize {
+    ((c.wrapping_sub(b'0')) & 7) as usize
+}
+/// `^<digit>` colour-string escape at `bytes[i]` (Utils.h `IsColorString`).
+pub fn is_color_string_at(bytes: &[u8], i: usize) -> bool {
+    i + 1 < bytes.len() && bytes[i] == b'^' && bytes[i + 1].is_ascii_digit()
+}
+
+/// `bound(min, num, max)` macro from Primitive.h (dedup).
+pub fn bound<T: PartialOrd + Copy>(min: T, num: T, max: T) -> T {
+    if num >= min {
+        if num < max { num } else { max }
+    } else {
+        min
+    }
+}
+
+/// C `atoi`: leading space/sign/digits, stops at first non-digit, else 0.
+pub fn atoi_c(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    let mut any = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        v = v * 10 + (b[i] - b'0') as i64;
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return 0;
+    }
+    let v = if neg { -v } else { v };
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// `COM_ExtractExtension` (BaseMenu.cpp): after last '.', or whole string.
+pub fn com_extract_extension(s: &str) -> &str {
+    match s.rfind('.') {
+        Some(i) => &s[i + 1..],
+        None => s,
+    }
+}
+
+/// Monotonic seconds (BaseMenu.cpp `Sys_DoubleTime`, Linux/glibc variant).
+pub fn sys_double_time() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// Minimal `COM_ParseFile`-style tokenizer: whitespace separated tokens,
+/// `"quoted"` tokens, `{`/`}`/`;` singletons, `//` and `/* */` comments.
+/// Exact engine semantics (bracket handling etc.) — **NEEDS** verification
+/// against `COM_ParseFile` in the engine batch; sufficient for colors.lst
+/// and chapterbackgrounds.txt.
+pub fn tokenize_config(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else if c == b'"' {
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i] != b'"' {
+                i += 1;
+            }
+            out.push(text[start..i].to_string());
+            if i < b.len() {
+                i += 1; // closing quote
+            }
+        } else if c == b'{' || c == b'}' || c == b';' {
+            out.push((c as char).to_string());
+            i += 1;
+        } else {
+            let start = i;
+            while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'"' {
+                if b[i] == b'/' && i + 1 < b.len() && (b[i + 1] == b'/' || b[i + 1] == b'*') {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start {
+                out.push(text[start..i].to_string());
+            }
+        }
+    }
+    out
+}
+
+/// `GAMEINFO` subset (common/gameinfo.h, **dedup**; only fields read here
+/// plus the full fixed layout names are kept).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GameInfo {
+    pub gamefolder: String,
+    pub startmap: String,
+    pub trainmap: String,
+    pub title: String,
+    pub version: String,
+    pub flags: i16,
+    pub game_url: String,
+    pub update_url: String,
+    pub type_: String,
+    pub date: String,
+    pub size: String,
+    pub gamemode: i32,
+}
+
+// ============================ window stack (dedup) ============================
+
+/// `CWindowStack` interface (WindowSystem.h). **dedup**: the real stack
+/// lives in the WindowSystem batch; this trait is the surface BaseMenu uses.
+pub trait WindowStack {
+    fn is_active(&self) -> bool;
+    fn count(&self) -> usize;
+    fn clean(&mut self);
+    fn vid_init(&mut self, first_time: bool);
+    fn update(&mut self);
+    fn key_down_event(&mut self, key: i32);
+    fn key_up_event(&mut self, key: i32);
+    fn char_event(&mut self, ch: i32);
+    fn mouse_event(&mut self, x: i32, y: i32);
+    fn input_method_resized(&mut self);
+}
+
+/// Minimal real stack: a count of windows plus the active index and the
+/// current item's flags/visibility (read by `UI_DrawMouseCursor`).
+/// Event counters are test instrumentation.
+#[derive(Debug, Clone, Default)]
+pub struct SimpleWindowStack {
+    pub count: usize,
+    pub active: Option<usize>,
+    pub current_flags: u32,
+    pub current_visible: bool,
+    pub updates: u32,
+    pub key_downs: u32,
+    pub key_ups: u32,
+    pub chars: u32,
+    pub mouse_events: u32,
+    pub vid_inits: u32,
+    pub input_resizes: u32,
+}
+impl SimpleWindowStack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Push a window; returns its index and makes it active.
+    pub fn add(&mut self) -> usize {
+        let idx = self.count;
+        self.count += 1;
+        self.active = Some(idx);
+        idx
+    }
+    pub fn remove_last(&mut self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        self.count -= 1;
+        self.active = if self.count == 0 { None } else { Some(self.count - 1) };
+        true
+    }
+}
+impl WindowStack for SimpleWindowStack {
+    fn is_active(&self) -> bool {
+        self.count > 0 // C++: !stack.IsEmpty()
+    }
+    fn count(&self) -> usize {
+        self.count
+    }
+    fn clean(&mut self) {
+        self.count = 0;
+        self.active = None;
+    }
+    fn vid_init(&mut self, _first_time: bool) {
+        self.vid_inits += 1;
+    }
+    fn update(&mut self) {
+        self.updates += 1;
+    }
+    fn key_down_event(&mut self, _key: i32) {
+        self.key_downs += 1;
+    }
+    fn key_up_event(&mut self, _key: i32) {
+        self.key_ups += 1;
+    }
+    fn char_event(&mut self, _ch: i32) {
+        self.chars += 1;
+    }
+    fn mouse_event(&mut self, _x: i32, _y: i32) {
+        self.mouse_events += 1;
+    }
+    fn input_method_resized(&mut self) {
+        self.input_resizes += 1;
+    }
+}
+
+// ============================ font backend (dedup) ============================
+
+/// Stateful UTF-8 byte decoder mirroring `EngFuncs::UtfProcessChar`
+/// (0 resets / returns 0; complete codepoints returned; invalid -> 0).
+#[derive(Debug, Clone, Default)]
+pub struct UtfDecoder {
+    remaining: u8,
+    code: u32,
+    min: u32,
+}
+impl UtfDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn process(&mut self, byte: u8) -> i32 {
+        if byte == 0 {
+            self.remaining = 0;
+            self.code = 0;
+            self.min = 0;
+            return 0;
+        }
+        if self.remaining == 0 {
+            if byte < 0x80 {
+                return byte as i32;
+            }
+            let (rem, min, code) = if byte >= 0xF0 {
+                (3, 0x10000, (byte & 0x07) as u32)
+            } else if byte >= 0xE0 {
+                (2, 0x800, (byte & 0x0F) as u32)
+            } else if byte >= 0xC0 {
+                (1, 0x80, (byte & 0x1F) as u32)
+            } else {
+                return 0; // stray continuation / invalid lead
+            };
+            self.remaining = rem;
+            self.min = min;
+            self.code = code;
+            return 0;
+        }
+        if byte & 0xC0 != 0x80 {
+            self.remaining = 0;
+            self.code = 0;
+            self.min = 0;
+            return 0;
+        }
+        self.code = (self.code << 6) | (byte & 0x3F) as u32;
+        self.remaining -= 1;
+        if self.remaining > 0 {
+            return 0;
+        }
+        let c = self.code;
+        let min = self.min;
+        self.code = 0;
+        self.min = 0;
+        if c < min || (0xD800..0xE000).contains(&c) || c > 0x10_FFFF {
+            return 0; // overlong / surrogate / out of range
+        }
+        c as i32
+    }
+}
+
+/// `CFontManager` subset used by `UI_DrawString` (FontManager.h, **dedup**).
+/// All methods have defaults so test doubles / null backends stay tiny;
+/// defaults are ASCII-only metrics (width = charH/2).
+pub trait FontBackend {
+    fn vid_init(&mut self) {}
+    /// Cached width of `"..."` for the font (C++ has no charH here).
+    /// Default 0 = no ellipsis budget; real backends override.
+    fn ellipsis_wide(&mut self, _font: HFont) -> i32 {
+        0
+    }
+    fn char_width_scaled(&mut self, _font: HFont, _ch: i32, char_h: i32) -> i32 {
+        char_h / 2
+    }
+    fn draw_character(
+        &mut self,
+        font: HFont,
+        ch: i32,
+        pt: Point,
+        char_h: i32,
+        color: u32,
+        additive: bool,
+    ) -> i32 {
+        let w = self.char_width_scaled(font, ch, char_h);
+        let _ = (pt, color, additive);
+        w
+    }
+    /// `EngFuncs::UtfProcessChar`. Default: stateless ASCII passthrough;
+    /// real backends should embed a [`UtfDecoder`].
+    fn utf_process_char(&mut self, byte: u8) -> i32 {
+        if byte == 0 {
+            0
+        } else if byte < 0x80 {
+            byte as i32
+        } else {
+            0
+        }
+    }
+}
+
+// ============================ engine backend ============================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKind {
+    Normal,
+    No,
+}
+
+/// Everything BaseMenu.cpp takes from `EngFuncs` / `gpGlobals` / other
+/// MainUI units. All defaults are no-ops / zeroes; integrators override
+/// what they wire to the real engine.
+pub trait UiBackend: FontBackend {
+    // screen (gpGlobals scrWidth/scrHeight, as float like the C macros)
+    fn screen_width(&self) -> f32 {
+        800.0
+    }
+    fn screen_height(&self) -> f32 {
+        600.0
+    }
+    fn time(&self) -> f64 {
+        0.0 // gpGlobals->time
+    }
+    // pictures
+    fn pic_load(&mut self, _name: &str) -> HImage {
+        1
+    }
+    fn pic_set(&mut self, _h: HImage, _r: i32, _g: i32, _b: i32, _a: i32) {}
+    fn pic_draw(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn pic_draw_trans(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn pic_draw_additive(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn pic_draw_holes(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn fill_rgba(&mut self, _x: i32, _y: i32, _w: i32, _h: i32, _r: i32, _g: i32, _b: i32, _a: i32) {}
+    // sound / misc engine
+    fn play_local_sound(&mut self, _name: &str) {}
+    fn start_sound(&mut self, name: &str) {
+        self.play_local_sound(name);
+    }
+    fn play_background_track(&mut self, _a: &str, _b: &str) {}
+    fn client_cmd(&mut self, _cmd: &str) {}
+    fn print_msg(&mut self, _msg: &str) {} // Con_Printf
+    fn shell_execute(&mut self, _url: &str) {}
+    fn set_cursor(&mut self, _kind: CursorKind) {}
+    fn set_console_default_color(&mut self, _r: i32, _g: i32, _b: i32) {}
+    fn random_long(&mut self, min: i32, _max: i32) -> i32 {
+        min
+    }
+    // state queries
+    fn client_in_game(&self) -> bool {
+        false
+    }
+    fn cl_is_active(&self) -> bool {
+        false
+    }
+    fn demo_playback(&self) -> bool {
+        false
+    }
+    fn get_cvar_float(&self, _name: &str) -> f32 {
+        0.0
+    }
+    fn get_cvar_string(&self, _name: &str) -> String {
+        String::new()
+    }
+    fn get_game_info(&self) -> GameInfo {
+        GameInfo::default()
+    }
+    // registration / keys
+    fn cvar_register(&mut self, _name: &str, _value: &str) {}
+    fn cmd_add_command(&mut self, _name: &str) {}
+    fn cmd_remove_command(&mut self, _name: &str) {}
+    fn create_maps_list(&mut self) {}
+    fn key_set_dest(&mut self, _dest: i32) {}
+    fn key_clear_states(&mut self) {}
+    // files
+    fn file_exists(&self, _path: &str) -> bool {
+        false
+    }
+    fn load_file_text(&self, _path: &str) -> Option<String> {
+        None
+    }
+    // other MainUI units called from here (dedup: their own batches)
+    fn main_menu(&mut self) {} // UI_Main_Menu
+    fn load_background(&mut self) {} // CMenuBackgroundBitmap::LoadBackground
+    fn load_bmp_buttons(&mut self) {} // UI_LoadBmpButtons
+    fn clear_button_stack(&mut self) {} // CMenuPicButton::ClearButtonStack
+    fn load_custom_strings(&mut self) {}
+    fn free_custom_strings(&mut self) {}
+    fn load_script_config(&mut self) {}
+    fn draw_final_credits(&mut self) {}
+    fn credits_active(&mut self) -> i32 {
+        0
+    }
+}
+
+/// Do-nothing backend (all trait defaults).
+#[derive(Debug, Default)]
+pub struct NullBackend;
+impl FontBackend for NullBackend {}
+impl UiBackend for NullBackend {}
+
+// ============================ colours / palette ============================
+
+/// The mutable colour globals of BaseMenu.cpp, grouped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiPalette {
+    pub help: u32,
+    pub prompt_bg: u32,
+    pub prompt_text: u32,
+    pub prompt_focus: u32,
+    pub input_text: u32,
+    pub input_bg: u32,
+    pub input_fg: u32,
+    pub white: u32,
+    pub dk_grey: u32,
+    pub black: u32,
+    pub console: u32,
+}
+impl Default for UiPalette {
+    fn default() -> Self {
+        Self {
+            help: UI_COLOR_HELP,
+            prompt_bg: UI_PROMPT_BG_COLOR,
+            prompt_text: UI_PROMPT_TEXT_COLOR,
+            prompt_focus: UI_PROMPT_FOCUS_COLOR,
+            input_text: UI_INPUT_TEXT_COLOR,
+            input_bg: UI_INPUT_BG_COLOR,
+            input_fg: UI_INPUT_FG_COLOR,
+            white: UI_COLOR_WHITE,
+            dk_grey: UI_COLOR_DK_GREY,
+            black: UI_COLOR_BLACK,
+            console: UI_COLOR_CONSOLE,
+        }
+    }
+}
+
+// ============================ menu entry registry ============================
+
+pub type MenuPrecacheFn = fn();
+pub type MenuShowFn = fn();
+
+/// `CMenuEntry` (BaseMenu.h): command + optional precache/show callbacks.
+#[derive(Debug, Clone)]
+pub struct MenuEntry {
+    pub command: String,
+    pub precache: Option<MenuPrecacheFn>,
+    pub show: Option<MenuShowFn>,
+}
+impl MenuEntry {
+    pub fn new(command: &str, precache: Option<MenuPrecacheFn>, show: Option<MenuShowFn>) -> Self {
+        Self { command: command.to_string(), precache, show }
+    }
+    pub fn command_only(command: &str, show: MenuShowFn) -> Self {
+        Self::new(command, None, Some(show))
+    }
+}
+
+/// `s_pEntries` linked list: registration prepends, so iteration order is
+/// reverse registration order (as in C++).
+#[derive(Debug, Clone, Default)]
+pub struct MenuRegistry {
+    entries: Vec<MenuEntry>,
+}
+impl MenuRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn register(&mut self, entry: MenuEntry) {
+        self.entries.insert(0, entry); // C++: m_pNext = s_pEntries; s_pEntries = this
+    }
+    pub fn add(&mut self, command: &str, precache: Option<MenuPrecacheFn>, show: Option<MenuShowFn>) {
+        self.register(MenuEntry::new(command, precache, show));
+    }
+    pub fn add_command(&mut self, command: &str, show: MenuShowFn) {
+        self.register(MenuEntry::command_only(command, show));
+    }
+    pub fn entries(&self) -> &[MenuEntry] {
+        &self.entries
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    /// Names `UI_Init` registers as console commands (non-empty + show set).
+    pub fn command_names(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|e| !e.command.is_empty() && e.show.is_some())
+            .map(|e| e.command.as_str())
+    }
+    pub fn precache_all(&self) {
+        for e in &self.entries {
+            if let Some(f) = e.precache {
+                f();
+            }
+        }
+    }
+    pub fn register_commands<B: UiBackend>(&self, eng: &mut B) {
+        for name in self.command_names() {
+            eng.cmd_add_command(name);
+        }
+    }
+    pub fn remove_commands<B: UiBackend>(&self, eng: &mut B) {
+        for name in self.command_names() {
+            eng.cmd_remove_command(name);
+        }
+    }
+}
+
+// ============================ CMenu / file dialog / update dialog ============================
+
+/// `class CMenu` (BaseMenu.h): holds the game info.
+#[derive(Debug, Clone, Default)]
+pub struct CMenu {
+    pub game_info: GameInfo,
+}
+impl CMenu {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// `UI_OpenUpdatePage` (BaseMenu.cpp).
+    pub fn open_update_page<B: UiBackend>(&self, eng: &mut B, engine: bool, prefer_store: bool) {
+        let url: &str = if engine || self.game_info.update_url.is_empty() {
+            // C++ macros PLATFORM_UPDATE_PAGE / GENERIC_UPDATE_PAGE;
+            // with XASH_DISABLE_FWGS_EXTENSIONS it uses FALLBACK_UPDATE_PAGE.
+            if prefer_store { PLATFORM_UPDATE_PAGE } else { GENERIC_UPDATE_PAGE }
+        } else {
+            &self.game_info.update_url
+        };
+        eng.shell_execute(url);
+    }
+}
+
+/// `uiFileDialogGlobal_t` (BaseMenu.h).
+#[derive(Debug, Default)]
+pub struct UiFileDialogGlobal {
+    pub patterns: Vec<String>, // capped at 32, each truncated to 255 chars
+    pub result: String,
+    pub valid: bool,
+    pub callback: Option<fn(bool)>,
+    pub preview: bool,
+}
+impl UiFileDialogGlobal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn npatterns(&self) -> usize {
+        self.patterns.len()
+    }
+    pub fn add_pattern(&mut self, p: &str) -> bool {
+        if self.patterns.len() >= 32 {
+            return false;
+        }
+        self.patterns.push(p.chars().take(255).collect());
+        true
+    }
+    pub fn set_result(&mut self, r: &str) {
+        self.result = r.chars().take(255).collect();
+    }
+}
+
+/// State of `UI_UpdateDialog_f`'s static `CMenuYesNoMessageBox` and its
+/// static `ignore` / `preferStore` flags (BaseMenu.cpp). The message box
+/// widget itself is another batch (**dedup**); only the logic lives here.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateDialog {
+    pub ignore: bool,
+    pub prefer_store: bool,
+    pub message: String,
+    pub positive_text: String,
+    pub negative_text: String,
+    pub shown: bool,
+}
+impl UpdateDialog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// `UI_UpdateDialog_f`: returns false (and shows nothing) when ignored.
+    pub fn show(&mut self, argv1: &str) -> bool {
+        if self.ignore {
+            self.shown = false;
+            return false;
+        }
+        self.prefer_store = argv1 != "nostore";
+        self.message = "A new update is available.\nPress Update to open download page.".to_string();
+        self.positive_text = "Update".to_string(); // PC_UPDATE
+        self.negative_text = "Later".to_string(); // PC_CANCEL
+        self.shown = true;
+        true
+    }
+    pub fn on_positive<B: UiBackend>(&mut self, eng: &mut B, menu: &CMenu) {
+        let prefer = self.prefer_store;
+        self.shown = false;
+        menu.open_update_page(eng, true, prefer);
+    }
+    pub fn on_negative(&mut self) {
+        self.ignore = true;
+        self.shown = false;
+    }
+}
+
+// ============================ UiStatic (uiStatic_t) ============================
+
+/// `uiStatic_t` + the BaseMenu.cpp globals/statics, owned. Field types keep
+/// the C++ meanings (`first_draw`, `hide_cursor`, … stay `i32`).
+#[derive(Debug)]
+pub struct UiStatic {
+    pub menu: SimpleWindowStack,
+    pub client: SimpleWindowStack,
+    pub bgmaps: Vec<String>,
+    pub bgmapcount: i32,
+    pub h_font: HImage, // legacy qfont
+    pub h_default_font: HFont,
+    pub h_small_font: HFont,
+    pub h_big_font: HFont,
+    pub h_console_font: HFont,
+    pub h_bold_font: HFont,
+    pub m_f_demos_played: bool,
+    pub m_f_no_old_background: bool,
+    pub m_i_old_menu_depth: i32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub outline_width: i32,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub real_time: i32,
+    pub first_draw: i32,
+    pub enter_sound: f32,
+    pub mouse_in_rect: i32,
+    pub hide_cursor: i32,
+    pub framecount: i32,
+    pub initialized: i32,
+    pub buttons_pics: [HImage; PC_BUTTONCOUNT],
+    pub buttons_width: i32,
+    pub buttons_height: i32,
+    pub buttons_draw_width: i32,
+    pub buttons_draw_height: i32,
+    pub width: i32,
+    pub text_input: bool,
+    pub enable_alpha_factor: bool,
+    pub alpha_factor: f32,
+    pub x_offset: i32,
+    pub y_offset: i32,
+    pub is_forked_engine: bool,
+    pub need_map_list_update: bool,
+    pub next_frame_active: bool,
+    // --- globals/statics of BaseMenu.cpp, as instance fields ---
+    pub colors: UiPalette,
+    pub cursor_down: bool, // g_bCursorDown
+    pub cursor_dy: f32,    // cursorDY (touch scroll)
+    pub update_dialog: UpdateDialog,
+    load_stuff_done: bool,          // static `loadStuff` in UI_UpdateMenu
+    background_map_first: bool,     // static `first` in UI_StartBackGroundMap
+    music_first: bool,              // static `first` in UI_UpdateMenu firstDraw
+    prev_cursor_down: bool,         // static `prevDown` in UI_MouseMove (never reset in C++)
+}
+
+impl Default for UiStatic {
+    fn default() -> Self {
+        Self {
+            menu: SimpleWindowStack::new(),
+            client: SimpleWindowStack::new(),
+            bgmaps: Vec::new(),
+            bgmapcount: 0,
+            h_font: 0,
+            h_default_font: 0,
+            h_small_font: 0,
+            h_big_font: 0,
+            h_console_font: 0,
+            h_bold_font: 0,
+            m_f_demos_played: false,
+            m_f_no_old_background: false,
+            m_i_old_menu_depth: 0,
+            scale_x: 0.0,
+            scale_y: 0.0,
+            outline_width: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            real_time: 0,
+            first_draw: 0,
+            enter_sound: 0.0,
+            mouse_in_rect: 0,
+            hide_cursor: 0,
+            framecount: 0,
+            initialized: 0,
+            buttons_pics: [0; PC_BUTTONCOUNT],
+            buttons_width: 0,
+            buttons_height: 0,
+            buttons_draw_width: 0,
+            buttons_draw_height: 0,
+            width: 0,
+            text_input: false,
+            enable_alpha_factor: false,
+            alpha_factor: 0.0,
+            x_offset: 0,
+            y_offset: 0,
+            is_forked_engine: false,
+            need_map_list_update: false,
+            next_frame_active: false,
+            colors: UiPalette::default(),
+            cursor_down: false,
+            cursor_dy: 0.0,
+            update_dialog: UpdateDialog::new(),
+            load_stuff_done: false,
+            background_map_first: true,
+            music_first: true,
+            prev_cursor_down: false,
+        }
+    }
+}
+
+impl UiStatic {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `UI_IsXashFWGS`.
+    pub fn is_xash_fwgs(&self) -> bool {
+        self.is_forked_engine
+    }
+
+    // ---- scaling (UI_ScaleCoords pointer overload) ----
+    pub fn scale_coords(&self, x: Option<&mut i32>, y: Option<&mut i32>, w: Option<&mut i32>, h: Option<&mut i32>) {
+        if let Some(v) = x {
+            *v = (*v as f32 * self.scale_x) as i32;
+        }
+        if let Some(v) = y {
+            *v = (*v as f32 * self.scale_y) as i32;
+        }
+        if let Some(v) = w {
+            *v = (*v as f32 * self.scale_x) as i32;
+        }
+        if let Some(v) = h {
+            *v = (*v as f32 * self.scale_y) as i32;
+        }
+    }
+    pub fn scale_xy(&self, x: &mut i32, y: &mut i32) {
+        self.scale_coords(Some(x), Some(y), None, None);
+    }
+    pub fn scale_rect(&self, x: &mut i32, y: &mut i32, w: &mut i32, h: &mut i32) {
+        self.scale_xy(x, y);
+        self.scale_xy(w, h);
+    }
+    pub fn scale_point(&self, p: Point) -> Point {
+        p.scale(self.scale_x, self.scale_y)
+    }
+    pub fn scale_size(&self, s: Size) -> Size {
+        s.scale(self.scale_x, self.scale_y)
+    }
+
+    /// `UI_CursorInRect` — inclusive bounds.
+    pub fn cursor_in_rect(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        if self.cursor_x < x || self.cursor_x > x + w {
+            return false;
+        }
+        if self.cursor_y < y || self.cursor_y > y + h {
+            return false;
+        }
+        true
+    }
+    pub fn cursor_in_rect_pt(&self, pos: Point, size: Size) -> bool {
+        self.cursor_in_rect(pos.x, pos.y, size.w, size.h)
+    }
+
+    /// `UI_EnableAlphaFactor` / `UI_DisableAlphaFactor`.
+    pub fn enable_alpha_factor(&mut self, a: f32) {
+        self.enable_alpha_factor = true;
+        self.alpha_factor = bound(0.0f32, a, 1.0f32);
+    }
+    pub fn disable_alpha_factor(&mut self) {
+        self.enable_alpha_factor = false;
+    }
+
+    // ---- drawing primitives (behind UiBackend) ----
+
+    /// `UI_DrawPic`. Normal mode falls through to trans when an alpha
+    /// factor is enabled (C++ intentional fallthrough).
+    pub fn draw_pic<B: UiBackend>(
+        &self,
+        eng: &mut B,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+        pic: &str,
+        mode: ERenderMode,
+    ) {
+        let hp = eng.pic_load(pic);
+        if hp == 0 {
+            return;
+        }
+        let (r, g, b, a) = unpack_rgba(color);
+        eng.pic_set(hp, r, g, b, a);
+        match mode {
+            DrawNormal if !self.enable_alpha_factor => eng.pic_draw(x, y, w, h),
+            DrawNormal | DrawTrans => eng.pic_draw_trans(x, y, w, h),
+            DrawAdditive => eng.pic_draw_additive(x, y, w, h),
+            DrawHoles => eng.pic_draw_holes(x, y, w, h),
+        }
+    }
+    pub fn draw_pic_pt<B: UiBackend>(&self, eng: &mut B, pos: Point, size: Size, color: u32, pic: &str, mode: ERenderMode) {
+        self.draw_pic(eng, pos.x, pos.y, size.w, size.h, color, pic, mode);
+    }
+
+    /// `UI_FillRect`.
+    pub fn fill_rect<B: UiBackend>(&self, eng: &mut B, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let (r, g, b, a) = unpack_rgba(color);
+        eng.fill_rgba(x, y, w, h, r, g, b, a);
+    }
+    pub fn fill_rect_pt<B: UiBackend>(&self, eng: &mut B, pos: Point, size: Size, color: u32) {
+        self.fill_rect(eng, pos.x, pos.y, size.w, size.h, color);
+    }
+
+    /// `UI_DrawRectangleExt`: `outline_width == 0` means "use the global".
+    /// Edge order (left, right, top, bottom) follows the C++.
+    pub fn draw_rectangle_ext<B: UiBackend>(
+        &self,
+        eng: &mut B,
+        in_x: i32,
+        in_y: i32,
+        in_w: i32,
+        in_h: i32,
+        color: u32,
+        outline_width: i32,
+        flag: u32,
+    ) {
+        let ow = if outline_width == 0 { self.outline_width } else { outline_width };
+        if flag & QM_LEFT != 0 {
+            self.fill_rect(eng, in_x - ow, in_y - ow, ow, in_h + 2 * ow, color);
+        }
+        if flag & QM_RIGHT != 0 {
+            self.fill_rect(eng, in_x + in_w, in_y - ow, ow, in_h + 2 * ow, color);
+        }
+        if flag & QM_TOP != 0 {
+            self.fill_rect(eng, in_x, in_y - ow, in_w, ow, color);
+        }
+        if flag & QM_BOTTOM != 0 {
+            self.fill_rect(eng, in_x, in_y + in_h, in_w, ow, color);
+        }
+    }
+    pub fn draw_rectangle<B: UiBackend>(&self, eng: &mut B, x: i32, y: i32, w: i32, h: i32, color: u32, flag: u32) {
+        self.draw_rectangle_ext(eng, x, y, w, h, color, self.outline_width, flag);
+    }
+    pub fn draw_rectangle_default<B: UiBackend>(&self, eng: &mut B, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        self.draw_rectangle(eng, x, y, w, h, color, QM_ALL_EDGES);
+    }
+    pub fn draw_rectangle_pt<B: UiBackend>(&self, eng: &mut B, pos: Point, size: Size, color: u32, flag: u32) {
+        self.draw_rectangle(eng, pos.x, pos.y, size.w, size.h, color, flag);
+    }
+    pub fn draw_rectangle_ext_pt<B: UiBackend>(
+        &self,
+        eng: &mut B,
+        pos: Point,
+        size: Size,
+        color: u32,
+        outline_width: i32,
+        flag: u32,
+    ) {
+        self.draw_rectangle_ext(eng, pos.x, pos.y, size.w, size.h, color, outline_width, flag);
+    }
+
+    /// `UI_DrawString` — faithful port: word wrap to last whitespace,
+    /// `...` ellipsis + give-up when no vertical room, `^N` colour escapes,
+    /// optional shadow. Returns the rightmost drawn x (or `x` if empty).
+    /// (`DEBUG_WHITESPACE` variant is off in the C++ build and not ported.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_string<B: UiBackend>(
+        &self,
+        eng: &mut B,
+        font: HFont,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        string: &str,
+        color: u32,
+        char_h: i32,
+        justify: u32,
+        flags: u32,
+    ) -> i32 {
+        let bytes = string.as_bytes();
+        if bytes.is_empty() {
+            return x;
+        }
+        let shadow_modulate;
+        let mut ofs_x = 0;
+        let mut ofs_y = 0;
+        if flags & text_flags::SHADOW != 0 {
+            shadow_modulate = pack_alpha(self.colors.black, unpack_alpha(color));
+            ofs_x = char_h / 8;
+            ofs_y = char_h / 8;
+        } else {
+            shadow_modulate = 0;
+        }
+        let mut modulate = color;
+        let mut yy = if justify & QM_TOP != 0 {
+            y
+        } else if justify & QM_BOTTOM != 0 {
+            y + h - char_h
+        } else {
+            y + (h - char_h) / 2
+        };
+        let ellipsis_wide = eng.ellipsis_wide(font);
+        let mut max_x = x;
+        let mut i = 0usize;
+        let mut giveup = false;
+        eng.utf_process_char(0);
+        while i < bytes.len() && !giveup {
+            // collect one line into `line` (logical length `len`, as in C++)
+            let mut line: Vec<u8> = Vec::new();
+            let mut len = 0usize;
+            let mut j = i;
+            let mut pixel_wide = 0i32;
+            let mut save_pixel_wide = 0i32;
+            let mut save_j = 0usize;
+            eng.utf_process_char(0);
+            while j < bytes.len() {
+                if bytes[j] == b'\n' {
+                    j += 1;
+                    break;
+                }
+                if len >= 1023 {
+                    break;
+                }
+                // tentative char at line[len] (not yet counted)
+                if line.len() == len {
+                    line.push(bytes[j]);
+                } else {
+                    line[len] = bytes[j];
+                }
+                let uch = eng.utf_process_char(bytes[j]);
+                if is_color_string_at(bytes, j) {
+                    // line[len] already holds bytes[j]; append the digit byte
+                    line.truncate(len + 1);
+                    line.push(bytes[j + 1]);
+                    len += 2;
+                    j += 2;
+                } else if uch == 0 {
+                    len += 1;
+                    j += 1;
+                } else {
+                    // C++: `yy < (yy + h) - charH` — i.e. room for another line
+                    let has_room = yy < (yy + h) - char_h;
+                    if has_room {
+                        if uch == ' ' as i32 && pixel_wide < w {
+                            save_pixel_wide = pixel_wide;
+                            save_j = j;
+                        }
+                    } else if pixel_wide + ellipsis_wide < w && j > 0 {
+                        save_pixel_wide = pixel_wide;
+                        save_j = j;
+                    }
+                    let char_wide = eng.char_width_scaled(font, uch, char_h);
+                    if flags & text_flags::NOSIZELIMIT == 0 && pixel_wide + char_wide > w {
+                        if has_room {
+                            if save_j != 0 && save_pixel_wide != 0 {
+                                pixel_wide = save_pixel_wide;
+                                len -= j - save_j; // skip whitespace
+                                j = save_j + 1; // skip whitespace
+                            }
+                            break;
+                        } else {
+                            if save_j != 0 && save_pixel_wide != 0 {
+                                pixel_wide = save_pixel_wide;
+                                len -= j - save_j;
+                                j = save_j;
+                                if len > 0 {
+                                    line.truncate(len);
+                                    line.extend_from_slice(b"...");
+                                    len += 3;
+                                }
+                            }
+                            giveup = true;
+                            break;
+                        }
+                    } else {
+                        pixel_wide += char_wide;
+                        j += 1;
+                        len += 1;
+                    }
+                }
+            }
+            line.truncate(len);
+            // horizontal alignment
+            let mut xx = if justify & QM_LEFT != 0 {
+                x
+            } else if justify & QM_RIGHT != 0 {
+                x + (w - pixel_wide)
+            } else {
+                x + (((w - pixel_wide) as f32) / 2.0) as i32
+            };
+            // draw the line
+            eng.utf_process_char(0);
+            let mut l = 0usize;
+            while l < line.len() {
+                if is_color_string_at(&line, l) {
+                    let n = color_index(line[l + 1]);
+                    if n == 7 && color != 0 {
+                        modulate = color;
+                    } else if flags & text_flags::FORCECOL == 0 {
+                        modulate = pack_alpha(COLOR_TABLE[n], unpack_alpha(color));
+                    }
+                    l += 2;
+                    continue;
+                }
+                let ch_raw = line[l];
+                l += 1;
+                let ch = eng.utf_process_char(ch_raw);
+                if ch == 0 {
+                    continue;
+                }
+                if flags & text_flags::SHADOW != 0 {
+                    eng.draw_character(
+                        font,
+                        ch,
+                        Point::new(xx + ofs_x, yy + ofs_y),
+                        char_h,
+                        shadow_modulate,
+                        flags & text_flags::ADDITIVE != 0,
+                    );
+                }
+                xx += eng.draw_character(font, ch, Point::new(xx, yy), char_h, modulate, flags & text_flags::ADDITIVE != 0);
+                max_x = max_x.max(xx);
+            }
+            yy += char_h;
+            i = j;
+        }
+        eng.utf_process_char(0);
+        max_x
+    }
+    pub fn draw_string_pt<B: UiBackend>(
+        &self,
+        eng: &mut B,
+        font: HFont,
+        pos: Point,
+        size: Size,
+        string: &str,
+        color: u32,
+        char_h: i32,
+        justify: u32,
+        flags: u32,
+    ) -> i32 {
+        self.draw_string(eng, font, pos.x, pos.y, size.w, size.h, string, color, char_h, justify, flags)
+    }
+
+    /// `UI_DrawMouseCursor`. The C++ body is `_WIN32`-only (and its fallback
+    /// loop re-reads the same item); elsewhere it is a TODO no-op. Here the
+    /// fast path is ported for all platforms behind `UiBackend::set_cursor`.
+    pub fn draw_mouse_cursor<B: UiBackend>(&self, eng: &mut B) {
+        if self.hide_cursor != 0 || self.is_xash_fwgs() {
+            return;
+        }
+        let kind = if self.menu.current_visible
+            && self.menu.current_flags & QMF_HASMOUSEFOCUS != 0
+            && self.menu.current_flags & QMF_GRAYED != 0
+        {
+            CursorKind::No
+        } else {
+            CursorKind::Normal
+        };
+        eng.set_cursor(kind);
+    }
+
+    // ---- background map / menu lifecycle ----
+
+    /// `UI_StartBackGroundMap`: only ever tries once (function-static `first`).
+    pub fn start_background_map<B: UiBackend>(&mut self, eng: &mut B) -> bool {
+        if !self.background_map_first {
+            return false;
+        }
+        self.background_map_first = false;
+        if self.bgmapcount == 0 || eng.cl_is_active() || eng.demo_playback() {
+            return false;
+        }
+        let bgmapid = eng.random_long(0, self.bgmapcount - 1);
+        let idx = bound(0, bgmapid, self.bgmaps.len() as i32 - 1).max(0) as usize;
+        let name = match self.bgmaps.get(idx) {
+            Some(n) => n.clone(),
+            None => return false,
+        };
+        if !eng.file_exists(&format!("maps/{name}.bsp")) {
+            return false;
+        }
+        eng.client_cmd(&format!("map_background {name}\n"));
+        true
+    }
+
+    /// `UI_CloseMenu`.
+    pub fn close_menu<B: UiBackend>(&mut self, eng: &mut B) {
+        self.menu.clean();
+        eng.clear_button_stack();
+        if !self.client.is_active() {
+            eng.key_set_dest(KEY_GAME);
+        }
+    }
+
+    /// `UI_UpdateMenu` (per-frame).
+    pub fn update_menu<B: UiBackend>(&mut self, eng: &mut B, fl_time: f32) {
+        if self.initialized == 0 {
+            return;
+        }
+        if !self.load_stuff_done {
+            eng.load_custom_strings();
+            eng.load_script_config();
+            self.load_stuff_done = true;
+        }
+        eng.draw_final_credits();
+        if self.next_frame_active {
+            eng.main_menu();
+            self.next_frame_active = false;
+        }
+        if self.client.is_active() {
+            self.client.update();
+            self.real_time = (fl_time * 1000.0) as i32;
+            self.framecount += 1;
+        }
+        if !self.menu.is_active() {
+            if self.framecount != 0 {
+                self.framecount = 0;
+            }
+            return;
+        }
+        self.real_time = (fl_time * 1000.0) as i32;
+        self.framecount += 1;
+        if !eng.client_in_game() && eng.get_cvar_float("cl_background") != 0.0 {
+            return; // don't draw menu while level is loading
+        }
+        if self.first_draw != 0 {
+            if self.start_background_map(eng) {
+                return; // loading background, skip the rest this frame
+            }
+            self.first_draw = 0;
+            if self.music_first {
+                if !eng.cl_is_active() {
+                    eng.play_background_track("gamestartup", "gamestartup");
+                }
+                self.music_first = false;
+            }
+        }
+        self.draw_mouse_cursor(eng);
+        if self.enter_sound > 0.0 && (self.enter_sound as f64) <= eng.time() {
+            eng.play_local_sound(UI_SOUND_IN);
+            self.enter_sound = -1.0;
+        }
+        self.menu.update();
+    }
+
+    /// `UI_KeyEvent`.
+    pub fn key_event(&mut self, key: i32, down: i32) {
+        if self.initialized == 0 {
+            return;
+        }
+        if key == K_MOUSE1 {
+            self.cursor_down = down != 0;
+        }
+        let client_active = self.client.is_active();
+        let menu_active = self.menu.is_active();
+        if client_active && !menu_active {
+            if down != 0 {
+                self.client.key_down_event(key);
+            } else {
+                self.client.key_up_event(key);
+            }
+        }
+        if menu_active {
+            if down != 0 {
+                self.menu.key_down_event(key);
+            } else {
+                self.menu.key_up_event(key);
+            }
+        }
+    }
+
+    /// `UI_CharEvent`.
+    pub fn char_event(&mut self, key: i32) {
+        if self.initialized == 0 {
+            return;
+        }
+        let client_active = self.client.is_active();
+        let menu_active = self.menu.is_active();
+        if client_active && !menu_active {
+            self.client.char_event(key);
+        }
+        if menu_active {
+            self.menu.char_event(key);
+        }
+    }
+
+    /// `UI_MouseMove`. Note the C++ `prevDown` static is never reset to
+    /// false once set — preserved here via `prev_cursor_down`.
+    pub fn mouse_move<B: UiBackend>(&mut self, eng: &mut B, x: i32, y: i32) {
+        if self.initialized == 0 {
+            return;
+        }
+        let client_active = self.client.is_active();
+        let menu_active = self.menu.is_active();
+        if !client_active && !menu_active {
+            return;
+        }
+        if self.cursor_x == x && self.cursor_y == y {
+            return;
+        }
+        if self.cursor_down {
+            if !self.prev_cursor_down {
+                self.prev_cursor_down = true;
+                self.cursor_dy = 0.0;
+            } else if y - self.cursor_y != 0 {
+                self.cursor_dy += (y - self.cursor_y) as f32;
+            }
+        } else {
+            self.cursor_dy = 0.0;
+        }
+        self.cursor_x = x;
+        self.cursor_y = y;
+        let (sw, sh) = (eng.screen_width() as i32, eng.screen_height() as i32);
+        self.mouse_in_rect = if self.cursor_in_rect(1, 1, sw - 1, sh - 1) { 1 } else { 0 };
+        self.cursor_x = bound(0, self.cursor_x, sw);
+        self.cursor_y = bound(0, self.cursor_y, sh);
+        if client_active && !menu_active {
+            self.client.mouse_event(x, y);
+        }
+        if menu_active {
+            self.menu.mouse_event(x, y);
+        }
+    }
+
+    /// `UI_SetActiveMenu`.
+    pub fn set_active_menu<B: UiBackend>(&mut self, eng: &mut B, f_active: bool) {
+        if self.initialized == 0 {
+            return;
+        }
+        eng.key_clear_states();
+        self.framecount = 0;
+        if f_active {
+            eng.key_set_dest(KEY_MENU);
+            self.next_frame_active = true; // main menu opens next UI_UpdateMenu
+        } else {
+            self.close_menu(eng);
+        }
+    }
+
+    /// `UI_IsVisible`.
+    pub fn is_visible(&self) -> bool {
+        self.initialized != 0 && self.menu.is_active()
+    }
+    pub fn get_cursor_pos(&self) -> (i32, i32) {
+        (self.cursor_x, self.cursor_y)
+    }
+    /// `UI_SetCursorPos` — dead callback in C++ (only sets mouseInRect).
+    pub fn set_cursor_pos(&mut self, _x: i32, _y: i32) {
+        self.mouse_in_rect = 1;
+    }
+    /// `UI_ShowCursor`.
+    pub fn show_cursor(&mut self, show: i32) {
+        self.hide_cursor = if show != 0 { 0 } else { 1 };
+    }
+    /// `UI_MouseInRect`.
+    pub fn mouse_in_rect_value(&self) -> i32 {
+        self.mouse_in_rect
+    }
+
+    /// `UI_Precache`: shell arrows/splash, then every entry's precache.
+    pub fn precache<B: UiBackend>(&self, eng: &mut B, registry: &MenuRegistry) {
+        if self.initialized == 0 {
+            return;
+        }
+        for pic in [
+            UI_LEFTARROW,
+            UI_LEFTARROWFOCUS,
+            UI_RIGHTARROW,
+            UI_RIGHTARROWFOCUS,
+            UI_UPARROW,
+            UI_UPARROWFOCUS,
+            UI_DOWNARROW,
+            UI_DOWNARROWFOCUS,
+            "gfx/shell/splash",
+        ] {
+            eng.pic_load(pic);
+        }
+        registry.precache_all();
+    }
+
+    /// `UI_LoadBackgroundMapList` (static in C++). Digit-first tokens are
+    /// skipped (old format). C++ writes past `bgmaps[32]` on the 33rd token
+    /// before breaking — here the list is capped safely first.
+    pub fn load_background_map_list<B: UiBackend>(&mut self, eng: &mut B) {
+        if !eng.file_exists("scripts/chapterbackgrounds.txt") {
+            return;
+        }
+        self.bgmaps.clear();
+        self.bgmapcount = 0;
+        let text = match eng.load_file_text("scripts/chapterbackgrounds.txt") {
+            Some(t) => t,
+            None => {
+                eng.print_msg("UI_LoadBackgroundMapList: chapterbackgrounds.txt not found\n");
+                return;
+            }
+        };
+        for token in tokenize_config(&text) {
+            if token.as_bytes().first().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                continue;
+            }
+            if self.bgmaps.len() >= UI_MAX_BGMAPS {
+                break;
+            }
+            self.bgmaps.push(token.chars().take(79).collect());
+            self.bgmapcount = self.bgmaps.len() as i32;
+        }
+    }
+
+    /// `UI_ApplyCustomColors`: reads `gfx/shell/colors.lst` if present.
+    pub fn apply_custom_colors<B: UiBackend>(&mut self, eng: &mut B) {
+        let text = match eng.load_file_text("gfx/shell/colors.lst") {
+            Some(t) => t,
+            None => {
+                eng.print_msg("UI_ApplyCustomColors: colors.lst not found\n");
+                return;
+            }
+        };
+        let toks = tokenize_config(&text);
+        let mut idx = 0usize;
+        while idx < toks.len() {
+            let key = toks[idx].to_ascii_uppercase();
+            idx += 1;
+            let which = match key.as_str() {
+                "HELP_COLOR" => 0,
+                "PROMPT_BG_COLOR" => 1,
+                "PROMPT_TEXT_COLOR" => 2,
+                "PROMPT_FOCUS_COLOR" => 3,
+                "INPUT_TEXT_COLOR" => 4,
+                "INPUT_BG_COLOR" => 5,
+                "INPUT_FG_COLOR" => 6,
+                "CON_TEXT_COLOR" => 7,
+                _ => continue,
+            };
+            let v = parse_color_tokens(&toks, &mut idx);
+            match which {
+                0 => self.colors.help = v,
+                1 => self.colors.prompt_bg = v,
+                2 => self.colors.prompt_text = v,
+                3 => self.colors.prompt_focus = v,
+                4 => self.colors.input_text = v,
+                5 => self.colors.input_bg = v,
+                6 => self.colors.input_fg = v,
+                _ => self.colors.console = v,
+            }
+        }
+        let (r, g, b) = unpack_rgb(self.colors.console);
+        eng.set_console_default_color(r, g, b);
+    }
+
+    /// `UI_VidInit`. Returns 1 normally, 0 when only the IME was resized.
+    pub fn vid_init<B: UiBackend>( &mut self, eng: &mut B, registry: &MenuRegistry, screen_w: f32, screen_h: f32) -> i32 {
+        if self.text_input {
+            self.menu.input_method_resized();
+            return 0;
+        }
+        self.precache(eng, registry);
+        // don't allow narrower than 4:3 — sizes are based on height normally
+        if screen_w * 3.0 < screen_h * 4.0 {
+            self.scale_x = screen_w / 1024.0;
+            self.scale_y = self.scale_x;
+            self.y_offset = (((screen_h / 2.0) / self.scale_x) - 384.0) as i32;
+        } else {
+            self.scale_x = screen_h / 768.0;
+            self.scale_y = self.scale_x;
+            self.y_offset = 0;
+        }
+        self.scale_y = self.scale_x; // C++ assigns scaleX = scaleY in both branches
+        self.width = (screen_w / self.scale_x) as i32;
+        self.cursor_x = (screen_w / 2.0) as i32;
+        self.cursor_y = (screen_h / 2.0) as i32;
+        self.outline_width = 4;
+        self.buttons_draw_width = UI_BUTTONS_WIDTH;
+        self.buttons_draw_height = UI_BUTTONS_HEIGHT;
+        // (via locals: scale_coords takes &self, fields can't be lent out)
+        let mut ow = self.outline_width;
+        let mut bw = self.buttons_draw_width;
+        let mut bh = self.buttons_draw_height;
+        self.scale_coords(None, None, Some(&mut ow), None);
+        self.scale_coords(None, None, Some(&mut bw), Some(&mut bh));
+        self.outline_width = ow;
+        self.buttons_draw_width = bw;
+        self.buttons_draw_height = bh;
+
+        self.load_background_map_list(eng);
+        eng.load_background();
+        eng.load_bmp_buttons();
+        eng.vid_init();
+        // C++: `static bool calledOnce = true; ... if (!calledOnce) calledOnce = true;`
+        // — it therefore always passes true. Preserved verbatim.
+        let called_once = true;
+        self.menu.vid_init(called_once);
+        1
+    }
+
+    /// `UI_Init`.
+    pub fn init<B: UiBackend>(&mut self, eng: &mut B, registry: &MenuRegistry, menu: &mut CMenu) {
+        // FCVAR_ARCHIVE flag is dropped: the trait surface has no flags (dedup).
+        eng.cvar_register("ui_showmodels", "0");
+        eng.cvar_register("ui_show_window_stack", "0");
+        eng.cvar_register("ui_borderclip", "0");
+        eng.cvar_register("ui_language", "english");
+        eng.cvar_register("menu_mp_firsttime", "1");
+        registry.register_commands(eng);
+        eng.create_maps_list();
+        self.initialized = 1;
+        let version = eng.get_cvar_string("host_ver");
+        self.is_forked_engine = !version.is_empty();
+        menu.game_info = eng.get_game_info();
+        self.apply_custom_colors(eng);
+        eng.clear_button_stack();
+    }
+
+    /// `UI_Shutdown`: unregister commands, free strings, zero the struct.
+    /// (C++ function-statics survive memset; here instance fields reset —
+    /// see SUMMARY.md NEEDS.)
+    pub fn shutdown<B: UiBackend>(&mut self, eng: &mut B, registry: &MenuRegistry) {
+        if self.initialized == 0 {
+            return;
+        }
+        registry.remove_commands(eng);
+        eng.free_custom_strings();
+        *self = Self::default();
+    }
+}
+
+/// `UI_ParseColor` core: next three tokens via `atoi`, default 255 each,
+/// packed with `PackRGB`. Advances `idx` past consumed tokens.
+pub fn parse_color_tokens(toks: &[String], idx: &mut usize) -> u32 {
+    let mut color = [0xFFi32; 3];
+    for slot in color.iter_mut() {
+        if *idx >= toks.len() {
+            break;
+        }
+        *slot = atoi_c(&toks[*idx]) as u32 as i32;
+        *idx += 1;
+    }
+    pack_rgb(color[0] as u32, color[1] as u32, color[2] as u32)
+}
+
+/// `UI_StartSound` (defined in EngineCallback.cpp upstream; thin forward).
+pub fn ui_start_sound<B: UiBackend>(eng: &mut B, sound: &str) {
+    eng.start_sound(sound);
+}
+
+/// Menu show-function names declared in BaseMenu.h. The functions
+/// themselves live in their own menu batches (**dedup**); this list is the
+/// linkage inventory so the integrator can wire `MenuRegistry` entries.
+pub const MENU_SHOW_NAMES: &[&str] = &[
+    "UI_Main_Menu",
+    "UI_NewGame_Menu",
+    "UI_LoadGame_Menu",
+    "UI_SaveGame_Menu",
+    "UI_SaveLoad_Menu",
+    "UI_MultiPlayer_Menu",
+    "UI_Options_Menu",
+    "UI_InternetGames_Menu",
+    "UI_LanGame_Menu",
+    "UI_ServerBrowser_Menu",
+    "UI_PlayerSetup_Menu",
+    "UI_Controls_Menu",
+    "UI_AdvControls_Menu",
+    "UI_GameOptions_Menu",
+    "UI_CreateGame_Menu",
+    "UI_Audio_Menu",
+    "UI_Video_Menu",
+    "UI_VidOptions_Menu",
+    "UI_VidModes_Menu",
+    "UI_CustomGame_Menu",
+    "UI_Credits_Menu",
+    "UI_Touch_Menu",
+    "UI_TouchOptions_Menu",
+    "UI_TouchButtons_Menu",
+    "UI_TouchEdit_Menu",
+    "UI_FileDialog_Menu",
+    "UI_TouchButtons_GetButtonList",
+    "UI_GamePad_Menu",
+    "UI_Zoo_Menu",
+    "UI_AdvUserOptions_Menu",
+    "UI_AdvServerOptions_Menu",
+    "UI_InputDevices_Menu",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct Mock {
+        files: HashMap<String, String>,
+        missing_files: Vec<String>,
+        cvar_floats: HashMap<String, f32>,
+        cvar_strings: HashMap<String, String>,
+        sw: f32,
+        sh: f32,
+        time_val: f64,
+        in_game: bool,
+        cl_active: bool,
+        demo: bool,
+        pic_ok: bool,
+        random_value: i32,
+        game_info: GameInfo,
+        // records
+        loaded_pics: Vec<String>,
+        pic_modes: Vec<&'static str>,
+        fills: Vec<(i32, i32, i32, i32)>,
+        drawn: Vec<(i32, i32, i32, u32)>, // ch, x, y, color
+        sounds: Vec<String>,
+        bg_tracks: Vec<(String, String)>,
+        cmds: Vec<String>,
+        shell: Vec<String>,
+        prints: Vec<String>,
+        dests: Vec<i32>,
+        cursor: Option<CursorKind>,
+        console_rgb: Option<(i32, i32, i32)>,
+        added_cmds: Vec<String>,
+        removed_cmds: Vec<String>,
+        registered_cvars: Vec<(String, String)>,
+        counts: HashMap<&'static str, u32>,
+    }
+    impl Mock {
+        fn new() -> Self {
+            Self { sw: 800.0, sh: 600.0, pic_ok: true, ..Default::default() }
+        }
+        fn bump(&mut self, k: &'static str) {
+            *self.counts.entry(k).or_default() += 1;
+        }
+        fn count(&self, k: &str) -> u32 {
+            self.counts.get(k).copied().unwrap_or(0)
+        }
+        fn drawn_text(&self) -> String {
+            self.drawn.iter().filter_map(|(c, _, _, _)| char::from_u32(*c as u32)).collect()
+        }
+    }
+    impl FontBackend for Mock {
+        fn vid_init(&mut self) {
+            self.bump("font_vid_init");
+        }
+        fn ellipsis_wide(&mut self, _f: HFont) -> i32 {
+            15 // 3 dots at charH=10 in these tests
+        }
+        fn char_width_scaled(&mut self, _f: HFont, _ch: i32, char_h: i32) -> i32 {
+            char_h / 2
+        }
+        fn draw_character(&mut self, _f: HFont, ch: i32, pt: Point, _h: i32, color: u32, _a: bool) -> i32 {
+            self.drawn.push((ch, pt.x, pt.y, color));
+            _h / 2
+        }
+        fn utf_process_char(&mut self, byte: u8) -> i32 {
+            if byte == 0 || byte >= 0x80 {
+                0
+            } else {
+                byte as i32
+            }
+        }
+    }
+    impl UiBackend for Mock {
+        fn screen_width(&self) -> f32 {
+            self.sw
+        }
+        fn screen_height(&self) -> f32 {
+            self.sh
+        }
+        fn time(&self) -> f64 {
+            self.time_val
+        }
+        fn pic_load(&mut self, name: &str) -> HImage {
+            self.loaded_pics.push(name.to_string());
+            if self.pic_ok {
+                1
+            } else {
+                0
+            }
+        }
+        fn pic_draw(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {
+            self.pic_modes.push("normal");
+        }
+        fn pic_draw_trans(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {
+            self.pic_modes.push("trans");
+        }
+        fn pic_draw_additive(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {
+            self.pic_modes.push("additive");
+        }
+        fn pic_draw_holes(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {
+            self.pic_modes.push("holes");
+        }
+        fn fill_rgba(&mut self, x: i32, y: i32, w: i32, h: i32, _r: i32, _g: i32, _b: i32, _a: i32) {
+            self.fills.push((x, y, w, h));
+        }
+        fn play_local_sound(&mut self, n: &str) {
+            self.sounds.push(n.to_string());
+        }
+        fn play_background_track(&mut self, a: &str, b: &str) {
+            self.bg_tracks.push((a.into(), b.into()));
+        }
+        fn client_cmd(&mut self, c: &str) {
+            self.cmds.push(c.to_string());
+        }
+        fn print_msg(&mut self, m: &str) {
+            self.prints.push(m.to_string());
+        }
+        fn shell_execute(&mut self, u: &str) {
+            self.shell.push(u.to_string());
+        }
+        fn set_cursor(&mut self, k: CursorKind) {
+            self.cursor = Some(k);
+        }
+        fn set_console_default_color(&mut self, r: i32, g: i32, b: i32) {
+            self.console_rgb = Some((r, g, b));
+        }
+        fn random_long(&mut self, _mn: i32, _mx: i32) -> i32 {
+            self.random_value
+        }
+        fn client_in_game(&self) -> bool {
+            self.in_game
+        }
+        fn cl_is_active(&self) -> bool {
+            self.cl_active
+        }
+        fn demo_playback(&self) -> bool {
+            self.demo
+        }
+        fn get_cvar_float(&self, n: &str) -> f32 {
+            self.cvar_floats.get(n).copied().unwrap_or(0.0)
+        }
+        fn get_cvar_string(&self, n: &str) -> String {
+            self.cvar_strings.get(n).cloned().unwrap_or_default()
+        }
+        fn get_game_info(&self) -> GameInfo {
+            self.game_info.clone()
+        }
+        fn cvar_register(&mut self, n: &str, v: &str) {
+            self.registered_cvars.push((n.into(), v.into()));
+        }
+        fn cmd_add_command(&mut self, n: &str) {
+            self.added_cmds.push(n.into());
+        }
+        fn cmd_remove_command(&mut self, n: &str) {
+            self.removed_cmds.push(n.into());
+        }
+        fn create_maps_list(&mut self) {
+            self.bump("create_maps_list");
+        }
+        fn key_set_dest(&mut self, d: i32) {
+            self.dests.push(d);
+        }
+        fn key_clear_states(&mut self) {
+            self.bump("key_clear");
+        }
+        fn file_exists(&self, p: &str) -> bool {
+            self.files.contains_key(p)
+        }
+        fn load_file_text(&self, p: &str) -> Option<String> {
+            if self.missing_files.iter().any(|m| m == p) {
+                None
+            } else {
+                self.files.get(p).cloned()
+            }
+        }
+        fn main_menu(&mut self) {
+            self.bump("main_menu");
+        }
+        fn load_background(&mut self) {
+            self.bump("load_background");
+        }
+        fn load_bmp_buttons(&mut self) {
+            self.bump("load_bmp_buttons");
+        }
+        fn clear_button_stack(&mut self) {
+            self.bump("clear_button_stack");
+        }
+        fn load_custom_strings(&mut self) {
+            self.bump("load_custom_strings");
+        }
+        fn free_custom_strings(&mut self) {
+            self.bump("free_custom_strings");
+        }
+        fn load_script_config(&mut self) {
+            self.bump("load_script_config");
+        }
+        fn draw_final_credits(&mut self) {
+            self.bump("draw_final_credits");
+        }
+    }
+
+    fn initialized() -> UiStatic {
+        let mut st = UiStatic::new();
+        st.initialized = 1;
+        st.scale_x = 1.0;
+        st.scale_y = 1.0;
+        st.outline_width = 4;
+        st
+    }
+
+    #[test]
+    fn scale_and_cursor_in_rect() {
+        let mut st = initialized();
+        st.scale_x = 1.5;
+        st.scale_y = 2.0;
+        let (mut x, mut y, mut w, mut h) = (10, 10, 20, 20);
+        st.scale_rect(&mut x, &mut y, &mut w, &mut h);
+        assert_eq!((x, y, w, h), (15, 20, 30, 40));
+        // pointer-style overload with Nones
+        let mut only_w = 10;
+        st.scale_coords(None, None, Some(&mut only_w), None);
+        assert_eq!(only_w, 15);
+        assert_eq!(Point::new(10, 10).scale(1.5, 2.0), Point::new(15, 20));
+        assert_eq!(Size::new(10, 10).scale(st.scale_x, st.scale_y), Size::new(15, 20));
+        st.cursor_x = 5;
+        st.cursor_y = 5;
+        assert!(st.cursor_in_rect(5, 5, 0, 0)); // inclusive
+        assert!(st.cursor_in_rect(0, 0, 5, 5));
+        assert!(!st.cursor_in_rect(6, 0, 5, 5));
+        assert!(!st.cursor_in_rect(0, 6, 5, 5));
+        assert_eq!(dlg_x(&UiStatic { width: 1024, ..UiStatic::default() }), 0);
+    }
+
+    #[test]
+    fn alpha_factor_clamped() {
+        let mut st = UiStatic::new();
+        st.enable_alpha_factor(2.0);
+        assert!(st.enable_alpha_factor && st.alpha_factor == 1.0);
+        st.enable_alpha_factor(-0.5);
+        assert_eq!(st.alpha_factor, 0.0);
+        st.enable_alpha_factor(0.25);
+        st.disable_alpha_factor();
+        assert!(!st.enable_alpha_factor);
+    }
+
+    #[test]
+    fn draw_pic_modes_and_alpha_fallthrough() {
+        let mut st = initialized();
+        let mut eng = Mock::new();
+        st.draw_pic(&mut eng, 0, 0, 10, 10, 0xFF112233, "p", DrawNormal);
+        st.draw_pic(&mut eng, 0, 0, 10, 10, 0xFF112233, "p", DrawAdditive);
+        st.draw_pic(&mut eng, 0, 0, 10, 10, 0xFF112233, "p", DrawHoles);
+        assert_eq!(eng.pic_modes, ["normal", "additive", "holes"]);
+        st.enable_alpha_factor(0.5);
+        st.draw_pic(&mut eng, 0, 0, 10, 10, 0xFF112233, "p", DrawNormal);
+        assert_eq!(eng.pic_modes.last(), Some(&"trans")); // fallthrough
+        eng.pic_ok = false;
+        let n = eng.pic_modes.len();
+        st.draw_pic(&mut eng, 0, 0, 10, 10, 0xFF112233, "missing", DrawNormal);
+        assert_eq!(eng.pic_modes.len(), n); // load failure: no draw
+    }
+
+    #[test]
+    fn draw_rectangle_ext_edges() {
+        let mut st = initialized();
+        st.outline_width = 3;
+        let mut eng = Mock::new();
+        st.draw_rectangle_ext(&mut eng, 10, 10, 20, 30, 0xFFFFFFFF, 0, QM_ALL_EDGES);
+        assert_eq!(
+            eng.fills,
+            [
+                (7, 7, 3, 36),    // left
+                (30, 7, 3, 36),   // right
+                (10, 7, 20, 3),   // top
+                (10, 40, 20, 3),  // bottom
+            ]
+        );
+        eng.fills.clear();
+        st.draw_rectangle_ext(&mut eng, 10, 10, 20, 30, 0xFFFFFFFF, 1, QM_TOP);
+        assert_eq!(eng.fills, [(10, 9, 20, 1)]); // explicit width wins over global
+    }
+
+    #[test]
+    fn draw_string_empty_and_simple() {
+        let st = initialized();
+        let mut eng = Mock::new();
+        assert_eq!(st.draw_string(&mut eng, 1, 5, 7, 100, 10, "", 0xFFFFFFFF, 10, QM_TOP | QM_LEFT, 0), 5);
+        let end = st.draw_string(&mut eng, 1, 5, 7, 100, 10, "abc", 0xFFFFFFFF, 10, QM_TOP | QM_LEFT, 0);
+        assert_eq!(end, 5 + 15); // 3 * (10/2)
+        assert_eq!(eng.drawn_text(), "abc");
+    }
+
+    #[test]
+    fn draw_string_word_wrap() {
+        let st = initialized();
+        let mut eng = Mock::new();
+        // charW=5, w=26: "aa bb" fits (25), "cc" wraps to line 2
+        let end = st.draw_string(&mut eng, 1, 0, 0, 26, 100, "aa bb cc", 0xFFFFFFFF, 10, QM_TOP | QM_LEFT, 0);
+        assert_eq!(end, 25);
+        assert_eq!(eng.drawn_text(), "aa bbcc");
+        let second_line_y: Vec<i32> = eng.drawn.iter().filter(|(c, _, _, _)| *c == 'c' as i32).map(|d| d.2).collect();
+        assert_eq!(second_line_y, [10, 10]);
+    }
+
+    #[test]
+    fn draw_string_ellipsis_giveup() {
+        let st = initialized();
+        let mut eng = Mock::new();
+        // h == charH: no room for a second line -> cut at width, no "..." fits (save_j stays 0)
+        let end = st.draw_string(&mut eng, 1, 0, 0, 20, 10, "abcdefgh", 0xFFFFFFFF, 10, QM_TOP | QM_LEFT, 0);
+        assert_eq!(end, 20);
+        assert_eq!(eng.drawn_text(), "abcd");
+    }
+
+    #[test]
+    fn draw_string_ellipsis_dots_appended() {
+        let st = initialized();
+        let mut eng = Mock::new();
+        // charW=5, ellipsis=15, w=34, h==charH: the saved position freezes at
+        // 'd' (15+15<34; at 'e' 20+15 !< 34), so 'g' overflow cuts back to
+        // "abc" + "..." and gives up — exactly the C++ save_j logic.
+        let end = st.draw_string(&mut eng, 1, 0, 0, 34, 10, "abcdefgh", 0xFFFFFFFF, 10, QM_TOP | QM_LEFT, 0);
+        assert_eq!(eng.drawn_text(), "abc...");
+        assert_eq!(end, 30); // 3 chars + 3 dots drawn at 5px each
+    }
+
+    #[test]
+    fn draw_string_colors_and_shadow() {
+        let st = initialized();
+        let mut eng = Mock::new();
+        // ^1 -> table[1] with alpha of base color 0x80..
+        st.draw_string(&mut eng, 1, 0, 0, 100, 10, "^1A^7B", 0x80112233, 16, QM_TOP | QM_LEFT, 0);
+        let cols: Vec<u32> = eng.drawn.iter().map(|d| d.3).collect();
+        assert_eq!(cols, [pack_alpha(0xFFFF0000, 0x80), 0x80112233]);
+        eng.drawn.clear();
+        // FORCECOL: ^1 ignored, base colour kept
+        st.draw_string(&mut eng, 1, 0, 0, 100, 10, "^1A", 0xFF112233, 16, QM_TOP | QM_LEFT, text_flags::FORCECOL);
+        assert_eq!(eng.drawn[0].3, 0xFF112233);
+        eng.drawn.clear();
+        // shadow: drawn first at +charH/8 offset with black-pack colour
+        st.draw_string(&mut eng, 1, 10, 20, 100, 10, "A", 0xFF112233, 16, QM_TOP | QM_LEFT, text_flags::SHADOW);
+        assert_eq!(eng.drawn.len(), 2);
+        let shadow = pack_alpha(UI_COLOR_BLACK, 0xFF);
+        assert_eq!(eng.drawn[0], ('A' as i32, 12, 22, shadow));
+        assert_eq!(eng.drawn[1], ('A' as i32, 10, 20, 0xFF112233));
+    }
+
+    #[test]
+    fn draw_string_center_and_right() {
+        let st = initialized();
+        let mut eng = Mock::new();
+        // "ab" = 10px in w=110 at x=10: center xx=10+(110-10)/2=60
+        let end = st.draw_string(&mut eng, 1, 10, 0, 110, 10, "ab", 0xFFFFFFFF, 10, QM_TOP, 0);
+        assert_eq!(eng.drawn[0].1, 60);
+        assert_eq!(end, 70);
+        eng.drawn.clear();
+        let end = st.draw_string(&mut eng, 1, 10, 0, 110, 10, "ab", 0xFFFFFFFF, 10, QM_TOP | QM_RIGHT, 0);
+        assert_eq!(eng.drawn[0].1, 110);
+        assert_eq!(end, 120);
+    }
+
+    #[test]
+    fn extract_extension_cases() {
+        assert_eq!(com_extract_extension("map.bsp"), "bsp");
+        assert_eq!(com_extract_extension("noext"), "noext");
+        assert_eq!(com_extract_extension("a.b.c"), "c");
+        assert_eq!(com_extract_extension(""), "");
+        assert_eq!(com_extract_extension("."), "");
+        assert_eq!(com_extract_extension("trail."), "");
+    }
+
+    #[test]
+    fn mouse_move_dy_and_clamp() {
+        let mut st = initialized();
+        st.menu.add();
+        let mut eng = Mock::new(); // 800x600
+        st.key_event(K_MOUSE1, 1);
+        assert!(st.cursor_down);
+        st.mouse_move(&mut eng, 10, 10);
+        assert_eq!(st.cursor_dy, 0.0); // first down move resets
+        st.mouse_move(&mut eng, 10, 20);
+        assert_eq!(st.cursor_dy, 10.0);
+        st.mouse_move(&mut eng, 10, 15);
+        assert_eq!(st.cursor_dy, 5.0);
+        // same coords: early return, stacks not notified again
+        let before = st.menu.mouse_events;
+        st.mouse_move(&mut eng, 10, 15);
+        assert_eq!(st.menu.mouse_events, before);
+        // out of bounds: dy accumulates, pos clamped, mouseInRect false (checked pre-clamp)
+        st.mouse_move(&mut eng, 900, -5);
+        assert_eq!(st.cursor_dy, -15.0);
+        assert_eq!(st.get_cursor_pos(), (800, 0));
+        assert_eq!(st.mouse_in_rect_value(), 0);
+        // button released: dy cleared on next move
+        st.key_event(K_MOUSE1, 0);
+        st.mouse_move(&mut eng, 100, 100);
+        assert_eq!(st.cursor_dy, 0.0);
+        assert_eq!(st.mouse_in_rect_value(), 1);
+    }
+
+    #[test]
+    fn key_and_char_routing() {
+        let mut st = initialized();
+        st.client.add();
+        st.key_event(65, 1);
+        st.key_event(65, 0);
+        st.char_event(65);
+        assert_eq!((st.client.key_downs, st.client.key_ups, st.client.chars), (1, 1, 1));
+        assert_eq!(st.menu.key_downs, 0); // client-only while menu inactive
+        st.menu.add();
+        st.key_event(66, 1);
+        st.char_event(66);
+        assert_eq!(st.menu.key_downs, 1);
+        assert_eq!(st.client.key_downs, 1); // not routed to client when menu active
+        assert_eq!(st.client.chars, 1);
+        // uninitialized: nothing happens
+        let mut dead = UiStatic::new();
+        dead.menu.add();
+        dead.key_event(K_MOUSE1, 1);
+        assert!(!dead.cursor_down);
+        assert_eq!(dead.menu.key_downs, 0);
+    }
+
+    #[test]
+    fn start_background_map_once() {
+        let mut st = initialized();
+        st.bgmaps = vec!["map_a".into(), "map_b".into()];
+        st.bgmapcount = 2;
+        let mut eng = Mock::new();
+        eng.random_value = 1;
+        eng.files.insert("maps/map_b.bsp".into(), String::new());
+        assert!(st.start_background_map(&mut eng));
+        assert_eq!(eng.cmds, ["map_background map_b\n"]);
+        assert!(!st.start_background_map(&mut eng)); // static `first` consumed
+        // missing bsp file -> false, still consumed
+        let mut st2 = initialized();
+        st2.bgmaps = vec!["gone".into()];
+        st2.bgmapcount = 1;
+        let mut eng2 = Mock::new();
+        assert!(!st2.start_background_map(&mut eng2));
+        assert!(eng2.cmds.is_empty());
+        // client already in game -> false
+        let mut st3 = initialized();
+        st3.bgmaps = vec!["m".into()];
+        st3.bgmapcount = 1;
+        let mut eng3 = Mock::new();
+        eng3.cl_active = true;
+        assert!(!st3.start_background_map(&mut eng3));
+    }
+
+    #[test]
+    fn update_menu_flow() {
+        let mut st = initialized();
+        st.menu.add();
+        st.first_draw = 1;
+        st.enter_sound = 0.5;
+        let mut eng = Mock::new();
+        eng.time_val = 1.0;
+        eng.in_game = true;
+        st.update_menu(&mut eng, 1.25);
+        assert_eq!(eng.count("load_custom_strings"), 1);
+        assert_eq!(eng.count("load_script_config"), 1);
+        assert_eq!(eng.count("draw_final_credits"), 1);
+        assert_eq!(eng.bg_tracks, [("gamestartup".into(), "gamestartup".into())]);
+        assert_eq!(eng.sounds, [UI_SOUND_IN]);
+        assert_eq!(st.enter_sound, -1.0);
+        assert_eq!(st.real_time, 1250);
+        assert_eq!(st.framecount, 1);
+        assert_eq!(st.first_draw, 0);
+        assert_eq!(st.menu.updates, 1);
+        // second frame: no first-load, no music, no enter sound
+        st.update_menu(&mut eng, 2.5);
+        assert_eq!(eng.count("load_custom_strings"), 1);
+        assert_eq!(eng.bg_tracks.len(), 1);
+        assert_eq!(eng.sounds.len(), 1);
+        assert_eq!(st.framecount, 2);
+        // enter sound not yet due
+        let mut st2 = initialized();
+        st2.menu.add();
+        st2.enter_sound = 99.0;
+        let mut eng2 = Mock::new();
+        eng2.time_val = 1.0;
+        eng2.in_game = true;
+        st2.update_menu(&mut eng2, 0.0);
+        assert!(eng2.sounds.is_empty());
+        assert_eq!(st2.enter_sound, 99.0);
+    }
+
+    #[test]
+    fn update_menu_client_only_and_next_frame() {
+        let mut st = initialized();
+        st.client.add();
+        st.next_frame_active = true;
+        let mut eng = Mock::new();
+        st.update_menu(&mut eng, 0.5);
+        assert_eq!(eng.count("main_menu"), 1);
+        assert!(!st.next_frame_active);
+        assert_eq!(st.client.updates, 1);
+        // menu inactive -> framecount reset to 0 after client tick
+        assert_eq!(st.framecount, 0);
+        assert_eq!(st.real_time, 500);
+        // uninitialized: no-op
+        let mut dead = UiStatic::new();
+        let mut eng2 = Mock::new();
+        dead.update_menu(&mut eng2, 0.0);
+        assert_eq!(eng2.count("load_custom_strings"), 0);
+    }
+
+    #[test]
+    fn set_active_and_close_menu() {
+        let mut st = initialized();
+        st.menu.add();
+        let mut eng = Mock::new();
+        st.set_active_menu(&mut eng, true);
+        assert_eq!(eng.dests, [KEY_MENU]);
+        assert!(st.next_frame_active);
+        assert_eq!(eng.count("key_clear"), 1);
+        st.framecount = 7;
+        st.set_active_menu(&mut eng, false);
+        assert_eq!(st.framecount, 0);
+        assert_eq!(st.menu.count, 0); // cleaned
+        assert_eq!(eng.count("clear_button_stack"), 1);
+        assert_eq!(eng.dests.last(), Some(&KEY_GAME)); // client inactive -> KEY_GAME
+        // with client active, closing menu must not steal key dest
+        let mut st2 = initialized();
+        st2.client.add();
+        let mut eng2 = Mock::new();
+        st2.close_menu(&mut eng2);
+        assert!(eng2.dests.is_empty());
+    }
+
+    #[test]
+    fn cursor_helpers() {
+        let mut st = initialized();
+        assert!(!st.is_visible());
+        st.menu.add();
+        assert!(st.is_visible());
+        st.show_cursor(0);
+        assert_eq!(st.hide_cursor, 1);
+        st.show_cursor(5);
+        assert_eq!(st.hide_cursor, 0);
+        st.set_cursor_pos(1, 2); // dead callback: pos ignored
+        assert_eq!(st.mouse_in_rect_value(), 1);
+        assert_eq!(st.get_cursor_pos(), (0, 0));
+        // mouse cursor: hidden / forked engine suppress
+        let mut eng = Mock::new();
+        st.hide_cursor = 1;
+        st.draw_mouse_cursor(&mut eng);
+        assert_eq!(eng.cursor, None);
+        st.hide_cursor = 0;
+        st.is_forked_engine = true;
+        st.draw_mouse_cursor(&mut eng);
+        assert_eq!(eng.cursor, None);
+        st.is_forked_engine = false;
+        st.menu.current_visible = true;
+        st.menu.current_flags = QMF_HASMOUSEFOCUS | QMF_GRAYED;
+        st.draw_mouse_cursor(&mut eng);
+        assert_eq!(eng.cursor, Some(CursorKind::No));
+        st.menu.current_flags = QMF_HASMOUSEFOCUS;
+        st.draw_mouse_cursor(&mut eng);
+        assert_eq!(eng.cursor, Some(CursorKind::Normal));
+    }
+
+    #[test]
+    fn vid_init_landscape_and_portrait() {
+        let reg = MenuRegistry::new();
+        let mut st = initialized();
+        let mut eng = Mock::new();
+        eng.sw = 1024.0;
+        eng.sh = 768.0;
+        assert_eq!(st.vid_init(&mut eng, &reg, 1024.0, 768.0), 1);
+        assert_eq!(st.scale_x, 1.0);
+        assert_eq!(st.width, 1024);
+        assert_eq!(st.y_offset, 0);
+        assert_eq!((st.cursor_x, st.cursor_y), (512, 384));
+        assert_eq!(st.outline_width, 4);
+        assert_eq!((st.buttons_draw_width, st.buttons_draw_height), (240, 40));
+        assert_eq!(eng.count("load_background"), 1);
+        assert_eq!(eng.count("load_bmp_buttons"), 1);
+        assert_eq!(eng.count("font_vid_init"), 1);
+        assert_eq!(st.menu.vid_inits, 1);
+        assert_eq!(eng.loaded_pics.len(), 9); // UI_Precache list
+
+        let mut st2 = initialized();
+        let mut eng2 = Mock::new();
+        assert_eq!(st2.vid_init(&mut eng2, &reg, 600.0, 800.0), 1);
+        assert!((st2.scale_x - 600.0 / 1024.0).abs() < 1e-6);
+        assert_eq!(st2.width, 1024);
+        assert_eq!(st2.y_offset, 298); // trunc(400/0.5859375 - 384) = trunc(298.66)
+        assert_eq!(st2.outline_width, 2); // 4 * 0.5859 trunc
+        assert_eq!((st2.buttons_draw_width, st2.buttons_draw_height), (140, 23));
+
+        // text-input path: only IME resize, returns 0
+        let mut st3 = initialized();
+        st3.text_input = true;
+        let mut eng3 = Mock::new();
+        assert_eq!(st3.vid_init(&mut eng3, &reg, 1024.0, 768.0), 0);
+        assert_eq!(st3.menu.input_resizes, 1);
+        assert!(eng3.loaded_pics.is_empty());
+    }
+
+    #[test]
+    fn apply_custom_colors_from_file() {
+        let mut st = initialized();
+        let mut eng = Mock::new();
+        eng.files.insert(
+            "gfx/shell/colors.lst".into(),
+            "HELP_COLOR 10 20 30\nPROMPT_BG_COLOR 1 2 3\nUNKNOWN 9 9 9\ncon_text_color 7 8 9\nINPUT_FG_COLOR\n".into(),
+        );
+        st.apply_custom_colors(&mut eng);
+        assert_eq!(st.colors.help, pack_rgb(10, 20, 30));
+        assert_eq!(st.colors.prompt_bg, pack_rgb(1, 2, 3));
+        assert_eq!(st.colors.input_fg, pack_rgb(255, 255, 255)); // EOF defaults
+        assert_eq!(eng.console_rgb, Some((7, 8, 9)));
+        // missing file: notice printed, colours untouched, no console set
+        let mut st2 = initialized();
+        let mut eng2 = Mock::new();
+        st2.apply_custom_colors(&mut eng2);
+        assert_eq!(st2.colors.help, UI_COLOR_HELP);
+        assert_eq!(eng2.console_rgb, None);
+        assert!(eng2.prints.iter().any(|p| p.contains("not found")));
+    }
+
+    #[test]
+    fn parse_color_tokens_defaults() {
+        let toks: Vec<String> = ["5", "x", "300"].iter().map(|s| s.to_string()).collect();
+        let mut idx = 0;
+        assert_eq!(parse_color_tokens(&toks, &mut idx), pack_rgb(5, 0, 300));
+        assert_eq!(idx, 3);
+        let toks2: Vec<String> = ["9"].iter().map(|s| s.to_string()).collect();
+        let mut idx2 = 0;
+        assert_eq!(parse_color_tokens(&toks2, &mut idx2), pack_rgb(9, 255, 255));
+        assert_eq!(atoi_c("  -12abc"), -12);
+        assert_eq!(atoi_c("abc"), 0);
+        assert_eq!(atoi_c("+7"), 7);
+    }
+
+    #[test]
+    fn background_map_list_parsing() {
+        let mut st = initialized();
+        let mut eng = Mock::new();
+        let mut content = String::from("1old_format\nmap_a\n2\n\"quoted_map\"\n");
+        for i in 0..40 {
+            content.push_str(&format!("map_{i}\n"));
+        }
+        eng.files.insert("scripts/chapterbackgrounds.txt".into(), content);
+        st.load_background_map_list(&mut eng);
+        assert_eq!(st.bgmapcount, 32); // capped, no C++ overflow
+        assert_eq!(st.bgmaps[0], "map_a");
+        assert_eq!(st.bgmaps[1], "quoted_map");
+        assert_eq!(st.bgmaps[31], "map_29");
+        // missing file: list untouched
+        let mut st2 = initialized();
+        st2.bgmaps = vec!["keep".into()];
+        st2.bgmapcount = 1;
+        let mut eng2 = Mock::new();
+        st2.load_background_map_list(&mut eng2);
+        assert_eq!(st2.bgmaps, ["keep"]);
+    }
+
+    #[test]
+    fn tokenize_config_basics() {
+        let toks = tokenize_config("a \"b c\" // comment\nd /* x */ e { f ; }");
+        assert_eq!(toks, ["a", "b c", "d", "e", "{", "f", ";", "}"]);
+        assert!(tokenize_config("").is_empty());
+        assert!(tokenize_config(" // only comment\n").is_empty());
+    }
+
+    #[test]
+    fn open_update_page_selection() {
+        let mut menu = CMenu::new();
+        menu.game_info.update_url = "https://example.com/up".into();
+        let mut eng = Mock::new();
+        menu.open_update_page(&mut eng, false, false);
+        assert_eq!(eng.shell, ["https://example.com/up"]);
+        menu.open_update_page(&mut eng, true, true);
+        assert_eq!(eng.shell.last().unwrap(), PLATFORM_UPDATE_PAGE);
+        menu.game_info.update_url.clear();
+        menu.open_update_page(&mut eng, false, false);
+        assert_eq!(eng.shell.last().unwrap(), GENERIC_UPDATE_PAGE);
+    }
+
+    #[test]
+    fn update_dialog_flow() {
+        let mut dlg = UpdateDialog::new();
+        let menu = CMenu::new();
+        let mut eng = Mock::new();
+        assert!(dlg.show("nostore"));
+        assert!(!dlg.prefer_store);
+        assert_eq!(dlg.positive_text, "Update");
+        dlg.on_positive(&mut eng, &menu);
+        // engine=true, prefer_store=false ("nostore") -> GENERIC_UPDATE_PAGE
+        assert_eq!(eng.shell, [GENERIC_UPDATE_PAGE]);
+    }
+
+    #[test]
+    fn update_dialog_ignore_and_prefer() {
+        let menu = CMenu::new();
+        let mut eng = Mock::new();
+        let mut dlg = UpdateDialog::new();
+        assert!(dlg.show(""));
+        assert!(dlg.prefer_store);
+        dlg.on_positive(&mut eng, &menu);
+        assert_eq!(eng.shell, [PLATFORM_UPDATE_PAGE]);
+        // negative: ignore forever
+        let mut dlg2 = UpdateDialog::new();
+        assert!(dlg2.show(""));
+        dlg2.on_negative();
+        assert!(dlg2.ignore && !dlg2.shown);
+        assert!(!dlg2.show(""));
+    }
+
+    fn dummy_show() {}
+    fn precache_a() {
+        order().lock().unwrap().push(1);
+    }
+    fn precache_b() {
+        order().lock().unwrap().push(2);
+    }
+    fn order() -> &'static Mutex<Vec<i32>> {
+        static ORDER: OnceLock<Mutex<Vec<i32>>> = OnceLock::new();
+        ORDER.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    #[test]
+    fn registry_prepend_order_and_init_shutdown() {
+        let mut reg = MenuRegistry::new();
+        reg.add_command("cmd_a", dummy_show);
+        reg.add("cmd_b", Some(precache_b), Some(dummy_show));
+        reg.add_command("cmd_c", dummy_show);
+        // head-insertion: iteration is reverse registration order
+        let names: Vec<&str> = reg.command_names().collect();
+        assert_eq!(names, ["cmd_c", "cmd_b", "cmd_a"]);
+        order().lock().unwrap().clear();
+        reg.precache_all();
+        assert_eq!(*order().lock().unwrap(), [2]); // only B has precache... A/C none; order B runs (single entry)
+        // precache order across two entries:
+        let mut reg2 = MenuRegistry::new();
+        reg2.add("a", Some(precache_a), None);
+        reg2.add("b", Some(precache_b), None);
+        order().lock().unwrap().clear();
+        reg2.precache_all();
+        assert_eq!(*order().lock().unwrap(), [2, 1]); // B (last registered) first
+
+        let mut st = UiStatic::new();
+        let mut menu = CMenu::new();
+        let mut eng = Mock::new();
+        eng.cvar_strings.insert("host_ver".into(), "FWGS".into());
+        eng.game_info.update_url = "https://up".into();
+        st.init(&mut eng, &reg, &mut menu);
+        assert!(st.is_xash_fwgs());
+        assert_eq!(menu.game_info.update_url, "https://up");
+        assert_eq!(eng.count("create_maps_list"), 1);
+        assert_eq!(eng.count("clear_button_stack"), 1);
+        assert_eq!(eng.added_cmds, ["cmd_c", "cmd_b", "cmd_a"]);
+        assert!(eng.registered_cvars.iter().any(|(n, _)| n == "ui_language"));
+        assert!(eng.registered_cvars.iter().any(|(n, _)| n == "menu_mp_firsttime"));
+        st.scale_x = 3.0;
+        st.shutdown(&mut eng, &reg);
+        assert_eq!(eng.removed_cmds, ["cmd_c", "cmd_b", "cmd_a"]);
+        assert_eq!(eng.count("free_custom_strings"), 1);
+        assert_eq!(st.initialized, 0);
+        assert_eq!(st.scale_x, 0.0); // memset-zeroed
+        // empty host_ver -> not forked
+        let mut st2 = UiStatic::new();
+        let mut eng2 = Mock::new();
+        let mut menu2 = CMenu::new();
+        st2.init(&mut eng2, &MenuRegistry::new(), &mut menu2);
+        assert!(!st2.is_xash_fwgs());
+    }
+
+    #[test]
+    fn file_dialog_global_caps() {
+        let mut d = UiFileDialogGlobal::new();
+        for i in 0..40 {
+            d.add_pattern(&format!("pat{i}"));
+        }
+        assert_eq!(d.npatterns(), 32);
+        d.set_result(&"x".repeat(300));
+        assert_eq!(d.result.chars().count(), 255);
+    }
+
+    #[test]
+    fn utf_decoder_multibyte() {
+        let mut dec = UtfDecoder::new();
+        assert_eq!(dec.process(b'a'), 'a' as i32);
+        assert_eq!(dec.process(0), 0);
+        // é = C3 A9
+        assert_eq!(dec.process(0xC3), 0);
+        assert_eq!(dec.process(0xA9), 0xE9);
+        // invalid lead resets
+        assert_eq!(dec.process(0x80), 0);
+        assert_eq!(dec.process(b'z'), 'z' as i32);
+    }
+
+    #[test]
+    fn sys_double_time_monotonic() {
+        let a = sys_double_time();
+        let b = sys_double_time();
+        assert!(a >= 0.0 && b >= a);
+    }
+
+    #[test]
+    fn null_backend_smoke() {
+        let mut st = UiStatic::new();
+        let reg = MenuRegistry::new();
+        let mut eng = NullBackend;
+        assert_eq!(st.vid_init(&mut eng, &reg, 800.0, 600.0), 1);
+        st.draw_pic(&mut eng, 0, 0, 1, 1, 0xFFFFFFFF, "x", DrawNormal);
+        let _ = st.draw_string(&mut eng, 1, 0, 0, 100, 10, "hi", 0xFFFFFFFF, 10, 0, 0);
+    }
+}

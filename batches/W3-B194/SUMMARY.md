@@ -1,0 +1,41 @@
+# W3-B194 — порт `xash3d/mainui/menus/PlayerSetup.cpp` (515)
+
+Standalone-крейт `w3_b194`, edition 2021, ноль зависимостей. Только `batches/W3-B194/` (PASS 1: `cargo test` не запускался — центральный прогон у оркестратора).
+
+## API done (реально, логика один в один)
+
+- `MenuPlayerSetup` (= `CMenuPlayerSetup`, алиас сохранён): ctor `new()` — `msgBox(true)` в C++ свёрнут в `YesNoMessageBox`, `new_engine_interface=true`, `PIC_KEEP_8BIT`. Глобал `uiPlayerSetup` заменён явным экземпляром у вызывающего.
+- `init(eng, &GameInfo, &InitOptions)` / `_Init` (`cpp:344-485`) — verbatim: `hideModels` при `hlrally` (stricmp), `hideLogos` без `NEW_ENGINE_INTERFACE`, `QMF_INACTIVE` при `GFL_NOMODELS` на top/bottom/show/hi/view; `banner=ART_BANNER`; `name` (status, `iMaxLength=32`, `LinkCvar("name")`, rect 320,260,256,36); модели (`modelsModel.Update()` → пусто: спин невидим + `hideModels`; иначе `Setup`+`LinkCvar("model",STRING)`, rect 660,580+outline,260,32); слайдеры 0..255 шаг 1 (`topcolor` 340,520,300; `bottomcolor` 340,590,300); чекбоксы (`ui_showmodels` 340,380; `cl_himodels` 340,430); `view` rect 660,260,260,320; `msgBox` текст `Please, choose another player name`; порядок `AddItem`/`AddButton` как в оригинале (background, banner, Done, Game options, Adv options, name, [logo, logoColor, logoImage], [top, bottom, show, hi, model, view?]), `buttons_num=3` → `logoImage` rect 72,230+3*50+10,200,200, лого-спины под ним с `UI_OUTLINE_WIDTH` из `InitOptions`; `gameOpt.SetGrayed(!UI_AdvUserOptions_IsAvailable())`; внутри `_Init` при логотипах — `UpdateLogo()` до `AddItem`.
+- `ModelListModel::update` / `LogosListModel::update` (`cpp:145-209`) — `GetFilesList("models/player/*"|"logos/*.bmp")` (запрос через `EngineFuncs::get_files_list`), `COM_FileBase` + `Q_strncpy(CS_SIZE)`; логотипы: `remapped` (stricmp) пропускается без занятия слота, пустой список файлов → пустой модель.
+- `set_config` (`cpp:216-225`) — порядок записи: name, model, topColor, bottomColor, hiModels, showModels, `WriteNewLogo()` последним.
+- `save_and_pop_menu -> SaveResult` (`cpp:227-237`) — невалидное имя (`check_is_name_valid`) → `msgBox.Show()`, cvar'ы не пишутся; валидно → `SetConfig` + базовый pop фреймворка.
+- `update_model` (`cpp:239-266`) — нет спина (`None`) → только `ForceDisplayString(GetCvarString("model"))`; иначе `PIC_Load("models/player/<m>/<m>.bmp", PIC_KEEP_8BIT)` (`PIC_KEEP_SOURCE` в дереве нигде не определён), `ApplyColorToImagePreview`, cvar `model`, `SetModel(ent, "models/player.mdl")` для `player` иначе `models/player/<m>/<m>.mdl` (только если `view.ent` задан).
+- `update_logo` (`cpp:268-284`) — нет/пустая строка → выход; иначе `PIC_Load("logos/<m>.bmp",0)`, цвет превью, cvar `cl_logofile`, `logoColor.WriteCvar()`.
+- `apply_color_to_image_preview` (`cpp:286-290`) — `ProcessImage(h, -1, (int)top, (int)bottom)`.
+- `apply_color_to_logo_preview` (`cpp:292-310`) — первое stricmp-совпадение с `L(name)` из `G_LOGO_COLORS[9]` (verbatim таблица `cpp:42-53`); нет совпадения/нет строки → белый 255,255,255.
+- `write_new_logo -> bool` (`cpp:312-337`, ветка `NEW_ENGINE_INTERFACE`) — `CBMP::LoadFile("logos/< cur>.bmp")` нет → выход; иначе запись cvar логотипа/цвета, `RemapLogo(r,g,b)` превью, удаление `custom.hpk` + `logos/remapped.bmp`, `COM_SaveFile` длина `GetBitmapHdr()->fileSize`. Без флага — no-op.
+- `reload` (`cpp:487-491`) — сначала логотип, потом модель, с учётом `hide*`.
+- `LogoPreview::draw` (`CMenuLogoPreview::Draw`, `cpp:117-138`) — без картинки: `UI_FillRect(promptBg)` + `L("No logo")` центр/тень; с картинкой: `PIC_Set(h,r,g,b,255)` + `PIC_DrawTrans`; рамка `inputText` при `QM_HIGHLIGHTIFFOCUS`+фокусе, иначе `inputFg`.
+- `on_game_options_pressed` (`cpp:424-428`) — `SetConfig()` + `UI_AdvUserOptions_Menu()`.
+- `ui_player_setup_precache` (`cpp:498-501`) — `PIC_Load(ART_BANNER)`; `ui_player_setup_menu` (`cpp:508-514`) — гейт `GAME_SINGLEPLAYER_ONLY` → не показывается, иначе `Show()`. `MENU_PLAYERS_SETUP_NAME="menu_playersetup"` (регистрация `ADD_MENU` — dedup).
+- Реально: `com_file_base`/`stricmp` (dedup Utils), `check_is_name_valid` (dedup Utils.cpp:558 verbatim), константы `ART_BANNER`, `MAX_PLAYERMODELS=100`, `CS_SIZE=64`, `GFL_NOMODELS=1`, `QMF_INACTIVE=1<<2`, `PIC_KEEP_8BIT=1<<3`, гамемоды 0/1/2 (сверено с `gameinfo.h`, `Primitive.h`, `menu_int.h`, `common.h`).
+- Тесты: 16 шт. в `src/lib.rs` (не гонялись по заданию PASS 1).
+
+## Stub / dedup (локально, помечены в коде)
+
+- `EngineFuncs` (dedup `EngFuncs`/`UI_*`): `get_files_list`, cvar get/set string/float, `pic_load/set/draw_trans`, `fill_rect`/`draw_string`/`draw_rectangle`, `process_image`, `set_model`, `delete_file`, `com_save_file`, `load_logo_bmp`, `localize` (`L()`, default — тождество), `adv_user_options_is_available/menu`, `game_options_menu`, `save_and_pop_menu_framework`. `LogoBmp` (dedup `CBMP`): `remap_logo`, `bitmap`, `bitmap_file_size`.
+- Контролы (dedup): `FieldControl` (Link/WriteCvar CVAR_STRING, усечения iMaxLength/CS_SIZE), `SliderControl` (Setup 0..255, кламп SetCurrentValue), `CheckBoxControl` (`!!GetCvarFloat`, запись 1.0/0.0), `SpinControl` (Setup по модели/диапазону, `GetCurrentString`: `None` без модели, `""` вне списка; `ForceDisplayString`; `SetCurrentValue(str)` поиск точного `strcmp`, не найдено → индекс -1), `YesNoMessageBox` (текст+флаг показа), `PlayerModelView` (`hPlayerImage`, `ent`, rect, flags), `ItemKind` — порядок AddItem вместо живого фреймворка, `DrawPalette`/`FocusAnimation`/`Rect`/`GameInfo` — минимальные срезы.
+- Спины держат снапшот строк (`Vec<String>`) вместо указателя на `CStringArrayModel` — при последующем `Update()` модели спин не перечитывает (см. NEEDS).
+
+## NEEDS (интегратору)
+
+- Свести dedup с каноничными: `CMenuEditable`/`CMenuField`/`CMenuSlider`/`CMenuCheckBox`/`CMenuSpinControl` (рендер, `Display()`, колбэки onChanged/onCvarChange), `CStringArrayModel` (живой указатель модели спина), `CMenuPlayerModelView` (3D-превью/`SetModel`), `CMenuYesNoMessageBox` (Link/стек окон), `CBMP`/`BMPUtils` (`LoadFile`/`RemapLogo`/`GetBitmapHdr`), `CMenuFramework` (`AddItem`/`AddButton`/кнопки/`m_iBtnsNum`/`SaveAndPopMenu`/`Show`/`Reload`/баннер `SetPicture`), `UI::Names::CheckIsNameValid`, `UI::Key`, `L()`, палитра `uiPromptBgColor/colorBase/uiInputTextColor/uiInputFgColor`, `UI_OUTLINE_WIDTH` (передаётся готовым в `InitOptions`), `EngFuncs` (PIC/ProcessImage/cvar/файлы), `UI_AdvUserOptions_Menu`/`UI_GameOptions_Menu`/`UI_AdvUserOptions_IsAvailable`, игры (`gMenu.m_gameinfo`), `ADD_MENU`.
+- Синглтон `uiPlayerSetup`: интегратор владеет экземпляром (или `OnceLock<Mutex<…>>`); статические `itemlist`/`colors` из `_Init` в C++ живут вечно — здесь `logo_colors_model` на экземпляре.
+- `NEW_ENGINE_INTERFACE` и `PIC_KEEP_SOURCE` — compile-time в C++: здесь параметры `InitOptions` (default: new-engine вкл, превью `PIC_KEEP_8BIT`); при интеграции пробросить реальные cfg width/height спин-контролов и `font`/chSize отрисовки (в dedup `draw_string` упрощён до rect+center+shadow).
+- Вынужденные отклонения от UB C++: >100 моделей/логотипов — обрезка до `MAX_PLAYERMODELS` (в C++ переполнение массива); пустой вход `COM_FileBase` — пустая строка (в C++ чтение `in[-1]`); `WriteCvar` без линкованного cvar — no-op (в C++ `CvarSetString(NULL,…)`); `GetText(line==count)` — `""` (в C++ чтение за границей); `WriteNewLogo` без текущей строки логотипа — ранний выход (в C++ `snprintf("%s",NULL)`), длина записи клампится фактическим размером битмапа; `snprintf`-усечения 256/1024 байт сохранены (`snprintf_buf`).
+
+## FIX PASS (2026-12-12)
+
+Было 15 passed / 1 failed → стало 16 passed / 0 failed (`cargo test`, doc-tests 0). Только `batches/W3-B194/` (+ лог в `BATCH_TEST_REPORT2.md`), прод-код не тронут — чинил тест.
+
+Суд по C++: реализация не виновата. `CModelListModel::Update` (`PlayerSetup.cpp:165-170`) дословно `COM_FileBase(filenames[i], name); Q_strncpy(models[m_iCount], name, CS_SIZE)`, а `COM_FileBase` (`Utils.cpp:212-213`) извлекает «base name (no path, no extension)»: от последнего `/` до `.` расширения. Тест `model_list_update_and_cap` клал длинную строку (80×`a`) в каталог (`models/player/<80×a>/x.mdl`) и ждал усечённую до 63 базу (`left: 1, right: 63`) — по C++ база там `x`. Фикс теста: длинным сделано имя файла (`models/player/x/<80×a>.mdl` → 63×`a` после `Q_strncpy`), а папка-ловушка оставлена отдельным 5-м кейсом с ожидаемым `x`.

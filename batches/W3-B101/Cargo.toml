@@ -1,0 +1,11 @@
+[package]
+name = "w3_b101"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+no_trace_msgs = []
+no_debug_msgs = []
+
+[dependencies]

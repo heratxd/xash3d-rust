@@ -1,0 +1,10 @@
+[package]
+name = "w2_b040"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+w2_b043 = { path = "../W2-B043" }
+w2_b039 = { path = "../W2-B039" }
+w2_b045 = { path = "../W2-B045" }
+w2_b057 = { path = "../W2-B057" }

@@ -1,0 +1,18 @@
+[package]
+name = "w2_b046"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+w2_b043 = { path = "../W2-B043" }
+w2_b039 = { path = "../W2-B039" }
+w2_b045 = { path = "../W2-B045" }
+w0_b017 = { path = "../W0-B017" }
+w3_b076 = { path = "../W3-B076" }
+w2_b070 = { path = "../W2-B070" }
+w2_b019 = { path = "../W2-B019" }
+w2_b040 = { path = "../W2-B040" }
+w3_b079 = { path = "../W3-B079" }
+w2_b028 = { path = "../W2-B028" }
+w3_b003 = { path = "../W3-B003" }
+w2_b074 = { path = "../W2-B074" }

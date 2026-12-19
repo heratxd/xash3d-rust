@@ -1,0 +1,8 @@
+[package]
+name = "w3_b174"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+xtypes = { path = "../../xash3d-rs/xtypes" }
+w3_b173 = { path = "../W3-B173" }

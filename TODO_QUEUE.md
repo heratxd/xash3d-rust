@@ -1,0 +1,82 @@
+# TODO реализации: батчи с todo!()
+
+- W2-B024 (59): engine/client/cl_scrn.c
+- W3-B039 (40): engine/common/imagelib/imagelib.h
+- W3-B079 (38): engine/platform/sdl/vid_sdl.c
+- W3-B019 (28): engine/client/gl_rstrobe.c
+- W3-B075 (18): engine/platform/android/vid_android.c
+- W2-B040 (18): engine/common/common.c, engine/common/common.h
+- W3-B086 (17): loader/ext.c, loader/ext.h
+- W3-B089 (12): loader/loader.c, loader/loader.h
+- W3-B172 (9): mainui/font/FreeTypeFont.cpp, mainui/font/FreeTypeFont.h
+- W3-B134 (8): mainui/EngineCallback.cpp
+- W2-B059 (8): engine/common/system.c, engine/common/system.h
+- W2-B049 (7): engine/common/launcher.c
+- W2-B030 (7): engine/client/input.c, engine/client/input.h
+- W3-B006 (6): engine/client/gl_decals.c
+- W3-B174 (5): mainui/font/StbFont.cpp, mainui/font/StbFont.h
+- W3-B092 (5): loader/module.c
+- W3-B091 (5): loader/mmap_anon.c, loader/mmap_anon.h
+- W3-B080 (5): engine/platform/win32/con_win.c
+- W3-B074 (5): engine/platform/android/snd_opensles.c
+- W3-B010 (5): engine/client/gl_image.c
+- W2-B017 (5): engine/client/cl_frame.c
+- W3-B175 (4): mainui/font/WinAPIFont.cpp, mainui/font/WinAPIFont.h
+- W3-B095 (4): loader/registry.c, loader/registry.h
+- W3-B071 (4): engine/platform/android/android_nosdl.c
+- W3-B063 (4): engine/common/soundlib/libmpg/mpg123.c, engine/common/soundlib/libmpg/mpg123.h
+- W3-B038 (4): engine/client/vgui/vgui_draw.c, engine/client/vgui/vgui_draw.h
+- W3-B023 (4): engine/client/gl_studio.c
+- W3-B003 (4): engine/client/gl_backend.c
+- W2-B065 (4): engine/server/sv_cmds.c
+- W2-B028 (4): engine/client/console.c
+- W2-B019 (4): engine/client/cl_main.c
+- W3-B189 (3): mainui/menus/LoadGame.cpp
+- W3-B097 (3): loader/win32.c, loader/win32.h
+- W3-B088 (3): loader/ldt_keeper.c, loader/ldt_keeper.h
+- W3-B072 (3): engine/platform/android/dlsym-weak.cpp, engine/platform/android/dlsym-weak.h
+- W3-B029 (3): engine/client/s_load.c
+- W3-B027 (3): engine/client/joyinput.c, engine/client/joyinput.h
+- W3-B021 (3): engine/client/gl_sprite.c
+- W3-B017 (3): engine/client/gl_rmisc.c
+- W3-B015 (3): engine/client/gl_rmain.c
+- W2-B070 (3): engine/server/sv_init.c
+- W2-B042 (3): engine/common/crashhandler.c
+- W2-B035 (3): engine/common/avikit.c
+- W3-B128 (2): mainui/BMPUtils.h
+- W3-B093 (2): loader/pe_image.c
+- W3-B077 (2): engine/platform/sdl/gl_sdl.c
+- W3-B073 (2): engine/platform/android/linker.h
+- W3-B064 (2): engine/common/soundlib/libmpg/parse.c
+- W3-B061 (2): engine/common/soundlib/libmpg/libmpg.c, engine/common/soundlib/libmpg/libmpg.h
+- W3-B060 (2): engine/common/soundlib/libmpg/layer3.c
+- W3-B056 (2): engine/common/soundlib/libmpg/frame.c, engine/common/soundlib/libmpg/frame.h
+- W3-B030 (2): engine/client/s_main.c
+- W3-B020 (2): engine/client/gl_rsurf.c
+- W3-B012 (2): engine/client/gl_mirror.c
+- W3-B002 (2): engine/client/cl_video.c
+- W2-B069 (2): engine/server/sv_game.c
+- W2-B066 (2): engine/server/sv_custom.c
+- W2-B057 (2): engine/common/Sequence.c
+- W2-B050 (2): engine/common/library.c, engine/common/library.h
+- W2-B022 (2): engine/client/cl_parse.c
+- W2-B018 (2): engine/client/cl_game.c
+- W1-B049 (2): engine/server/sv_pmove.c
+- W1-B044 (2): engine/common/netchan.h
+- W1-B040 (2): engine/client/cl_pmove.c
+- W3-B085 (1): loader/elfdll.c
+- W3-B081 (1): game_launch/xash.c
+- W3-B048 (1): engine/common/soundlib/snd_mp3.c
+- W3-B033 (1): engine/client/s_stream.c
+- W3-B018 (1): engine/client/gl_rpart.c
+- W3-B013 (1): engine/client/gl_refrag.c
+- W2-B058 (1): engine/common/sys_con.c
+- W2-B054 (1): engine/common/model.c
+- W2-B053 (1): engine/common/mod_studio.c
+- W2-B020 (1): engine/client/cl_menu.c
+- W2-B016 (1): engine/client/cl_events.c
+- W2-B015 (1): engine/client/cl_demo.c
+- W1-B045 (1): engine/common/pm_local.h
+- W1-B042 (1): engine/common/net_encode.c, engine/common/net_encode.h
+- W0-B024 (1): pm_shared/pm_shared.h
+- W0-B011 (1): engine/common/crtlib.c, engine/common/crtlib.h

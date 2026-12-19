@@ -1,0 +1,6 @@
+[package]
+name = "w1_b012"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]

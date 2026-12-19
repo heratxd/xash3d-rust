@@ -1,0 +1,81 @@
+# W3-B047 — snd_main.c → Rust (PASS 1, файлы только; cargo test — оркестратор)
+
+Источник: `xash3d/engine/common/soundlib/snd_main.c` (286 строк, 10 функций).
+Крейт: `w3_b047`, edition 2021, zero deps, `src/lib.rs` (20 тестов).
+
+## Сделано REAL (диспетчерская логика, не стабы)
+
+- `SndLib::sound_reset` (`Sound_Reset`): сброс только текущего состояния
+  (`type=WF_UNKNOWN`, rate/width/channels/loopstart/samples/flags/size=0,
+  `wav=None`); таблицы, `tempbuffer`, `cmd_flags` не трогаются — как в C.
+- `SndLib::sound_pack` (`SoundPack`): перенос состояния в `WavData` с
+  кастами C (`int→u16/u8`, `uint→i32`, `int→u32`). Отклонение: буфер
+  забирается `mem::take`, а не шарится указателем (владение Rust).
+- `fs_load_sound` (`FS_LoadSound`) 1:1: reset → совпадение ext с таблицей
+  режет расширение и ставит `anyformat=false` (иначе все форматы) →
+  хак `#`+буфер пропускает файловую фазу → файловая фаза по formatstring
+  (`sound/%s%s.%s`/`%s%s.%s`, пустой файл не считается: `filesize>0`) →
+  внутренняя фаза по буферу → при провале offline-D_NOTE или D_WARN
+  (кроме `#`-имён). Квирк anyformat (имя не режется, путь `foo.ogg.wav`)
+  сохранён и покрыт тестом.
+- `fs_free_sound`: `Some` дропает буфер+пак, `None` → D_WARN.
+- `fs_open_stream`: та же ext/anyformat-логика, первому успешному
+  `openfunc` присваивается его формат (`stream->format = format`);
+  провал → offline-D_NOTE / couldn't open-D_NOTE (в C оба D_NOTE).
+- `fs_stream_info`: `loopStart=-1`, `flags=SOUND_STREAM`, `samples=0`,
+  `buffer=None`, rate/width/channels/size/type из потока. Отклонение:
+  свежий `WavData` вместо общей C `static`.
+- `fs_read_stream`/`fs_get_stream_pos`/`fs_set_stream_pos`/`fs_free_stream`:
+  все C-гарды (`NULL`-поток, нет формата, нет колбэка, `bytes<=0`/NULL-буфер
+  → 0 / -1 / no-op) и диспетчер в колбэки формата.
+- Хелперы 1:1: `file_extension` (`FS_FileExtension`: последняя точка после
+  последнего `/ \ :`), `strip_extension` (`FS_StripExtension`, включая
+  квирк `.wav` без обрезки), `format_path` (`Q_sprintf` с 3×`%s`).
+
+## API
+
+Done (REAL): типы `WavData`, `SndLib` (=`sndlib_t`), `LoadWavFmt`,
+`StreamFmt`, `Stream` (=`stream_t`), `MsgLevel`; константы `WF_*`,
+`SOUND_*` (`LOOPED/STREAM/RESAMPLE/CONVERT16BIT`), `OUTBUF_SIZE`;
+функции `fs_load_sound`, `fs_free_sound`, `fs_open_stream`,
+`fs_stream_info`, `fs_read_stream`, `fs_get_stream_pos`,
+`fs_set_stream_pos`, `fs_free_stream` (+ методы `load_sound`/`open_stream`/
+`sound_reset`/`sound_pack`); колбэки `LoadFunc`, `StreamOpenFunc`,
+`StreamReadFunc`, `StreamSetPosFunc`, `StreamGetPosFunc`, `StreamFreeFunc`.
+
+Stub/DEDUP-поверхность (локальные, настоящий бэкенд — у потребителей):
+- Треит `SoundBackend` (`load_file` = `FS_LoadFile(...,false)`,
+  `msg_dev` = `MsgDev` D_NOTE/D_WARN) — помечен DEDUP.
+- Типы `wavdata_t`/`sndlib_t`/`loadwavfmt_t`/`streamfmt_t`/`stream_t`
+  и константы — минимальные подмножества common.h/soundlib.h, помечены
+  DEDUP; `stream_t.file`+`ptr` слиты в `Stream.state: Option<Box<dyn Any+Send>>`.
+- Декодеры форматов сюда не входят: `loadfunc`/`openfunc` — колбэки
+  таблиц, их заполняют `Sound_LoadWAV`/`Sound_LoadMPG`/`Stream_Open*`
+  (snd_wav/snd_mp3) и `Sound_Init` (snd_utils.c) при интеграции.
+- Отклонение: запись с formatstring, но без loadfunc/openfunc,
+  пропускается, а не разыменовывает NULL как в C.
+
+## NEEDS
+
+- Реальный `SoundBackend` поверх движковой FS (`FS_LoadFile`) и `MsgDev`;
+  связать таблицы с `load_game`/`stream_game` (snd_utils.c) и декодерами
+  WAV/MPG (`Sound_LoadWAV`/`Sound_LoadMPG`, `Stream_Open/Read/SetPos/GetPos/FreeWAV|MPG`)
+  под сигнатуры `LoadFunc`/`Stream*Func` (декодер пишет в `SndLib`, а не в глобалку).
+- `Mem_Alloc` пула `host.soundpool`/`Mem_Free` заменены владением `Vec<u8>` —
+  при интеграции на единую аллокацию движка не требуется, но `WavData.buffer`
+  потребители ждут как `byte*` — нужен адаптер владения на границе.
+- Тесты (20) гоняет центральный cargo test: фейковые loadfunc/openfunc,
+  HashMap-бэкенд; PASS 1 по заданию не запускались.
+
+## FIX PASS (W3-B047)
+
+- Центральная ошибка E0382 (`use of partially moved value: pack`) в
+  `fs_free_sound` (`src/lib.rs`): `drop(pack.buffer)` частично мувил `pack`,
+  после чего `drop(pack)` запрещён компилятором.
+- Фикс (минимальный, семантика сохранена): деструктуризация
+  `let WavData { buffer, .. } = pack; drop(buffer);` — буфер дропается
+  явно (`Mem_Free(pack->buffer)`), остальные поля `WavData` — скаляры `Copy`,
+  их дроп эквивалентен `Mem_Free(pack)`. Поведение для `None` (D_WARN) не изменено.
+- Проверка: `cargo test` — GREEN, 20 passed / 0 failed / 0 ignored
+  (+ 0 doc-tests). Остались 6 pre-existing warnings про сравнения
+  function pointers в derive `PartialEq/Eq` — вне скоупа фикса, не трогались.
