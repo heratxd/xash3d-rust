@@ -2423,6 +2423,31 @@ pub struct SpawnState {
     pub fake_client_seq: u32,
     /// `pfnBuildSoundMsg` буфер (write_sound_msg собирает до вызова).
     pub sound_msg_pending: Vec<u8>,
+    // ---- REMAINING audit: слоты 6/7/8/11/95/96/97/98 (были стабы) ----
+    /// Виртуальная FS движка для `COM_LoadFileForMe`: путь (lower,
+    /// слэши нормализованы) → байты. Реальный FS — периметр интегратора.
+    pub vfs_files: std::collections::HashMap<String, Vec<u8>>,
+    /// Время файлов (сек) для `COM_CompareFileTime` (FS_FileTime).
+    pub vfs_times: std::collections::HashMap<String, c_int>,
+    /// `pfnChangeLevel` гейт (sv_game.c `last_spawncount` + `0.5f` rest).
+    pub change_level_last_spawncount: c_int,
+    pub change_level_next_time: f32,
+    /// `pfnGetSpawnParms`/`pfnSaveSpawnParms` — obsolete в C (Host_Error);
+    /// здесь счётчики+лог вместо аборта (см. тела).
+    pub get_spawn_parms_calls: u32,
+    pub save_spawn_parms_calls: u32,
+    /// `sv.background` (pfnChangeLevel gate).
+    pub background: bool,
+    /// `host.realtime` для changelevel-гейта (SpawnState::time — серверное
+    /// время; интегратор при нужде подмешивает realtime отдельно).
+    pub host_realtime: f32,
+    /// Записи `pfnMoveToOrigin`: (ent_idx, goal, dist, move_type).
+    pub move_to_origin_log: Vec<(c_int, [f32; 3], f32, c_int)>,
+    /// `pfnEndSection` — команды, ушедшие в очередь (как server_commands).
+    pub end_section_log: Vec<String>,
+    /// `pfnLoadFileForMe` аллокации (указатель → длина): `pfnFreeFile`
+    /// освобождает только эти (чужие указатели игнорируются, не free).
+    pub load_file_allocs: Vec<(usize, usize)>,
 }
 
 /// Итог одного [`GameFrame`]-шага (`game_frame_step`).
@@ -2523,6 +2548,17 @@ impl SpawnState {
             client_info: std::collections::HashMap::new(),
             fake_client_seq: 0,
             sound_msg_pending: Vec::new(),
+            vfs_files: std::collections::HashMap::new(),
+            vfs_times: std::collections::HashMap::new(),
+            change_level_last_spawncount: 0,
+            change_level_next_time: 0.0,
+            get_spawn_parms_calls: 0,
+            save_spawn_parms_calls: 0,
+            background: false,
+            host_realtime: 0.0,
+            move_to_origin_log: Vec::new(),
+            end_section_log: Vec::new(),
+            load_file_allocs: Vec::new(),
         };
         let _ = &mut s;
         s
@@ -3752,6 +3788,155 @@ mod spawn_bodies {
         let _ = (ent, fstr(cvar_name).unwrap_or_default());
         if !value.is_null() { unsafe { *value = 0; } }
     }
+    // ---- REMAINING audit: 8 слотов, бывших нейтральными стабами ----
+    /// `pfnChangeLevel` (sv_game.c:1238): гейты C дословно
+    /// (`!s1 || s1[0]<=' ' || background`, `next_time > realtime`,
+    /// `spawncount == last`), затем очередь `changelevel …`.
+    /// Интегратору: `next_time` ставится ДО проверки spawncount (C) —
+    /// сохранено; `time` здесь — `host_realtime` SpawnState, а
+    /// `spawncount` — `max_entities` (точного поля в SpawnState нет).
+    extern "C" fn change_level(s1: *const u8, s2: *const u8) {
+        hit(6);
+        let a = fstr(s1).unwrap_or_default();
+        let b = fstr(s2).unwrap_or_default();
+        with_spawn_state(|st| {
+            if a.is_empty() || a.as_bytes()[0] <= b' ' || st.background { return; }
+            if st.change_level_next_time > st.host_realtime { return; }
+            st.change_level_next_time = st.host_realtime + 0.5;
+            if st.max_entities == st.change_level_last_spawncount { return; }
+            st.change_level_last_spawncount = st.max_entities;
+            let cmd = if s2.is_null() || b.is_empty() {
+                format!("changelevel {a}\n")
+            } else {
+                format!("changelevel {a} {b}\n")
+            };
+            st.server_commands.push(cmd);
+        });
+    }
+    /// `pfnGetSpawnParms` (sv_game.c:1270) — obsolete, C = Host_Error.
+    /// Здесь: счётчик+лог (не аборт): живой мир интегратора может решить
+    /// fatal сам; спавн CS слот не дёргает.
+    extern "C" fn get_spawn_parms(ent: *mut c_void) {
+        hit(7);
+        let idx = if ent.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi)) };
+        with_spawn_state(|st| {
+            st.get_spawn_parms_calls += 1;
+            st.alert_log.push(format!("SV_GetSpawnParms: obsolete ent={idx}"));
+        });
+    }
+    /// `pfnSaveSpawnParms` (sv_game.c:1282) — близнец выше.
+    extern "C" fn save_spawn_parms(ent: *mut c_void) {
+        hit(8);
+        let idx = if ent.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi)) };
+        with_spawn_state(|st| {
+            st.save_spawn_parms_calls += 1;
+            st.alert_log.push(format!("SV_SaveSpawnParms: obsolete ent={idx}"));
+        });
+    }
+    /// `pfnMoveToOrigin` (sv_game.c:1305): валидации C
+    /// (`SV_IsValidEdict`, `!pflGoal` → MsgDev warn + return), затем
+    /// запись цели в журнал. Сама `SV_MoveToOrigin` (шаг/полёт) —
+    /// физика движка, периметр интегратора (см. REMAINING в SUMMARY).
+    extern "C" fn move_to_origin(ent: *mut c_void, goal: *const f32, dist: f32, move_type: c_int) {
+        hit(11);
+        if ent.is_null() || goal.is_null() {
+            with_spawn_state(|st| st.alert_log.push("SV_MoveToOrigin: invalid entity/goal".to_string()));
+            return;
+        }
+        let g = read_vec3(goal);
+        let idx = with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi));
+        let n = with_spawn_state(|st| st.edicts.len());
+        if idx < 0 || idx as usize >= n {
+            with_spawn_state(|st| st.alert_log.push(format!("SV_MoveToOrigin: invalid entity idx={idx}")));
+            return;
+        }
+        with_spawn_state(|st| st.move_to_origin_log.push((idx, g, dist, move_type)));
+    }
+    /// `COM_LoadFileForMe` (common.c:278): `FS_LoadFile` по `vfs_files`,
+    /// `malloc(len+1)`-копия с NUL (`*pLength = len`; пустое имя →
+    /// `*pLength = 0`, NULL). `COM_FixSlashes` = нормализация `\` → `/`.
+    extern "C" fn load_file_for_me(filename: *const u8, plength: *mut c_int) -> *mut u8 {
+        hit(95);
+        let name0 = fstr(filename).unwrap_or_default();
+        if name0.is_empty() {
+            if !plength.is_null() { unsafe { *plength = 0; } }
+            return std::ptr::null_mut();
+        }
+        let key = name0.replace('\\', "/").to_ascii_lowercase();
+        let data = with_spawn_state(|st| st.vfs_files.get(&key).cloned());
+        match data {
+            Some(mut bytes) => {
+                let len = bytes.len() as c_int;
+                if !plength.is_null() { unsafe { *plength = len; } }
+                bytes.push(0);
+                let boxed = bytes.into_boxed_slice();
+                let total = boxed.len();
+                let ptr = Box::leak(boxed).as_mut_ptr();
+                let addr = ptr as usize;
+                with_spawn_state(|st| st.load_file_allocs.push((addr, total)));
+                ptr
+            }
+            None => {
+                if !plength.is_null() { unsafe { *plength = 0; } }
+                std::ptr::null_mut()
+            }
+        }
+    }
+    /// `COM_FreeFile` (common.c:352): `free(buffer)`. Освобождает только
+    /// указатели, выданные `load_file_for_me` этого SpawnState
+    /// (чужие/NULL — no-op, без UB).
+    extern "C" fn free_file(buffer: *mut c_void) {
+        hit(96);
+        if buffer.is_null() { return; }
+        let addr = buffer as usize;
+        let len = with_spawn_state(|st| {
+            let pos = st.load_file_allocs.iter().position(|(a, _)| *a == addr);
+            pos.map(|p| st.load_file_allocs.swap_remove(p).1)
+        });
+        if let Some(len) = len {
+            let sl = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, len) };
+            let _ = unsafe { Box::from_raw(sl) };
+        }
+    }
+    /// `pfnEndSection` (sv_game.c:4451): `oem_end_credits` → Host_Credits
+    /// (dedicated.c: пустой no-op там тоже — лог), иначе очередь
+    /// `endgame "<section>"`. Сравнение C — `Q_stricmp`.
+    extern "C" fn end_section(section: *const u8) {
+        hit(97);
+        let s = fstr(section).unwrap_or_default();
+        with_spawn_state(|st| {
+            if s.eq_ignore_ascii_case("oem_end_credits") {
+                st.alert_log.push(format!("Host_Credits: section={s}"));
+            } else {
+                let cmd = format!("endgame \"{s}\"\n");
+                st.end_section_log.push(cmd.clone());
+                st.server_commands.push(cmd);
+            }
+        });
+    }
+    /// `COM_CompareFileTime` (common.c:482): `*iCompare = 0` сначала;
+    /// оба файла есть по `vfs_times` (FS_FileTime) → `Host_CompareFileTime`
+    /// (-1/0/1 по `<`/`>`), возврат 1; иначе 0. NULL/пустые → 0.
+    extern "C" fn compare_file_time(f1: *const u8, f2: *const u8, icmp: *mut c_int) -> c_int {
+        hit(98);
+        if icmp.is_null() { return 0; }
+        unsafe { *icmp = 0; }
+        let a = fstr(f1).unwrap_or_default();
+        let b = fstr(f2).unwrap_or_default();
+        if f1.is_null() || f2.is_null() || a.is_empty() || b.is_empty() { return 0; }
+        let ka = a.replace('\\', "/").to_ascii_lowercase();
+        let kb = b.replace('\\', "/").to_ascii_lowercase();
+        let (ta, tb) = with_spawn_state(|st| {
+            (st.vfs_times.get(&ka).copied(), st.vfs_times.get(&kb).copied())
+        });
+        match (ta, tb) {
+            (Some(x), Some(y)) => {
+                unsafe { *icmp = if x < y { -1 } else if x > y { 1 } else { 0 }; }
+                1
+            }
+            _ => 0,
+        }
+    }
     extern "C" fn register_tutor_message_shown(tutor_id: c_int) { hit(150); let _ = tutor_id; }
     extern "C" fn get_times_tutor_message_shown(tutor_id: c_int) -> c_int { hit(151); let _ = tutor_id; 0 }
     extern "C" fn process_tutor_message_decay_buffer(buffer: *mut u8, size: c_int) { hit(152); let _ = (buffer, size); }
@@ -4032,6 +4217,15 @@ mod spawn_bodies {
         put(154, reset_tutor_message_decay_data as *const () as usize);
         put(155, query_client_cvar_value as *const () as usize);
         put(156, query_client_cvar_value2 as *const () as usize);
+        // REMAINING audit: живые тела вместо нейтральных стабов handshake.
+        put(6, change_level as *const () as usize);
+        put(7, get_spawn_parms as *const () as usize);
+        put(8, save_spawn_parms as *const () as usize);
+        put(11, move_to_origin as *const () as usize);
+        put(95, load_file_for_me as *const () as usize);
+        put(96, free_file as *const () as usize);
+        put(97, end_section as *const () as usize);
+        put(98, compare_file_time as *const () as usize);
         // pure-слоты build_enginefuncs: Rust-ABI тела несовместимы с FFI
         // (см. make_vectors_c) — spawn-install заменяет их C-обёртками.
         put(9, vec_to_yaw as *const () as usize);
@@ -4082,9 +4276,10 @@ pub fn install_spawn_enginefuncs_with_dll_copy(table: &mut EngineFuncs, state: *
 /// (тот же набор тел: spawn + лог/сообщения/трейсы/поиск поверх
 /// `SpawnState`). Вызывать перед `pfnServerActivate`/`pfnClientConnect`/
 /// `PlayerPreThink` — телa живут на thread-local `SpawnState`.
-/// Оставшиеся слоты (ChangeLevel/GetSpawnParms/SaveSpawnParms/
-/// MoveToOrigin/LoadFileForMe/FreeFile/EndSection/CompareFileTime)
-/// остаются нейтральными стабами handshake.
+/// REMAINING audit: слоты 6/7/8/11/95/96/97/98 теперь живые тела поверх
+/// `SpawnState` (changelevel-гейт, spawn-parms счётчики, MoveToOrigin
+/// журнал, VFS `vfs_files`/`vfs_times`, EndSection) — заполняются
+/// интегратором до спавна. Нейтральных стабов handshake не осталось.
 pub fn install_live_enginefuncs(table: &mut EngineFuncs, state: *mut SpawnState) {
     install_spawn_enginefuncs(table, state);
 }
@@ -4390,6 +4585,80 @@ mod tests {
         assert_ne!(hs_table.words[0], before[0]);
         assert_ne!(hs_table.words[39], before[39], "pfnServerCommand must be patched (records)");
         assert_ne!(hs_table.words[40], before[40], "pfnServerExecute must be patched");
+    }
+
+    #[test]
+    fn remaining_audit_slots_live_on_spawn_state() {
+        let mut st = SpawnState::new(64, 4);
+        st.vfs_files.insert("gfx/logo.txt".to_string(), b"hello".to_vec());
+        st.vfs_times.insert("a.txt".to_string(), 100);
+        st.vfs_times.insert("b.txt".to_string(), 200);
+        let mut table = stub_enginefuncs_table();
+        let before = table.words;
+        install_spawn_enginefuncs(&mut table, &mut st);
+        for i in [6usize, 7, 8, 11, 95, 96, 97, 98] {
+            assert_ne!(table.words[i], before[i], "slot {i} must be a live body, not the handshake stub");
+        }
+        let ptr = st.edicts.as_ptr() as *mut c_void;
+        let goal: [f32; 3] = [10.0, 20.0, 30.0];
+        let mut len: c_int = -1;
+        let call = |idx: usize, a: usize, b: usize, c: usize| -> usize {
+            let f: usize = table.words[idx];
+            let g: unsafe extern "C" fn(usize, usize, usize) -> usize = unsafe { std::mem::transmute(f) };
+            unsafe { g(a, b, c) }
+        };
+        // pfnLoadFileForMe: VFS hit (len + NUL-копия), затем FreeFile.
+        let p = call(95, b"GFX/LOGO.TXT\0".as_ptr() as usize, &mut len as *mut _ as usize, 0);
+        assert!(p != 0 && len == 5);
+        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, 6) };
+        assert_eq!(bytes, b"hello\0");
+        let freef: unsafe extern "C" fn(usize) = unsafe { std::mem::transmute(table.words[96]) };
+        unsafe { freef(p) };
+        assert!(st.load_file_allocs.is_empty());
+        // miss: NULL + len 0.
+        let p2 = call(95, b"nope.txt\0".as_ptr() as usize, &mut len as *mut _ as usize, 0);
+        assert_eq!(p2, 0);
+        assert_eq!(len, 0);
+        // COM_CompareFileTime: a(100) < b(200) → -1, возврат 1.
+        let mut icmp: c_int = 99;
+        let cf: unsafe extern "C" fn(*const u8, *const u8, *mut c_int) -> c_int =
+            unsafe { std::mem::transmute(table.words[98]) };
+        assert_eq!(unsafe { cf(b"a.txt\0".as_ptr(), b"b.txt\0".as_ptr(), &mut icmp) }, 1);
+        assert_eq!(icmp, -1);
+        assert_eq!(unsafe { cf(b"a.txt\0".as_ptr(), b"a.txt\0".as_ptr(), &mut icmp) }, 1);
+        assert_eq!(icmp, 0);
+        assert_eq!(unsafe { cf(b"a.txt\0".as_ptr(), b"missing.txt\0".as_ptr(), &mut icmp) }, 0);
+        assert_eq!(icmp, 0);
+        // pfnChangeLevel: первый вызов кладёт команду; второй подряд —
+        // гейт next_time (realtime не сдвинулся) → без дублирования.
+        let cl: unsafe extern "C" fn(*const u8, *const u8) =
+            unsafe { std::mem::transmute(table.words[6]) };
+        unsafe { cl(b"newmap\0".as_ptr(), b"start\0".as_ptr()) };
+        assert!(st.server_commands.iter().any(|c| c == "changelevel newmap start\n"));
+        let n_cmds = st.server_commands.len();
+        unsafe { cl(b"newmap2\0".as_ptr(), std::ptr::null()) };
+        assert_eq!(st.server_commands.len(), n_cmds);
+        // pfnMoveToOrigin: валидный ent → журнал; NULL goal → лог, без журнала.
+        let mto: unsafe extern "C" fn(*mut c_void, *const f32, f32, c_int) =
+            unsafe { std::mem::transmute(table.words[11]) };
+        unsafe { mto(ptr, goal.as_ptr(), 100.0, 1) };
+        assert_eq!(st.move_to_origin_log, vec![(0, goal, 100.0f32, 1)]);
+        unsafe { mto(ptr, std::ptr::null(), 1.0, 1) };
+        assert_eq!(st.move_to_origin_log.len(), 1);
+        // pfnGetSpawnParms/SaveSpawnParms: счётчики вместо Host_Error.
+        let gp: unsafe extern "C" fn(*mut c_void) =
+            unsafe { std::mem::transmute(table.words[7]) };
+        unsafe { gp(ptr) };
+        assert_eq!(st.get_spawn_parms_calls, 1);
+        let sp: unsafe extern "C" fn(*mut c_void) =
+            unsafe { std::mem::transmute(table.words[8]) };
+        unsafe { sp(ptr) };
+        assert_eq!(st.save_spawn_parms_calls, 1);
+        // pfnEndSection: обычная секция → очередь endgame.
+        let es: unsafe extern "C" fn(*const u8) =
+            unsafe { std::mem::transmute(table.words[97]) };
+        unsafe { es(b"trainstation1\0".as_ptr()) };
+        assert_eq!(st.end_section_log, vec!["endgame \"trainstation1\"\n".to_string()]);
     }
 
     #[test]
