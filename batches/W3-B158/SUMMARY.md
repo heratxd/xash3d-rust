@@ -101,3 +101,13 @@ grayed/pressed/stack-top/status), стек (push/deup/clear/overflow/last-text),
 
 - **Заменено (0 новых)**: `Point { x, y: i32 }` / `Size { w, h: i32 }` мигрированы в wave2 (`pub use xtypes::{Point, Size};`, локальный `impl new` удалён там же). В wave2C перепроверено: локальных определений `Point`/`Size`/`Rect` и inherent-impl на них в файле нет; вызовов канонных `ZERO`/`scale`/`scale_with`/`add`/`sub`/`AddAssign`/`SubAssign`/`add_vertical`/`add_horizontal`/`is_inside`/`set`/`set_size`/`set_coord` (Point/Size/Rect) в файле нет — менять места вызова не требуется. Rect канона в файле нет. Оставлен локально `WRect { left, right, top, bottom }` (`wrect_t`) — семантика краёв, не `Rect { pt, sz }`, по правилу волны не мигрируется.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B158 cargo test`): `test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Baseline (wave2) — тот же счётчик 41.
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/PicButton.cpp/.h` (523+99): REAL ключ Enter/mouse гейты, draw pic-ветка (state/fade a=(512-(now-lastFocus))>>1/pulse sin/double focus+nofocus/grayed dkGrey/top-stack early-return) + text-ветка, переходы (stack/title-anim/root_changed/lerp). Стаб: `PicButtonHost` 11 методов с no-op дефолтами (PIC_Load->0 и т.п.), интегратор обязан на EngFuncs.
+
+Изменений нет (аудит-only): W3-B190 draw повторяет pic-ветку подмножеством (без pulse-формулы sin и top-stack guard — guard интеграторский через TransitionContext этого порта); `MainDrawBackend` (W3-B190) — тот же шов, что `PicButtonHost`.
+
+Тесты: `41 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b158menu2 cargo test`).
+
+Спека для W3-B127: реализовать `PicButtonHost` поверх `UiBackend` (pic_load/set/draw_additive_rect, draw_string, console_char_height, play_local_sound, parent_item_at_cursor_is_self); статики `TransitionContext` — глобальные при интеграции. Для W2-B019: не нужен.

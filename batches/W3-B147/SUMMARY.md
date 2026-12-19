@@ -56,3 +56,31 @@ Crate: `batches/W3-B147/` (`w3_b147`, edition 2021, zero deps, `src/lib.rs`).
 `COM_LoadFile`, `ClientInGame`, cvars, uiStatic alpha/scale).
 Тесты: `31 passed; 0 failed; 0 ignored` (baseline).
 
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/BackgroundBitmap.cpp/.h`: REAL Draw целиком
+(cover-масштабы `background_scales`, layout-парсер `BackgroundLayout.txt`,
+splash-check, alpha-restore guard) за трейтом `BackgroundBackend`.
+Стаб: только `NoopBackgroundBackend` (дефолты no-op) + dedup-типы
+(`Point/Size` мигрированы в xtypes wave2-retry; `CColor/HImage/EAnimation/
+ParentInfo` локальные). `VidInit` в конце НЕ зовёт `BaseItem::VidInit`
+(NEEDS интегратору с W3-B149 — dedup при слиянии).
+
+Реализовано для запускаемого главного меню: публичный
+`RecordingBackgroundBackend` (fill_rects/pic_draws/pic_sets/draw_pics +
+настраиваемые screen/in_game/ui_renderworld) — раньше recording-бэкенд
+жил только тестовым `Rec` внутри crate. Через него интегратор
+(W3-B190/W3-B127) эмиттит фон: без тайлов `DrawColor` fill,
+с тайлами+`szPic` — `UI_DrawPic` белым, тайловый layout — `PIC_Set/Draw`.
+
+Тесты: `33 passed; 0 failed; 0 ignored` (baseline 31 + 2 FULL MENU:
+`full_recording_background_draw_color`, `full_recording_background_draw_pic_white`).
+Doc-tests `0 passed`. Команда:
+`CARGO_TARGET_DIR=/tmp/opencode/rt-b147menu2 cargo test`.
+
+Спека для W3-B127: реализовать `BackgroundBackend` поверх `UiBackend`
+(`pic_load/pic_set/pic_draw/fill_rgba`→`UI_FillRect`, `draw_pic`→`UI_DrawPic`,
+`load_file`→`COM_LoadFile`, `file_exists`, `client_in_game`, `cvar_float`,
+`screen_width/height`, uiStatic alpha/scale). Для W2-B019: ничего напрямую
+(шлюз — W3-B127 `load_background`).

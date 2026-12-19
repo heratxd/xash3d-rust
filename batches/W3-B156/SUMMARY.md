@@ -158,3 +158,13 @@ named events, load_res happy/unknown-skip/self-tag/фэйлы, init-once+хук�
 
 - **Заменено (0 новых)**: `Point { x, y: i32 }` / `Size { w, h: i32 }` мигрированы в wave2 (`pub use xtypes::{Point, Size};`, локальный `impl new` удалён там же). В wave2C перепроверено: локальных определений `Point`/`Size`/`Rect` и inherent-impl на них в файле нет; вызовов канонных `ZERO`/`scale`/`scale_with`/`add`/`sub`/`AddAssign`/`SubAssign`/`add_vertical`/`add_horizontal`/`is_inside`/`set`/`set_size`/`set_coord` (Point/Size/Rect) в файле нет — менять места вызова не требуется. Rect в файле отсутствует — мигрировать нечего.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B156 cargo test`): `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Baseline (wave2) — тот же счётчик 22.
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/ItemsHolder.cpp/.h`: REAL курсор (AdjustCursor wrap, SetCursor, CursorMoved фокус-звуки), Key dispatch (down/up по on_down, grayed/inactive гейт, broadcast IGNOREOCUS, навигация стрелки/TAB), Char, MouseMove (обратный порядок, HASMOUSEFOCUS), Init/VidInit/Reload, Draw (hidden/hiddenbyparent skip + borderclip).
+
+Изменений нет (аудит-only): W3-B190 `adjust_cursor/mouse_move/draw` — recording-подмножества этой семантики (wrap=true дефолт, skip inactive/mouseonly/hidden); полный dispatch (grayed-broadcast, on_down-up) — при dedup с этим портом.
+
+Тесты: `22 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b156menu2 cargo test`).
+
+Спека для W3-B127: подключить ItemsHolder как держателя items CMenuMain (cursor/cursor_prev, HASKEYBOARD/HASMOUSE focus swap, borderclip). Для W2-B019: не нужен.

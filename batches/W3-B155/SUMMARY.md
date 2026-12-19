@@ -106,3 +106,13 @@ DrawAnimation-override, Draw (fade 0→0.5→1.0, центровка, цвет, 
 
 - **Заменено (0 новых)**: `Point { x, y: i32 }` / `Size { w, h: i32 }` мигрированы в wave2 (`pub use xtypes::{Point, Size};`, локальный `impl new` удалён там же). В wave2C перепроверено: локальных определений `Point`/`Size`/`Rect` и inherent-impl на них в файле нет; вызовов канонных `ZERO`/`scale`/`scale_with`/`add`/`sub`/`AddAssign`/`SubAssign`/`add_vertical`/`add_horizontal`/`is_inside`/`set`/`set_size`/`set_coord` (Point/Size/Rect) в файле нет — менять места вызова не требуется. Rect в файле отсутствует — мигрировать нечего. `set_coord(x,y)`/`set_size(w,h)` на `MenuBaseItem` (не `Rect::set_coord(Point)`) — свои методы GUI-класса, не тронуты.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B155 cargo test`): `test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Baseline (wave2) — тот же счётчик 12.
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/Framework.cpp/.h`: REAL `CMenuFramework` (Show RootChanged->Base, Draw status fade/center/yOffset+720*scaleY/uiColorHelp, Hide root-условие, Init/VidInit порядок, AddButton 16-кап+Host_Error, DrawAnimation title-anim). Стабы: `DefaultBaseWindowOps` счётчики вместо BaseWindow/ItemsHolder, `EventCallback=Box<dyn FnMut()>`, PicButton без загрузки hPic.
+
+Изменений нет (аудит-only): W3-B190 `draw_status` повторяет Framework Draw-формулу; root_changed/title_anim при интеграции — статики W3-B158.
+
+Тесты: `12 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b155menu2 cargo test`).
+
+Спека для W3-B127: `BaseWindowOps/PicButtonStatics/EngineDraw` поверх `UiBackend`+W3-B150/W3-B156; `UiStaticSnapshot` заполнить (realTime/xOffset/yOffset/scaleX/Y/screen). Для W2-B019: не нужен напрямую.

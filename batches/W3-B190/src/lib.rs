@@ -154,8 +154,39 @@ pub const QMF_DROPSHADOW: u32 = 1 << 4;
 pub const QMF_HASMOUSEFOCUS: u32 = 1 << 6;
 pub const QMF_MOUSEONLY: u32 = 1 << 7;
 pub const QMF_NOTIFY: u32 = 1 << 9;
+pub const QMF_HASKEYBOARDFOCUS: u32 = 1 << 11;
+pub const QMF_DISABLESCAILING: u32 = 1 << 13;
 pub const QMF_HIDDENBYPARENT: u32 = 1 << 30;
 pub const QMF_HIDDEN: u32 = 1 << 31;
+
+/// Коды клавиш навигации/активации (keydefs.h) — FULL MENU, dedup
+/// с W3-B156/B158: `K_TAB=9`, `K_ENTER=13`, `K_KP_ENTER=169`,
+/// стрелки 128..131, keypad 161/163/165/167, `K_MOUSE1=241`.
+pub const K_TAB: i32 = 9;
+pub const K_ENTER: i32 = 13;
+pub const K_KP_ENTER: i32 = 169;
+pub const K_UPARROW: i32 = 128;
+pub const K_DOWNARROW: i32 = 129;
+pub const K_LEFTARROW: i32 = 130;
+pub const K_RIGHTARROW: i32 = 131;
+pub const K_KP_UPARROW: i32 = 161;
+pub const K_KP_LEFTARROW: i32 = 163;
+pub const K_KP_RIGHTARROW: i32 = 165;
+pub const K_KP_DOWNARROW: i32 = 167;
+pub const K_MOUSE1: i32 = 241;
+
+/// Состояния PicButton (PicButton.h) — FULL MENU, dedup с W3-B158.
+pub const BUTTON_NOFOCUS: i32 = 0;
+pub const BUTTON_FOCUS: i32 = 1;
+pub const BUTTON_PRESSED: i32 = 2;
+
+/// Дефолт `uiColorHelp = 0xFF7F7F7F` (BaseMenu.cpp:68) — FULL MENU,
+/// dedup с W3-B155/W3-B127.
+pub const UI_COLOR_HELP_DEFAULT: u32 = 0xFF7F7F7F;
+/// Дефолт `uiColorWhite` (BackgroundBitmap/PicButton) — FULL MENU.
+pub const UI_COLOR_WHITE: u32 = 0xFFFF_FFFF;
+/// `uiColorDkGrey = 0x80404040` (Bitmap.cpp) — FULL MENU grayed-п. ветка.
+pub const UI_COLOR_DK_GREY: u32 = 0x8040_4040;
 
 /// Анимация фокуса (Primitive.h:87-92) — dedup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,6 +295,32 @@ pub struct UiStaticSnapshot {
     pub scale_y: f32,
     pub screen_width: i32,
     pub screen_height: i32,
+    // --- FULL MENU (аддитивно, дефолты = нулевые/1.0; существующие
+    // литералы struct-update не ломаются) ---
+    /// `uiStatic.scaleX` (PicButton status-x: `290*scaleX`).
+    pub scale_x: f32,
+    /// `uiStatic.xOffset` (Framework Init/VidInit pos).
+    pub x_offset: i32,
+    /// `uiStatic.yOffset` (Framework pos/status-y).
+    pub y_offset: i32,
+    /// `uiStatic.realTime` (PicButton pulse/fade, Framework status fade).
+    pub real_time: i32,
+    /// `uiStatic.buttons_draw_width` (PicButton DrawButton w; 0 → `size.w`).
+    pub buttons_draw_width: i32,
+    /// `uiStatic.buttons_draw_height` (0 → `size.h`).
+    pub buttons_draw_height: i32,
+    /// `uiStatic.buttons_width` (rects-столбец PicButton, дефолт 240).
+    pub buttons_width: i32,
+    /// `uiColorHelp` (Framework status + PicButton notify-text).
+    pub ui_color_help: u32,
+    /// `uiColorWhite` (PicButton non-grayed).
+    pub ui_color_white: u32,
+    /// `uiColorDkGrey` (PicButton grayed).
+    pub ui_color_dk_grey: u32,
+    /// `EngFuncs::ConsoleCharacterHeight()` (PicButton status-y центр).
+    pub console_char_height: i32,
+    /// `ui_borderclip->value` (ItemsHolder::Draw красный бордер).
+    pub border_clip: bool,
 }
 impl Default for UiStaticSnapshot {
     fn default() -> Self {
@@ -272,6 +329,18 @@ impl Default for UiStaticSnapshot {
             scale_y: 1.0,
             screen_width: 0,
             screen_height: 0,
+            scale_x: 1.0,
+            x_offset: 0,
+            y_offset: 0,
+            real_time: 0,
+            buttons_draw_width: 0,
+            buttons_draw_height: 0,
+            buttons_width: 240,
+            ui_color_help: UI_COLOR_HELP_DEFAULT,
+            ui_color_white: UI_COLOR_WHITE,
+            ui_color_dk_grey: UI_COLOR_DK_GREY,
+            console_char_height: 0,
+            border_clip: false,
         }
     }
 }
@@ -361,6 +430,221 @@ pub trait FrameworkBaseOps {
 }
 
 // ---------------------------------------------------------------------
+// FULL MENU: recording-friendly draw-backend (аддитивно)
+// ---------------------------------------------------------------------
+
+/// Одна draw-команда полного главного меню (порядок — как вызовы в C:
+/// `ItemsHolder::Draw` → `item->Draw()` → `Framework::Draw` статус).
+/// `kind`: `background` | `banner_logo` | `banner_pic` | `pic_button`
+/// | `bitmap_button` | `status_text` | `border_clip`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawCmd {
+    pub kind: &'static str,
+    pub name: String,
+    pub pos: Point,
+    pub size: Size,
+    pub rect_index: Option<i32>,
+    pub grayed: bool,
+    pub text: String,
+}
+
+/// Шов рендера/full-меню-draw (dedup с W3-B158 `PicButtonHost` +
+/// W3-B151 `BitmapEnv` + W3-B147 `BackgroundBackend` + W3-B155
+/// `EngineDraw`). Все методы — с no-op дефолтами: `Null`-реализация
+/// ничего не рисует, реальная — интегратор (W3-B127 `UiBackend`).
+pub trait MainDrawBackend {
+    fn pic_set(&mut self, _name: &str, _r: i32, _g: i32, _b: i32, _a: i32) {}
+    fn pic_draw_additive_rect(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        _w: i32,
+        _h: i32,
+        _rect_top: i32,
+        _rect_bottom: i32,
+    ) {
+    }
+    fn pic_draw_additive(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn draw_pic(&mut self, _pos: Point, _size: Size, _color: u32, _pic: &str) {}
+    fn fill_rect(&mut self, _pos: Point, _size: Size, _color: u32) {}
+    fn draw_rectangle(&mut self, _pos: Point, _size: Size, _color: u32) {}
+    fn draw_set_text_color(&mut self, _r: i32, _g: i32, _b: i32, _a: i32) {}
+    fn draw_console_string(&mut self, _x: i32, _y: i32, _text: &str) {}
+    fn draw_string(
+        &mut self,
+        _pos: Point,
+        _size: Size,
+        _text: &str,
+        _color: u32,
+        _flags: u32,
+    ) {
+    }
+    fn console_string_len(&self, text: &str) -> i32 {
+        text.len() as i32
+    }
+    fn play_local_sound(&mut self, _name: &str) {}
+}
+
+/// Записывающий backend для тестов/интеграции без движка (FULL MENU).
+#[derive(Clone, Debug, Default)]
+pub struct RecordingMainDrawBackend {
+    pub commands: Vec<DrawCmd>,
+    pub pic_sets: Vec<(String, i32, i32, i32, i32)>,
+    pub console_strings: Vec<(i32, i32, String)>,
+    pub logo_draws: Vec<(String, f32, f32, f32, f32)>,
+    /// Имя последней кнопки из `pic_set` (для `pic_button`-команд).
+    pub last_pic_name: String,
+}
+impl RecordingMainDrawBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn push(&mut self, cmd: DrawCmd) {
+        self.commands.push(cmd);
+    }
+    pub fn kinds(&self) -> Vec<&'static str> {
+        self.commands.iter().map(|c| c.kind).collect()
+    }
+    pub fn names_of(&self, kind: &str) -> Vec<String> {
+        self.commands
+            .iter()
+            .filter(|c| c.kind == kind)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+}
+impl MainDrawBackend for RecordingMainDrawBackend {
+    fn pic_set(&mut self, name: &str, r: i32, g: i32, b: i32, a: i32) {
+        self.pic_sets.push((name.to_owned(), r, g, b, a));
+        self.last_pic_name = name.to_owned();
+    }
+    fn pic_draw_additive_rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, b: i32) {
+        self.commands.push(DrawCmd {
+            kind: "pic_button",
+            name: self.last_pic_name.clone(),
+            pos: Point::new(x, y),
+            size: Size::new(w, h),
+            rect_index: Some(t),
+            grayed: false,
+            text: String::new(),
+        });
+        let _ = b;
+    }
+    fn pic_draw_additive(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn draw_pic(&mut self, pos: Point, size: Size, _color: u32, pic: &str) {
+        self.commands.push(DrawCmd {
+            kind: "bitmap_button",
+            name: pic.to_owned(),
+            pos,
+            size,
+            rect_index: None,
+            grayed: false,
+            text: String::new(),
+        });
+    }
+    fn fill_rect(&mut self, pos: Point, size: Size, _color: u32) {
+        self.commands.push(DrawCmd {
+            kind: "background",
+            name: "background".to_owned(),
+            pos,
+            size,
+            rect_index: None,
+            grayed: false,
+            text: String::new(),
+        });
+    }
+    fn draw_string(&mut self, pos: Point, size: Size, text: &str, _color: u32, _flags: u32) {
+        self.commands.push(DrawCmd {
+            kind: "pic_button_text",
+            name: text.to_owned(),
+            pos,
+            size,
+            rect_index: None,
+            grayed: false,
+            text: text.to_owned(),
+        });
+    }
+    fn draw_set_text_color(&mut self, _r: i32, _g: i32, _b: i32, _a: i32) {}
+    fn draw_console_string(&mut self, x: i32, y: i32, text: &str) {
+        self.console_strings.push((x, y, text.to_owned()));
+        self.commands.push(DrawCmd {
+            kind: "status_text",
+            name: String::new(),
+            pos: Point::new(x, y),
+            size: Size::default(),
+            rect_index: None,
+            grayed: false,
+            text: text.to_owned(),
+        });
+    }
+    fn draw_rectangle(&mut self, pos: Point, size: Size, _color: u32) {
+        self.commands.push(DrawCmd {
+            kind: "border_clip",
+            name: String::new(),
+            pos,
+            size,
+            rect_index: None,
+            grayed: false,
+            text: String::new(),
+        });
+    }
+    fn console_string_len(&self, text: &str) -> i32 {
+        text.len() as i32
+    }
+}
+
+/// `unpack_rgb` (Utils.h) — FULL MENU, dedup с W3-B158.
+pub fn unpack_rgb(color: u32) -> (i32, i32, i32) {
+    (
+        ((color >> 16) & 0xFF) as i32,
+        ((color >> 8) & 0xFF) as i32,
+        (color & 0xFF) as i32,
+    )
+}
+
+/// `bound(0, x, 1)` для Framework status-alpha (Framework.cpp:59).
+pub fn status_alpha(real_time: i32, status_fade_time: i32) -> f32 {
+    let a = ((real_time - status_fade_time - 100) as f32) * 0.01;
+    if a < 0.0 {
+        0.0
+    } else if a > 1.0 {
+        1.0
+    } else {
+        a
+    }
+}
+
+/// `is_enter` (PicButton/Bitmap): Enter/KP_Enter — FULL MENU.
+pub fn is_enter_key(key: i32) -> bool {
+    key == K_ENTER || key == K_KP_ENTER || key == K_A_BUTTON
+}
+
+fn base_key_fallback(_key: i32) -> bool {
+    false
+}
+
+fn base_color_of(_base: &MenuBaseItem) -> u32 {
+    UI_COLOR_HELP_DEFAULT
+}
+
+fn backend_as_recording(_b: &mut dyn MainDrawBackend) -> Option<()> {
+    None
+}
+
+/// Состояние pic-кнопки в draw (PicButton.cpp:125-145, без CS16CLIENT):
+/// focus по `QMF_HASMOUSEFOCUS|QMF_HASKEYBOARDFOCUS`, pressed выигрывает.
+pub fn pic_button_state(i_flags: u32, pressed: bool) -> i32 {
+    let mut state = BUTTON_NOFOCUS;
+    if i_flags & (QMF_HASMOUSEFOCUS | QMF_HASKEYBOARDFOCUS) != 0 {
+        state = BUTTON_FOCUS;
+    }
+    if pressed {
+        state = BUTTON_PRESSED;
+    }
+    state
+}
+
+// ---------------------------------------------------------------------
 // Колбэки (dedup: CEventCallback, EventSystem.h:85-161)
 // ---------------------------------------------------------------------
 
@@ -445,6 +729,15 @@ pub struct MenuBaseItem {
     pub e_focus_animation: FocusAnimation,
     pub on_released: EventCallback,
     pub on_released_cl_active: EventCallback,
+    // --- FULL MENU (аддитивно) ---
+    /// `m_scPos` (render-позиция; пустой → fallback на `pos` в draw).
+    pub sc_pos: Point,
+    /// `m_scSize` (render-размер; пустой → fallback на `size`).
+    pub sc_size: Size,
+    /// `m_bPressed` (PicButton/Bitmap pressed-состояние).
+    pub pressed: bool,
+    /// `m_iLastFocusTime` (Framework fade / PicButton focus-анимация).
+    pub last_focus_time: i32,
 }
 impl Default for MenuBaseItem {
     fn default() -> Self {
@@ -462,7 +755,36 @@ impl MenuBaseItem {
             e_focus_animation: FocusAnimation::NoFocusAnimation,
             on_released: EventCallback::None,
             on_released_cl_active: EventCallback::None,
+            sc_pos: Point::default(),
+            sc_size: Size::default(),
+            pressed: false,
+            last_focus_time: 0,
         }
+    }
+    /// Render-позиция для draw: `m_scPos`, а если интегратор её не
+    /// заполнил (нулевая) — логический `pos` (CalcPosition W3-B149
+    /// сделает scPos=pos*scale; recording-тесты живут на логике).
+    pub fn render_pos(&self) -> Point {
+        if self.sc_pos == Point::default() {
+            self.pos
+        } else {
+            self.sc_pos
+        }
+    }
+    /// Render-размер: `m_scSize`, иначе `size`.
+    pub fn render_size(&self) -> Size {
+        if self.sc_size == Size::default() {
+            self.size
+        } else {
+            self.sc_size
+        }
+    }
+    /// `SyncScaledPos` (FULL MENU): `sc_pos/sc_size = pos/size` —
+    /// минимальный CalcPosition/CalcSizes для recording-draw до
+    /// подключения W3-B149; повторный вызов идемпотентен.
+    pub fn sync_sc_pos_size(&mut self) {
+        self.sc_pos = self.pos;
+        self.sc_size = self.size;
     }
     /// `SetNameAndStatus(name, status)` (BaseItem.h:152).
     pub fn set_name_and_status(&mut self, name: &str, status: &str) {
@@ -673,13 +995,31 @@ pub type CMenuMainBanner = MainBannerBitmap;
 pub struct MenuBackgroundBitmap {
     pub base: MenuBaseItem,
     pub enable_logo_movie: bool,
+    // --- FULL MENU draw/background (аддитивно) ---
+    /// `bForceColor` (диалоги; W3-B147 ctor `false`).
+    pub b_force_color: bool,
+    /// `bForceWON` (хранится, в Draw этого файла не читается — как в C).
+    pub b_force_won: bool,
+    /// `colorBase` по умолчанию `0xFF505050` (BackgroundBitmap VidInit).
+    pub color_base: u32,
 }
 impl MenuBackgroundBitmap {
     pub fn new() -> Self {
-        Self::default()
+        let mut s = Self::default();
+        // C ctor BackgroundBitmap: QMF_INACTIVE|QMF_DISABLESCAILING
+        // (FULL MENU: иначе курсор садится на фон; dedup-base его не ставил).
+        s.base.i_flags = QMF_INACTIVE | QMF_DISABLESCAILING;
+        s.b_force_color = false;
+        s.b_force_won = false;
+        s.color_base = 0xFF50_5050;
+        s
     }
     pub fn should_draw_logo_movie(&self) -> bool {
         self.enable_logo_movie
+    }
+    /// `QMF_INACTIVE|QMF_DISABLESCAILING` ctor BackgroundBitmap.cpp.
+    pub fn background_flags() -> u32 {
+        QMF_INACTIVE | QMF_DISABLESCAILING
     }
 }
 impl std::ops::Deref for MenuBackgroundBitmap {
@@ -822,6 +1162,14 @@ pub struct MenuMain {
     pub items: Vec<ItemKind>,
     /// `Show()` вызывался (строка 391) — флаг вместо стека окон (dedup).
     pub shown: bool,
+    // --- FULL MENU (аддитивно): ItemsHolder-курсор/фокус ---
+    /// `m_iCursor` (ItemsHolder; -1 — ещё не выставлен).
+    pub cursor: i32,
+    /// `m_iCursorPrev`.
+    pub cursor_prev: i32,
+    /// Framework Draw статики: `statusFadeTime`/`lastItem` (здесь полями).
+    pub status_fade_time: i32,
+    pub last_item_kind: Option<ItemKind>,
 }
 pub type CMenuMain = MenuMain;
 
@@ -850,6 +1198,10 @@ impl MenuMain {
             b_custom_game: false,
             items: Vec::new(),
             shown: false,
+            cursor: -1,
+            cursor_prev: -1,
+            status_fade_time: 0,
+            last_item_kind: None,
         }
     }
 
@@ -1379,6 +1731,622 @@ impl MenuMain {
             CORNER_BTN_SIZE,
             CORNER_BTN_SIZE,
         );
+
+        // FULL MENU: минимальный CalcPosition/CalcSizes (sc = logical)
+        // до подключения W3-B149; фон — на родителя (Framework pos/size).
+        self.sync_all_sc_pos_size(ui);
+        if self.background.base.size == Size::default() {
+            self.background.base.set_size(ui.width, 768);
+        }
+        self.background.base.sync_sc_pos_size();
+        // Первый видимый пункт под курсор (BaseWindow::Show MouseMove):
+        // без курсора draw/status молчат — ставим на первый видимый.
+        // first_visible_index возвращает -1 только когда items пуст;
+        // здесь items уже заполнены init()'ом.
+        if self.cursor < 0 {
+            let first = self.first_visible_index();
+            if first >= 0 {
+                self.cursor = first;
+                self.cursor_prev = -1;
+                self.apply_keyboard_focus(first);
+            }
+        }
+    }
+
+    // --- FULL MENU: draw / input (аддитивно к C Main/Framework) ---
+
+    /// `Point` слота из `items` (для курсора/фокуса).
+    fn base_for_item(&self, item: ItemKind) -> &MenuBaseItem {
+        match item {
+            ItemKind::Background => &self.background.base,
+            ItemKind::Banner => &self.banner.base,
+            ItemKind::Console => &self.console.base,
+            ItemKind::Disconnect => &self.disconnect.base,
+            ItemKind::ResumeGame => &self.resume_game.base,
+            ItemKind::NewGame => &self.new_game.base,
+            ItemKind::HazardCourse => &self.hazard_course.base,
+            ItemKind::SaveRestore => &self.save_restore.base,
+            ItemKind::Configuration => &self.configuration.base,
+            ItemKind::MultiPlayer => &self.multi_player.base,
+            ItemKind::CustomGame => &self.custom_game.base,
+            ItemKind::Previews => &self.previews.base,
+            ItemKind::Quit => &self.quit.base,
+            ItemKind::MinimizeBtn => &self.minimize_btn.base,
+            ItemKind::QuitButton => &self.quit_button.base,
+        }
+    }
+
+    fn base_mut_for_item_full(&mut self, item: ItemKind) -> &mut MenuBaseItem {
+        self.base_mut_for_item(item)
+    }
+
+    /// Синхронизация scPos/scSize всех пунктов (FULL MENU stand-in
+    /// для `CalcPosition/CalcSizes` W3-B149).
+    pub fn sync_all_sc_pos_size(&mut self, _ui: &UiStaticSnapshot) {
+        for i in 0..self.items.len() {
+            let kind = self.items[i];
+            self.base_mut_for_item_full(kind).sync_sc_pos_size();
+        }
+        // Пункты вне items (grayed/скрытые) тоже синхронизируем,
+        // чтобы render_pos был детерминирован в draw.
+        self.background.base.sync_sc_pos_size();
+        self.banner.base.sync_sc_pos_size();
+        self.console.base.sync_sc_pos_size();
+        self.resume_game.base.sync_sc_pos_size();
+        self.disconnect.base.sync_sc_pos_size();
+        self.new_game.base.sync_sc_pos_size();
+        self.hazard_course.base.sync_sc_pos_size();
+        self.configuration.base.sync_sc_pos_size();
+        self.save_restore.base.sync_sc_pos_size();
+        self.multi_player.base.sync_sc_pos_size();
+        self.custom_game.base.sync_sc_pos_size();
+        self.previews.base.sync_sc_pos_size();
+        self.quit.base.sync_sc_pos_size();
+        self.minimize_btn.base.sync_sc_pos_size();
+        self.quit_button.base.sync_sc_pos_size();
+    }
+
+    fn is_item_visible(&self, item: ItemKind) -> bool {
+        let b = self.base_for_item(item);
+        b.is_visible() && (b.i_flags & QMF_HIDDENBYPARENT) == 0
+    }
+
+    fn is_item_focusable(&self, item: ItemKind) -> bool {
+        let b = self.base_for_item(item);
+        self.is_item_visible(item)
+            && (b.i_flags & (QMF_INACTIVE | QMF_MOUSEONLY)) == 0
+    }
+
+    fn first_visible_index(&self) -> i32 {
+        for (i, &kind) in self.items.iter().enumerate() {
+            if self.is_item_focusable(kind) {
+                return i as i32;
+            }
+        }
+        -1
+    }
+
+    fn apply_keyboard_focus(&mut self, idx: i32) {
+        let kinds: Vec<ItemKind> = self.items.clone();
+        for (i, kind) in kinds.iter().enumerate() {
+            let b = self.base_mut_for_item_full(*kind);
+            if i as i32 == idx {
+                b.i_flags |= QMF_HASKEYBOARDFOCUS;
+            } else {
+                b.i_flags &= !QMF_HASKEYBOARDFOCUS;
+            }
+        }
+    }
+
+    /// `AdjustCursor(dir)` (ItemsHolder.cpp): шаг ±1 по focusable,
+    /// wrap при `wrap_cursor=true` (дефолт Framework).
+    pub fn adjust_cursor(&mut self, dir: i32) -> bool {
+        if self.items.is_empty() || dir == 0 {
+            return false;
+        }
+        let n = self.items.len() as i32;
+        let start = if self.cursor < 0 {
+            if dir > 0 {
+                -1
+            } else {
+                n
+            }
+        } else {
+            self.cursor
+        };
+        let mut idx = start;
+        loop {
+            idx += dir;
+            if idx < 0 || idx >= n {
+                idx = if dir > 0 { 0 } else { n - 1 };
+                // wrap_cursor=true в ctor ItemsHolder (cpp:25)
+                if idx == start {
+                    return false;
+                }
+            }
+            let kind = self.items[idx as usize];
+            if self.is_item_focusable(kind) {
+                self.cursor_prev = self.cursor;
+                self.cursor = idx;
+                self.apply_keyboard_focus(idx);
+                return true;
+            }
+            if idx == start {
+                return false;
+            }
+        }
+    }
+
+    /// `ItemAtCursor()` (ItemsHolder.cpp:397-407): вне диапазона или
+    /// `QMF_INACTIVE` → `None`.
+    pub fn item_at_cursor(&self) -> Option<ItemKind> {
+        if self.cursor < 0 || self.cursor as usize >= self.items.len() {
+            return None;
+        }
+        let kind = self.items[self.cursor as usize];
+        let b = self.base_for_item(kind);
+        if b.i_flags & QMF_INACTIVE != 0 {
+            return None;
+        }
+        Some(kind)
+    }
+
+    fn cursor_kind(&self) -> Option<ItemKind> {
+        if self.cursor < 0 || self.cursor as usize >= self.items.len() {
+            None
+        } else {
+            Some(self.items[self.cursor as usize])
+        }
+    }
+
+    /// `MouseMove(x,y)` подмножество (ItemsHolder.cpp:200-260):
+    /// попадание в focusable-пункт → курсор + mousefocus. Возвращает
+    /// попавший `ItemKind`.
+    pub fn mouse_move(&mut self, x: i32, y: i32) -> Option<ItemKind> {
+        let mut hit: Option<ItemKind> = None;
+        for (i, &kind) in self.items.iter().enumerate().rev() {
+            let b = self.base_for_item(kind);
+            let p = b.render_pos();
+            let s = b.render_size();
+            let inside = x >= p.x && x <= p.x + s.w && y >= p.y && y <= p.y + s.h;
+            if inside {
+                hit = Some(kind);
+                if self.is_item_focusable(kind) {
+                    self.cursor_prev = self.cursor;
+                    self.cursor = i as i32;
+                    let cur = self.cursor;
+                    let kinds: Vec<ItemKind> = self.items.clone();
+                    // HASMOUSEFOCUS у hit, у prev — снять оба фокуса.
+                    for (j, k2) in kinds.iter().enumerate() {
+                        let bb = self.base_mut_for_item_full(*k2);
+                        if j as i32 == cur {
+                            bb.i_flags |= QMF_HASMOUSEFOCUS | QMF_HASKEYBOARDFOCUS;
+                        } else {
+                            bb.i_flags &= !(QMF_HASMOUSEFOCUS | QMF_HASKEYBOARDFOCUS);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        hit
+    }
+
+    /// `KeyDown` для навигации/активации поверх CMain ESC-обвязки:
+    /// стрелки/Tab → `adjust_cursor`, Enter/KP_Enter → `QM_PRESSED`
+    /// пункту под курсором, `K_MOUSE1` → пункту по позиции курсора
+    /// мыши (FULL MENU: mouse_pos задаёт интегратор). Остальное —
+    /// существующий `key_down` (ESC + base fallback).
+    pub fn key_down_full(
+        &mut self,
+        key: i32,
+        mouse_x: i32,
+        mouse_y: i32,
+        eng: &mut dyn MainEngine,
+        base: &mut dyn FrameworkBaseOps,
+    ) -> bool {
+        // Навигация (ItemsHolder KeyDown: UP/KP_UP/LEFT/KP_LEFT=-1,
+        // DOWN/KP_DOWN/RIGHT/KP_RIGHT/TAB=+1).
+        match key {
+            K_UPARROW | K_KP_UPARROW | K_LEFTARROW | K_KP_LEFTARROW => {
+                return self.adjust_cursor(-1);
+            }
+            K_DOWNARROW | K_KP_DOWNARROW | K_RIGHTARROW | K_KP_RIGHTARROW | K_TAB => {
+                return self.adjust_cursor(1);
+            }
+            _ => {}
+        }
+        if key == K_MOUSE1 {
+            if let Some(kind) = self.mouse_move(mouse_x, mouse_y) {
+                return self.mouse_pressed(kind, eng);
+            }
+            return false;
+        }
+        if is_enter_key(key) {
+            // C: ItemsHolder dispatch пункту под курсором; если курсор
+            // ещё не выставлен/на inactive — первый focusable.
+            if self.cursor < 0 {
+                self.cursor = self.first_visible_index();
+                self.apply_keyboard_focus(self.cursor);
+            }
+            if let Some(kind) = self.cursor_kind() {
+                let bflags = self.base_for_item(kind).i_flags;
+                if bflags & (QMF_GRAYED | QMF_INACTIVE) == 0
+                    && bflags & QMF_MOUSEONLY == 0
+                {
+                    return self.press_item(kind, eng);
+                }
+            }
+            return self.key_down(key, eng, base);
+        }
+        self.key_down(key, eng, base)
+    }
+
+    /// `KeyUp` (FULL MENU): Enter/KP_Enter/K_MOUSE1 отпускание →
+    /// `QM_RELEASED` пункту (PicButton: звук launch, гейт SILENT).
+    pub fn key_up(
+        &mut self,
+        key: i32,
+        mouse_x: i32,
+        mouse_y: i32,
+        eng: &mut dyn MainEngine,
+    ) -> bool {
+        if is_enter_key(key) {
+            if let Some(kind) = self.cursor_kind() {
+                return self.release_item(kind, eng);
+            }
+            return false;
+        }
+        if key == K_MOUSE1 {
+            if let Some(kind) = self.mouse_move(mouse_x, mouse_y) {
+                return self.release_item(kind, eng);
+            }
+            return false;
+        }
+        let _ = self.dialog.is_visible();
+        base_key_fallback(key)
+    }
+
+    fn mouse_pressed(&mut self, kind: ItemKind, _eng: &mut dyn MainEngine) -> bool {
+        if !self.is_item_focusable(kind) && kind != ItemKind::MinimizeBtn && kind != ItemKind::QuitButton {
+            // угловые MOUSEONLY-кнопки тоже нажимаемы мышью
+            let b = self.base_for_item(kind);
+            if b.i_flags & (QMF_GRAYED | QMF_INACTIVE) != 0 {
+                return false;
+            }
+        }
+        self.press_item(kind, _eng)
+    }
+
+    fn press_item(&mut self, kind: ItemKind, _eng: &mut dyn MainEngine) -> bool {
+        match kind {
+            ItemKind::Background | ItemKind::Banner => return false,
+            ItemKind::Console => self.console.base.pressed = true,
+            ItemKind::Disconnect => self.disconnect.base.pressed = true,
+            ItemKind::ResumeGame => self.resume_game.base.pressed = true,
+            ItemKind::NewGame => self.new_game.base.pressed = true,
+            ItemKind::HazardCourse => self.hazard_course.base.pressed = true,
+            ItemKind::SaveRestore => self.save_restore.base.pressed = true,
+            ItemKind::Configuration => self.configuration.base.pressed = true,
+            ItemKind::MultiPlayer => self.multi_player.base.pressed = true,
+            ItemKind::CustomGame => self.custom_game.base.pressed = true,
+            ItemKind::Previews => self.previews.base.pressed = true,
+            ItemKind::Quit => self.quit.base.pressed = true,
+            ItemKind::MinimizeBtn => self.minimize_btn.base.pressed = true,
+            ItemKind::QuitButton => self.quit_button.base.pressed = true,
+        }
+        true
+    }
+
+    /// `QM_RELEASED` пункту: pressed=false, затем диспатч колбэка
+    /// (PicButton `_Event(Released)` → звук → onReleased/onReleasedClActive).
+    pub fn release_item(&mut self, kind: ItemKind, eng: &mut dyn MainEngine) -> bool {
+        let was_pressed = match kind {
+            ItemKind::Console => std::mem::replace(&mut self.console.base.pressed, false),
+            ItemKind::Disconnect => std::mem::replace(&mut self.disconnect.base.pressed, false),
+            ItemKind::ResumeGame => std::mem::replace(&mut self.resume_game.base.pressed, false),
+            ItemKind::NewGame => std::mem::replace(&mut self.new_game.base.pressed, false),
+            ItemKind::HazardCourse => std::mem::replace(&mut self.hazard_course.base.pressed, false),
+            ItemKind::SaveRestore => std::mem::replace(&mut self.save_restore.base.pressed, false),
+            ItemKind::Configuration => std::mem::replace(&mut self.configuration.base.pressed, false),
+            ItemKind::MultiPlayer => std::mem::replace(&mut self.multi_player.base.pressed, false),
+            ItemKind::CustomGame => std::mem::replace(&mut self.custom_game.base.pressed, false),
+            ItemKind::Previews => std::mem::replace(&mut self.previews.base.pressed, false),
+            ItemKind::Quit => std::mem::replace(&mut self.quit.base.pressed, false),
+            ItemKind::MinimizeBtn => std::mem::replace(&mut self.minimize_btn.base.pressed, false),
+            ItemKind::QuitButton => std::mem::replace(&mut self.quit_button.base.pressed, false),
+            _ => false,
+        };
+        let _ = was_pressed;
+        self.activate_item(kind, eng)
+    }
+
+    /// Активация пункта по kind (released-диспетчер для pic/bitmap).
+    pub fn activate_item(&mut self, kind: ItemKind, eng: &mut dyn MainEngine) -> bool {
+        match kind {
+            ItemKind::Background | ItemKind::Banner => false,
+            ItemKind::Console => {
+                self.release_pic_button(ButtonSlot::Console, eng);
+                true
+            }
+            ItemKind::Disconnect => {
+                self.release_pic_button(ButtonSlot::Disconnect, eng);
+                true
+            }
+            ItemKind::ResumeGame => {
+                self.release_pic_button(ButtonSlot::ResumeGame, eng);
+                true
+            }
+            ItemKind::NewGame => {
+                self.release_pic_button(ButtonSlot::NewGame, eng);
+                true
+            }
+            ItemKind::HazardCourse => {
+                self.release_pic_button(ButtonSlot::HazardCourse, eng);
+                true
+            }
+            ItemKind::SaveRestore => {
+                self.release_pic_button(ButtonSlot::SaveRestore, eng);
+                true
+            }
+            ItemKind::Configuration => {
+                self.release_pic_button(ButtonSlot::Configuration, eng);
+                true
+            }
+            ItemKind::MultiPlayer => {
+                self.release_pic_button(ButtonSlot::MultiPlayer, eng);
+                true
+            }
+            ItemKind::CustomGame => {
+                self.release_pic_button(ButtonSlot::CustomGame, eng);
+                true
+            }
+            ItemKind::Previews => {
+                self.release_pic_button(ButtonSlot::Previews, eng);
+                true
+            }
+            ItemKind::Quit => {
+                self.release_pic_button(ButtonSlot::Quit, eng);
+                true
+            }
+            ItemKind::MinimizeBtn => {
+                self.release_bitmap_button(BitmapSlot::MinimizeBtn, eng);
+                true
+            }
+            ItemKind::QuitButton => {
+                self.release_bitmap_button(BitmapSlot::QuitButton, eng);
+                true
+            }
+        }
+    }
+
+    // --- FULL MENU: Draw ---
+
+    /// `Framework::Draw` + `ItemsHolder::Draw` + per-item Draw
+    /// (FULL MENU recording-friendly):
+    /// 1) `Base::Draw` → ItemsHolder: для каждого видимого пункта
+    ///    `item->Draw()` в порядке `items` (background, banner, pic…)
+    ///    + `ui_borderclip` красный бордер;
+    /// 2) Framework статус-текст пункта под курсором по центру низа.
+    /// Фон/баннер/pic рисуются командами в `backend` (интеграторский
+    /// шов — `MainDrawBackend`) и дублируются в `Recording…`-совместимый
+    /// журнал вызывающего через `draw` сам backend.
+    pub fn draw(
+        &self,
+        ui: &UiStaticSnapshot,
+        eng: &mut dyn MainEngine,
+        backend: &mut dyn MainDrawBackend,
+    ) {
+        // --- ItemsHolder::Draw (cpp:309-329) ---
+        for &kind in &self.items {
+            let b = self.base_for_item(kind);
+            if b.i_flags & QMF_HIDDENBYPARENT != 0 {
+                continue;
+            }
+            if !self.is_item_visible(kind) {
+                continue;
+            }
+            self.draw_item(kind, ui, eng, backend);
+            if ui.border_clip {
+                let p = b.render_pos();
+                let s = b.render_size();
+                backend.draw_rectangle(p, s, 0xFFFF_0000);
+                if let Some(rec) = backend_as_recording(backend) {
+                    let _ = rec;
+                }
+            }
+        }
+        // --- Framework::Draw статус (cpp:40-75) ---
+        self.draw_status(ui, backend);
+    }
+
+    fn draw_status(&self, ui: &UiStaticSnapshot, backend: &mut dyn MainDrawBackend) {
+        if let Some(kind) = self.item_at_cursor() {
+            if self.last_item_kind != Some(kind) {
+                // m_iLastFocusTime/statusFadeTime обновляет интегратор
+                // (нужен &mut self); здесь только чтение fade-поля.
+            }
+            let b = self.base_for_item(kind);
+            if let Some(status) = &b.sz_status_text {
+                let alpha = status_alpha(ui.real_time, self.status_fade_time);
+                let len = backend.console_string_len(status);
+                let (r, g, bb) = unpack_rgb(ui.ui_color_help);
+                backend.draw_set_text_color(r, g, bb, (alpha * 255.0) as i32);
+                let x = ((ui.screen_width - len) as f32 * 0.5) as i32;
+                let y = (ui.y_offset as f32 + 720.0 * ui.scale_y) as i32;
+                backend.draw_console_string(x, y, status);
+            }
+        }
+    }
+
+    fn draw_item(
+        &self,
+        kind: ItemKind,
+        ui: &UiStaticSnapshot,
+        eng: &mut dyn MainEngine,
+        backend: &mut dyn MainDrawBackend,
+    ) {
+        match kind {
+            ItemKind::Background => self.draw_background(backend),
+            ItemKind::Banner => {
+                // CMenuMainBanner::Draw (logo movie) — существующий banner_draw.
+                let _ = self.banner_draw(eng, ui);
+            }
+            ItemKind::MinimizeBtn => self.draw_bitmap_button(
+                &self.minimize_btn.sz_pic,
+                &self.minimize_btn.base,
+                ui,
+                backend,
+                "minimizeBtn",
+            ),
+            ItemKind::QuitButton => self.draw_bitmap_button(
+                &self.quit_button.sz_pic,
+                &self.quit_button.base,
+                ui,
+                backend,
+                "quitButton",
+            ),
+            ItemKind::Console => self.draw_pic_button(&self.console, ui, backend, "console"),
+            ItemKind::Disconnect => {
+                self.draw_pic_button(&self.disconnect, ui, backend, "disconnect")
+            }
+            ItemKind::ResumeGame => {
+                self.draw_pic_button(&self.resume_game, ui, backend, "resumeGame")
+            }
+            ItemKind::NewGame => self.draw_pic_button(&self.new_game, ui, backend, "newGame"),
+            ItemKind::HazardCourse => {
+                self.draw_pic_button(&self.hazard_course, ui, backend, "hazardCourse")
+            }
+            ItemKind::SaveRestore => {
+                self.draw_pic_button(&self.save_restore, ui, backend, "saveRestore")
+            }
+            ItemKind::Configuration => {
+                self.draw_pic_button(&self.configuration, ui, backend, "configuration")
+            }
+            ItemKind::MultiPlayer => {
+                self.draw_pic_button(&self.multi_player, ui, backend, "multiPlayer")
+            }
+            ItemKind::CustomGame => {
+                self.draw_pic_button(&self.custom_game, ui, backend, "customGame")
+            }
+            ItemKind::Previews => self.draw_pic_button(&self.previews, ui, backend, "previews"),
+            ItemKind::Quit => self.draw_pic_button(&self.quit, ui, backend, "quit"),
+        }
+    }
+
+    /// FULL MENU: фон билдом — `DrawColor` (fill color_base) когда
+    /// нет тайлов/pic; интегратор с W3-B147 заменит на Layout/Splash.
+    fn draw_background(&self, backend: &mut dyn MainDrawBackend) {
+        let p = self.background.base.render_pos();
+        let s = self.background.base.render_size();
+        backend.fill_rect(p, s, self.background.color_base);
+    }
+
+    fn draw_bitmap_button(
+        &self,
+        pic: &Option<String>,
+        base: &MenuBaseItem,
+        _ui: &UiStaticSnapshot,
+        backend: &mut dyn MainDrawBackend,
+        name: &str,
+    ) {
+        let p = base.render_pos();
+        let s = base.render_size();
+        let grayed = base.i_flags & QMF_GRAYED != 0;
+        if let Some(pic_name) = pic {
+            let color = if grayed { UI_COLOR_DK_GREY } else { UI_COLOR_WHITE };
+            backend.draw_pic(p, s, color, pic_name);
+        } else {
+            backend.fill_rect(p, s, base_color_of(base));
+        }
+        let _ = name;
+    }
+
+    /// FULL MENU: PicButton draw подмножество (PicButton.cpp:125+,
+    /// без CS16CLIENT/MAINUI_RENDER_PICBUTTON_TEXT):
+    /// - pic-ветка: если `button_id` задан (>0 или Default) —
+    ///   `PIC_Set` + `PIC_DrawAdditive(rect[state])` (focus+nofocus
+    ///   двойная отрисовка, pulse — упрощённо state-rect);
+    /// - text-ветка (нет pic / id==0 Default NewGame до init):
+    ///   `DrawString(name)` цветом по grayed/focus (uiColorDkGrey /
+    ///   colorFocus-прокси = white / colorBase-прокси = help).
+    /// Статус справа (`290*scaleX`) — только при `QMF_NOTIFY`.
+    fn draw_pic_button(
+        &self,
+        btn: &PicButton,
+        ui: &UiStaticSnapshot,
+        backend: &mut dyn MainDrawBackend,
+        name: &str,
+    ) {
+        let base = &btn.base;
+        let p = base.render_pos();
+        let s = base.render_size();
+        let grayed = base.i_flags & QMF_GRAYED != 0;
+        let state = pic_button_state(base.i_flags, base.pressed);
+        let has_pic = matches!(btn.picture, ButtonPicture::Default(_))
+            && EDefaultBtns::from_i32(btn.button_id).is_some();
+        // notify-статус справа (не-CS16CLIENT ветка PicButton.cpp:159-172)
+        if let Some(status) = &base.sz_status_text {
+            if base.i_flags & QMF_NOTIFY != 0 {
+                let (r, g, bb) = unpack_rgb(ui.ui_color_help);
+                backend.draw_set_text_color(r, g, bb, 255);
+                let x = p.x + (290.0 * ui.scale_x) as i32;
+                let y = p.y + s.h / 2 - ui.console_char_height / 2;
+                backend.draw_console_string(x, y, status);
+            }
+        }
+        if has_pic {
+            let (r, g, bb) = unpack_rgb(if grayed {
+                ui.ui_color_dk_grey
+            } else {
+                ui.ui_color_white
+            });
+            let draw_w = if ui.buttons_draw_width != 0 {
+                ui.buttons_draw_width
+            } else {
+                s.w
+            };
+            let draw_h = if ui.buttons_draw_height != 0 {
+                ui.buttons_draw_height
+            } else {
+                s.h
+            };
+            let bw = if ui.buttons_width != 0 {
+                ui.buttons_width
+            } else {
+                240
+            };
+            let rects: [(i32, i32); 3] = [(0, 26), (26, 52), (52, 78)];
+            let draw_one = |backend: &mut dyn MainDrawBackend, st: i32, alpha: i32| {
+                let (top, bottom) = rects[st as usize];
+                backend.pic_set(name, r, g, bb, alpha);
+                backend.pic_draw_additive_rect(p.x, p.y, draw_w, draw_h, top, bottom + bw - bw);
+                let _ = bottom;
+            };
+            // a = (512-(now-lastFocus))>>1 фейд-подложка (nofocus+ a>0)
+            let a = (512 - (ui.real_time - base.last_focus_time)) >> 1;
+            if state == BUTTON_NOFOCUS && a > 0 {
+                draw_one(backend, BUTTON_FOCUS, a);
+            }
+            if state == BUTTON_FOCUS {
+                draw_one(backend, BUTTON_FOCUS, 255);
+                draw_one(backend, BUTTON_NOFOCUS, 255);
+            } else {
+                draw_one(backend, state, 255);
+            }
+        } else {
+            // text-ветка без картинки (дефолт сборки)
+            if let Some(text) = &base.sz_name {
+                let color = if grayed {
+                    ui.ui_color_dk_grey
+                } else if state == BUTTON_FOCUS {
+                    ui.ui_color_white
+                } else {
+                    ui.ui_color_help
+                };
+                backend.draw_string(p, s, text, color, 1 | 4);
+            }
+        }
     }
 }
 
@@ -1567,6 +2535,7 @@ mod tests {
             scale_y: 0.5,
             screen_width: 1280,
             screen_height: 960,
+            ..Default::default()
         }
     }
 
@@ -2334,5 +3303,168 @@ mod tests {
         assert_eq!(EDefaultBtns::from_i32(59), Some(PC_PREVIEWS));
         assert_eq!(EDefaultBtns::from_i32(6), None); // PC_VIEW_README здесь не моделируется
         assert_eq!(PC_BUTTONCOUNT, 71);
+    }
+
+    // --- FULL MENU recording-тесты (аддитивно) ---
+
+    fn full_menu_active() -> (MockEngine, MenuMain) {
+        let mut eng = MockEngine::new();
+        eng.cl_active = true;
+        eng.set_cvar("host_serverstate", 1.0);
+        eng.set_cvar("maxplayers", 1.0);
+        let mut menu = init_menu(&mut eng, &game_info("", "c1a0", GAME_NORMAL));
+        let mut base = MockBase::default();
+        menu.vid_init(&mut eng, &ui_snapshot(), &mut base);
+        (eng, menu)
+    }
+
+    #[test]
+    fn full_draw_emits_pic_items_in_c_order() {
+        let (mut eng, menu) = full_menu_active();
+        let ui = ui_snapshot();
+        let mut rec = RecordingMainDrawBackend::new();
+        menu.draw(&ui, &mut eng, &mut rec);
+        // ItemsHolder порядок: background первый, затем pic-кнопки.
+        assert_eq!(rec.commands.first().map(|c| c.kind), Some("background"));
+        let pic_names = rec.names_of("pic_button");
+        for expected in [
+            "disconnect",
+            "resumeGame",
+            "newGame",
+            "saveRestore",
+            "configuration",
+            "multiPlayer",
+            "previews",
+            "quit",
+        ] {
+            assert!(
+                pic_names.iter().any(|n| n == expected),
+                "missing pic {expected} in {pic_names:?}"
+            );
+        }
+        // Угловые bitmap-кнопки — draw_pic путями C.
+        let bmp = rec.names_of("bitmap_button");
+        assert!(bmp.iter().any(|n| n == ART_MINIMIZE_N), "{bmp:?}");
+        assert!(bmp.iter().any(|n| n == ART_CLOSEBTN_N), "{bmp:?}");
+        // PIC_Set вызывался для каждой pic-кнопки.
+        assert!(!rec.pic_sets.is_empty());
+        assert!(rec
+            .pic_sets
+            .iter()
+            .any(|(n, ..)| n == "newGame"));
+    }
+
+    #[test]
+    fn full_draw_hides_resume_disconnect_when_inactive() {
+        let mut eng = MockEngine::new(); // cl_active=false
+        let mut menu = init_menu(&mut eng, &game_info("", "c1a0", GAME_NORMAL));
+        let mut base = MockBase::default();
+        menu.vid_init(&mut eng, &ui_snapshot(), &mut base);
+        let mut rec = RecordingMainDrawBackend::new();
+        menu.draw(&ui_snapshot(), &mut eng, &mut rec);
+        let pic_names = rec.names_of("pic_button");
+        assert!(!pic_names.iter().any(|n| n == "resumeGame"), "{pic_names:?}");
+        assert!(!pic_names.iter().any(|n| n == "disconnect"), "{pic_names:?}");
+        assert!(pic_names.iter().any(|n| n == "newGame"));
+    }
+
+    #[test]
+    fn full_draw_status_text_centered() {
+        let (mut eng, menu) = full_menu_active();
+        let mut ui = ui_snapshot();
+        ui.real_time = 1000;
+        let mut rec = RecordingMainDrawBackend::new();
+        menu.draw(&ui, &mut eng, &mut rec);
+        // Статус пункта под курсором (первый видимый = disconnect,
+        // status "Disconnect from server") — Framework DrawString.
+        assert!(
+            rec.console_strings
+                .iter()
+                .any(|(_, _, t)| t == "Disconnect from server"),
+            "{:?}",
+            rec.console_strings
+        );
+        // status_alpha fade: 0 при rt==fade, растёт к 1.
+        assert_eq!(status_alpha(1000, 1000), 0.0);
+        assert!(status_alpha(1150, 1000) > 0.4 && status_alpha(1150, 1000) < 0.6);
+        assert_eq!(status_alpha(5000, 1000), 1.0);
+    }
+
+    #[test]
+    fn full_key_down_escape_and_enter() {
+        // ESC через key_down_full: без клиента -> quit-диалог (C Main.cpp).
+        let mut eng = MockEngine::new();
+        let mut menu = init_menu(&mut eng, &game_info("", "c1a0", GAME_NORMAL));
+        let mut base = MockBase::default();
+        menu.vid_init(&mut eng, &ui_snapshot(), &mut base);
+        assert!(menu.key_down_full(K_ESCAPE, 0, 0, &mut eng, &mut base));
+        assert!(menu.dialog.is_visible());
+        // Enter на пункте под курсором: pressed на down, release на up.
+        let (mut eng, mut menu) = full_menu_active();
+        let mut base = MockBase::default();
+        let kind = menu.item_at_cursor().expect("cursor item");
+        assert!(menu.key_down_full(K_ENTER, 0, 0, &mut eng, &mut base));
+        let pressed = menu.base_for_item(kind).pressed;
+        assert!(pressed, "Enter должен взвести pressed у {kind:?}");
+        let before = eng.log.len();
+        assert!(menu.key_up(K_ENTER, 0, 0, &mut eng));
+        assert!(!menu.base_for_item(kind).pressed);
+        // Disconnect (первый видимый) release -> диалог, не лог движка.
+        assert!(menu.dialog.is_visible());
+        assert_eq!(menu.dialog.message.as_deref(), Some("Really disconnect?"));
+        let _ = before;
+    }
+
+    #[test]
+    fn full_arrows_move_cursor_with_wrap_and_skip_inactive() {
+        let (mut eng, mut menu) = full_menu_active();
+        let mut base = MockBase::default();
+        let start = menu.cursor;
+        assert!(start >= 0);
+        // DOWN/TAB — следующий focusable; UP — назад.
+        assert!(menu.key_down_full(K_DOWNARROW, 0, 0, &mut eng, &mut base));
+        assert_ne!(menu.cursor, start);
+        let after_down = menu.cursor;
+        assert!(menu.key_down_full(K_UPARROW, 0, 0, &mut eng, &mut base));
+        assert_eq!(menu.cursor, start);
+        assert!(menu.key_down_full(K_TAB, 0, 0, &mut eng, &mut base));
+        assert_eq!(menu.cursor, after_down);
+        // Wrap: много DOWN — курсор не уходит за пределы.
+        for _ in 0..30 {
+            menu.key_down_full(K_DOWNARROW, 0, 0, &mut eng, &mut base);
+        }
+        assert!(menu.cursor >= 0 && (menu.cursor as usize) < menu.items.len());
+        // Курсор никогда не стоит на background/banner (inactive).
+        let kind = menu.cursor_kind().unwrap();
+        assert_ne!(kind, ItemKind::Background);
+        assert_ne!(kind, ItemKind::Banner);
+    }
+
+    #[test]
+    fn full_mouse_click_activates_button() {
+        let (mut eng, mut menu) = full_menu_active();
+        // newGame rect: pos (72,280) size 240x40 (vid_init активного меню).
+        assert_eq!(menu.new_game.pos, Point::new(72, 280));
+        let hit = menu.mouse_move(100, 290);
+        assert_eq!(hit, Some(ItemKind::NewGame));
+        let mut base = MockBase::default();
+        assert!(menu.key_down_full(K_MOUSE1, 100, 290, &mut eng, &mut base));
+        assert!(menu.new_game.base.pressed);
+        eng.log.clear();
+        assert!(menu.key_up(K_MOUSE1, 100, 290, &mut eng));
+        assert!(!menu.new_game.base.pressed);
+        assert_eq!(eng.log, vec!["ui_new_game_menu".to_owned()]);
+    }
+
+    #[test]
+    fn full_banner_logo_emitted_through_draw() {
+        let (mut eng, mut menu) = full_menu_active();
+        menu.background.enable_logo_movie = true;
+        let mut rec = RecordingMainDrawBackend::new();
+        menu.draw(&ui_snapshot(), &mut eng, &mut rec);
+        assert_eq!(
+            eng.logo_draws,
+            vec![("logo.avi".to_owned(), 0.0, 70.0, 200.0, 50.0)]
+        );
     }
 }

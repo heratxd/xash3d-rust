@@ -110,3 +110,13 @@ PASS 1: только файлы (Cargo.toml, src/lib.rs, SUMMARY.md). Центр
 
 - **Заменено (0 новых)**: `Point { x, y: i32 }` / `Size { w, h: i32 }` мигрированы в wave2 (`pub use xtypes::{Point, Size};`, локальный `impl new` удалён там же). В wave2C перепроверено: локальных определений `Point`/`Size`/`Rect` и inherent-impl на них в файле нет; вызовов канонных `ZERO`/`scale`/`scale_with`/`add`/`sub`/`AddAssign`/`SubAssign`/`add_vertical`/`add_horizontal`/`is_inside`/`set`/`set_size`/`set_coord` (Point/Size/Rect) в файле нет — менять места вызова не требуется. Rect канона в файле нет: `Call::Rect(Point, Size, Color, i32)` — вариант локального enum'а записи вызовов (тесты), не тип `Rect`; не тронут.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B159 cargo test`): `test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Baseline (wave2) — тот же счётчик 25.
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/PlayerModelView.cpp/.h`: REAL calc_fov, vid_init ентити (origin по fov), key_down/up (drag/yaw wrap/sequence, keypad-quirk), draw (fill/stroke, image-ветка, модель alpha-trunc). Стаб: `PlayerModelViewEnv` трейт (рендер/движижок вне crate).
+
+Изменений нет (аудит-only): главное меню превью модели не содержит (PlayerSetup).
+
+Тесты: `25 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b159menu2 cargo test`).
+
+Спека для W3-B127: `PlayerModelViewEnv` на живых EngFuncs (GetPlayerModel/RenderScene/CL_CreateVisibleEntity). Для W2-B019: не нужен.

@@ -105,3 +105,13 @@ drag down/up + сдвиг в `Draw` (root-окно без drag), анимаци�
 - **Заменено (2)**: `Point`, `Size` — локальные определения удалены, `pub use xtypes::{Point, Size};`. Локальные impl содержали только `ZERO`/`new`, идентичные каноническим, — API вызовов не изменился.
 - **Оставлено локально (0)**: нет.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B150 cargo test`): `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/BaseWindow.cpp/.h`: REAL Show (Init/VidInit/Reload/stack_add/cursor=0/MouseMove/ANIM_IN), Hide (звук мимо SILENT на menu-стеке), KeyDown (drag/ESC Hide+звук/база), Draw (drag-сдвиг + ItemsHolder), DrawAnimation alpha, KeyValueData quirk. Стаб: `NoopBaseWindowEnv` (движок no-op дефолтами трейтов).
+
+Изменений нет (аудит-only). Главное меню наследует эту цепочку через W3-B155 Framework; W3-B190 `draw` повторяет ItemsHolder/Framework порядок без стека окон (dedup).
+
+Тесты: `22 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b150menu2 cargo test`).
+
+Спека для W3-B127: `WindowStack` (уже есть `SimpleWindowStack`) подключить к Show/Hide CMenuMain; `mouse_move` при Show выставить курсор (W3-B190 делает первый-видимый в vid_init). Для W2-B019: напрямую не нужен.

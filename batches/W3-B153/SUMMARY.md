@@ -69,3 +69,13 @@
 - Типов `Point`/`Size`/`Rect` в батче нет (ни определений, ни использований) — мигрировать нечего, только добавлена зависимость `xtypes`.
 - В `Cargo.toml` добавлена зависимость `xtypes = { path = "../../xash3d-rs/xtypes" }`.
 - Проверка: `CARGO_TARGET_DIR=/tmp/opencode/dedup2b-W3-B153 cargo test` — `15 passed; 0 failed` (+ doc-tests 0).
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/Editable.cpp/.h`: REAL `CMenuEditable` (link_cvar/update_cvar force, onCvarGet/Write перехваты, CS_SIZE=64 обрезка, reset/discard). Стабов нет (внешнее — трейты/колбэки `Box<dyn FnMut>`).
+
+Изменений нет (аудит-only): главное меню cvar-привязок не имеет (CheckBox/Field — экраны настроек).
+
+Тесты: `15 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b153menu2 cargo test`).
+
+Спека для W3-B127: свести `CEventCallback`-минимум с каноническим EventSystem (B136); `CvarEngine` поверх `UiBackend::get_cvar_*`. Для W2-B019: не нужен.

@@ -142,3 +142,13 @@ checked, но `KeyUp` при `!bChangeOnPressed` тогглит `bChecked`
 - **Заменено (2)**: `Point`, `Size` — локальные определения удалены, `pub use xtypes::{Point, Size};`. Локальные `new`/`scale_with` идентичны каноническим (`scale_with(self, f32, f32)` у обоих); вызовов `scale_with` в файле не было.
 - **Оставлено локально (0)**: нет.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B152 cargo test`): `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/CheckBox.cpp/.h`: REAL `CMenuCheckBox` (ctor 32x32, vid_init text-pos, key_up/down toggle+SetCvarValue+звук, draw подпись+статус). В главном меню не используется (Configuration-экраны).-Стабы: только швы renderer/engine трейтами.
+
+Изменений нет (аудит-only, вне FULL MENU периметра).
+
+Тесты: `22 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b152menu2 cargo test`).
+
+Спека для W3-B127: при интеграции экранов Configuration подключить renderer-трейт к `UiBackend::draw_string`. Для W2-B019: не нужен.

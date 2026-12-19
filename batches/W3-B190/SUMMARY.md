@@ -48,3 +48,68 @@
 - **Заменено (2)**: `Point { x, y: i32 }`, `Size { w, h: i32 }` — локальные определения удалены, `pub use xtypes::{Point, Size};` (публичные имена сохранены). Локальный `impl new` у обоих удалён: канонический `new` тождествен по сигнатуре. Доступы к полям `Point.x/y`, `Size.w/h` без изменений. `Rect` в файле только в комментарии — типа нет.
 - **Оставлено локально**: ничего сверх канона — методов на `Point`/`Size` кроме `new` не было; обёртки с собственными `set_coord`/`set_size`/`set_rect` не тронуты.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup2f-W3-B190 cargo test`): `test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Baseline до миграции — тот же счётчик 21.
+
+## FULL MENU (2026-12-19)
+
+Аудит против `menus/Main.cpp` (393) + `controls/Framework.cpp` (161) +
+`PicButton.cpp` (523) + `Bitmap.cpp` (184) + `BackgroundBitmap.cpp`:
+REAL были `_Init` (все 11 pic-кнопок + 2 bitmap, grayed-матрица, порядок
+AddItem), `_VidInit` (координаты всех квадрантов bTrainMap/bCustomGame,
+saveRestore имя/pic по CL, previews-grayed по длине URL), `KeyDown` ESC
+(CloseMenu при клиенте+dialog hidden / quit-диалог без клиента / всегда
+true), диалоги quit/disconnect/hazard + `hazard_course_cb` (порядок
+cvar-ов), banner logo movie геометрия, precache/show. НЕ БЫЛО:
+`Draw()` главного меню целиком (Framework status + ItemsHolder per-item),
+навигации курсора (стрелки/Tab/Enter/mouse) — только ESC в базовый
+`FrameworkBaseOps`, и `background`-draw (dedup-тип без Draw).
+
+Реализовано (аддитивно, публичный API прежних 21 теста не тронут):
+- `MenuMain::draw(ui, eng, backend)` — ItemsHolder::Draw порядок
+  (`items`: background→banner→pic→bitmap, skip hidden/hiddenbyparent,
+  `ui_borderclip` красный бордер) + Framework status-текст по центру низа
+  (`(ScreenWidth-len)*0.5`, `yOffset+720*scaleY`, alpha fade
+  `bound(0,((rt-fade)-100)*0.01,1)`, цвет `uiColorHelp`).
+- Per-item draw: background `fill_rect(colorBase)` (DrawColor-подмножество
+  до W3-B147 layout), banner — существующий `banner_draw` (DrawLogo),
+  pic-кнопки — PicButton-подмножество без CS16CLIENT/RENDER_TEXT:
+  notify-статус справа `290*scaleX`, pic-ветка `PIC_Set+PIC_DrawAdditive(rect[state])`
+  (focus+nofocus двойная, фейд-подложка `(512-(now-lastFocus))>>1`, grayed→dkGrey),
+  text-ветка `DrawString` при отсутствии pic; bitmap-кнопки — `draw_pic` путями.
+- `MainDrawBackend` трейт (no-op дефолты) + `RecordingMainDrawBackend`
+  (`commands: Vec<DrawCmd>`, `pic_sets`, `console_strings`) — шов на
+  W3-B158 `PicButtonHost`/W3-B151 `BitmapEnv`/W3-B147 `BackgroundBackend`/
+  W3-B155 `EngineDraw` при интеграции; `DrawCmd{kind,name,pos,size,rect_index,grayed,text}`.
+- Ввод: `key_down_full` (стрелки/Tab=`AdjustCursor` wrap+skip
+  inactive/hidden/mouseonly/grayed-пропуск через focusable, Enter/KP_Enter=
+  pressed пункту под курсором, `K_MOUSE1`=`mouse_move`+pressed, остальное →
+  существующий `key_down` ESC/base), `key_up` (Enter/mouse release →
+  `QM_RELEASED` диспатч `release_pic_button/bitmap` с cl-active выбором),
+  `mouse_move`, `adjust_cursor`, `item_at_cursor`, `activate_item/release_item`.
+  Курсор/фокус: `cursor/cursor_prev`, `apply_keyboard_focus`, первый видимый
+  в `vid_init` (BaseWindow::Show MouseMove stand-in).
+- Аддитивные поля (дефолты = прежнее поведение): `UiStaticSnapshot`
+  scale_x/x_offset/y_offset/real_time/buttons_draw_*/buttons_width/
+  ui_color_*/console_char_height/border_clip; `MenuBaseItem`
+  sc_pos/sc_size (fallback на pos/size) + `sync_sc_pos_size()`, pressed,
+  last_focus_time; `MenuBackgroundBitmap` b_force_color/b_force_won/color_base
+  + ctor-флаги `QMF_INACTIVE|QMF_DISABLESCAILING` (C ctor BackgroundBitmap;
+  dedup-база их не ставила — курсор садился на фон).
+
+Тесты: `28 passed; 0 failed; 0 ignored` (baseline 21 + 7 FULL MENU:
+draw pic-порядок/скрытые resume-disconnect/status-центровка, ESC+Enter,
+стрелки wrap/skip inactive, mouse click newGame, banner через draw).
+Doc-tests `0 passed`. Команда:
+`CARGO_TARGET_DIR=/tmp/opencode/rt-b190menu2 cargo test`.
+
+Спека для W3-B127: подключить `MainDrawBackend` адаптером к `UiBackend`
+(`pic_set/pic_draw_additive*/fill_rgba/UI_FillRect/UI_DrawPic`,
+`draw_console_string/draw_set_text_color`+`console_string_len`,
+`draw_string`); `UiStaticSnapshot` заполнить из `uiStatic`
+(scaleX/Y, xOffset/yOffset, realTime, buttons_draw_width/height,
+buttons_width, цвета, ConsoleCharacterHeight, ui_borderclip);
+`MenuMain::draw` звать из `UiStatic::draw_final_credits`-цепочки/`update_menu`
+после `main_menu` Show. Сохранить порядок: background, banner logo,
+pic-кнопки по `items`, угловые bitmap, Framework status последним.
+Спека для W2-B019: ничего напрямую (cl_main не рисует меню); косвенно —
+`CL_IsActive()` (client_in_game && !cl_background) уже за трейтом
+`MainEngine::cl_is_active`, интегратор W3-B127 раскрывает.

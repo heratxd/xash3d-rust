@@ -36,3 +36,13 @@
 
 - **Заменено (0 новых)**: `Point { x, y: i32 }` / `Size { w, h: i32 }` мигрированы в wave2 (`pub use xtypes::{Point, Size};`, локальный `impl new` удалён там же). В wave2C перепроверено: локальных определений `Point`/`Size`/`Rect` и inherent-impl на них в файле нет; вызовов канонных `ZERO`/`scale`/`scale_with`/`add`/`sub`/`AddAssign`/`SubAssign`/`add_vertical`/`add_horizontal`/`is_inside`/`set`/`set_size`/`set_coord` (Point/Size/Rect) в файле нет — менять места вызова не требуется. Rect в файле отсутствует — мигрировать нечего.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B160 cargo test`): `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Baseline (wave2) — тот же счётчик 7.
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/ProgressBar.cpp/.h`: REAL `CMenuProgressBar` (link_cvar порядок max->min, set_value clamp, draw фон/полоса/рамка). Стабы: dedup `CvarT/MenuBaseItem`, `EngFuncs::cvar_register`/`UiDraw` трейтами, `RecordingUi` только в тестах.
+
+Изменений нет (аудит-only): в главном меню прогресс-баров нет (ConnectionProgress).
+
+Тесты: `7 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b160menu2 cargo test`).
+
+Спека для W3-B127: `UiDraw` (UI_FillRect/UI_DrawRectangle) + `cvar_register` поверх движка. Для W2-B019: не нужен.

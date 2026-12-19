@@ -43,3 +43,13 @@ Standalone-крейт `w3_b151`, edition 2021, ноль зависимостей
 - Локальные `Point`/`Size` (Primitive.h) удалены, вместо них `pub use xtypes::{Point, Size};`. Локальные inherent impl содержали только `new`, идентичный каноническому, — API не изменился (поля, `new`, derived Eq; у канона дополнительно `Hash`). `Rect` в батче нет.
 - В `Cargo.toml` добавлена зависимость `xtypes = { path = "../../xash3d-rs/xtypes" }`.
 - Проверка: `CARGO_TARGET_DIR=/tmp/opencode/dedup2b-W3-B151 cargo test` — `13 passed; 0 failed` (+ doc-tests 0).
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/Bitmap.cpp/.h`: REAL `CMenuBitmap` (6 draw-веток, pulse OR-баг сохранён) + `CMenuBannerBitmap` (ctor rect 72/72/736/128 ADDITIVE, vid_init PIC_Load+SetupTitleQuad). Стабы: `CalcPosition/CalcSizes` через `BitmapEnv` (в тестах mock pos->sc), `onPressed` не хранится, `is_at_cursor` считает вызывающий.
+
+Изменений нет (аудит-only): W3-B190 banner-draw = logo-movie ветка Main.cpp (DrawLogo), не banner-pic; угловые minimize/quit идут через `draw_pic` ветку bitmap.
+
+Тесты: `13 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b151menu2 cargo test`).
+
+Спека для W3-B127: `BitmapEnv` поверх `UiBackend` (pic_load/pic_size, calc_position/sizes через W3-B149, draw_pic/draw_string, play_local_sound, realTime/xOffset/yOffset). Для W2-B019: не нужен.

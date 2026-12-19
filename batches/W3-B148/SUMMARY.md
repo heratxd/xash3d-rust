@@ -69,3 +69,10 @@ PASS 1: файлы только записаны, `cargo test` не запуск
 Интегратор: заменить стаб полным BaseWindow (B150 — вне scope).
 Тесты: `9 passed; 0 failed; 0 ignored` (baseline).
 
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/BaseClientWindow.cpp/.h` (client-окна, НЕ root Framework главного меню): REAL `key_down` (ESC->KEY_SetDest(Game)+escape, '`'->Console fallthrough, иначе база) за `ClientWindowBackend`. Стаб: `MenuBaseWindow` минимальный (name/stack), `NoopClientWindowBackend::base_key_down=false`. Для главного меню не нужен (CMenuMain : CMenuFramework : CMenuBaseWindow, стек menu, не client) — bridge не трогали.
+
+Изменений нет (аудит-only). Тесты: `9 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b148menu2 cargo test`).
+
+Спека для W3-B127: при wire-up client-окон заменить стаб полным W3-B150 BaseWindow; `base_key_down` подключить к реальному `CMenuBaseWindow::KeyDown`. Для W2-B019: `key_set_dest`/`client_cmd` уже за трейтом.

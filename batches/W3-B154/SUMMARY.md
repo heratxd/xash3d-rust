@@ -135,3 +135,13 @@ utf-хелперы границы, clear, immediate cvar write.
 - **Заменено (2)**: `Point`, `Size` — локальные определения удалены, `pub use xtypes::{Point, Size};`. Локальные `ZERO`/`new`/`scale_with` идентичны каноническим (единственный call-site `self.pos.scale_with(...)` без изменений).
 - **Оставлено локально (0)**: нет.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B154 cargo test`): `test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`).
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/Field.cpp/.h`: REAL `CMenuField` (буфер 256, key_down/char/paste, vid_init, draw с курсором/маской, link_cvar STRING). Стаб: `FixedFontBackend` — готовая stub-реализация шрифта/рендера для тестов.
+
+Изменений нет (аудит-only): главное меню полей ввода не содержит (PlayerSetup/ServerBrowser).
+
+Тесты: `34 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b154menu2 cargo test`).
+
+Спека для W3-B127: `FieldBackend/FieldRender` поверх `FontBackend+UiBackend` (cut_text/get_text_wide_scaled — FontManager). Для W2-B019: не нужен.

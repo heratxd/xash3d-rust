@@ -231,6 +231,65 @@ pub struct NoopBackgroundBackend;
 
 impl BackgroundBackend for NoopBackgroundBackend {}
 
+/// FULL MENU: публичный записывающий backend фона (в тестах crate
+/// жил локальный `Rec`; интегратору нужен доступный). Пишет все
+/// PIC_/fill/draw-вызовы Draw для проверки эмиссии фона главного меню.
+#[derive(Clone, Debug, Default)]
+pub struct RecordingBackgroundBackend {
+    pub fill_rects: Vec<(Point, Size, u32)>,
+    pub pic_draws: Vec<(i32, i32, i32, i32)>,
+    pub pic_sets: Vec<(HImage, i32, i32, i32, i32)>,
+    pub draw_pics: Vec<(Point, Size, u32, String)>,
+    /// Настраиваемые ответы (дефолты = Noop).
+    pub screen_w: f32,
+    pub screen_h: f32,
+    pub in_game: bool,
+    pub render_world: f32,
+}
+impl RecordingBackgroundBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+impl BackgroundBackend for RecordingBackgroundBackend {
+    fn pic_set(&mut self, pic: HImage, r: i32, g: i32, b: i32, a: i32) {
+        self.pic_sets.push((pic, r, g, b, a));
+    }
+    fn pic_draw(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.pic_draws.push((x, y, w, h));
+    }
+    fn fill_rect(&mut self, pos: Point, size: Size, color: u32) {
+        self.fill_rects.push((pos, size, color));
+    }
+    fn draw_pic(&mut self, pos: Point, size: Size, color: u32, pic: &str) {
+        self.draw_pics.push((pos, size, color, pic.to_owned()));
+    }
+    fn screen_width(&mut self) -> f32 {
+        if self.screen_w != 0.0 {
+            self.screen_w
+        } else {
+            800.0
+        }
+    }
+    fn screen_height(&mut self) -> f32 {
+        if self.screen_h != 0.0 {
+            self.screen_h
+        } else {
+            600.0
+        }
+    }
+    fn client_in_game(&mut self) -> bool {
+        self.in_game
+    }
+    fn cvar_float(&mut self, name: &str) -> f32 {
+        if name == "ui_renderworld" {
+            self.render_world
+        } else {
+            0.0
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Токенизатор COM_ParseFile (engine/common/common.c) — дословная семантика:
 // skip whitespace (<= ' '), пропуск // комментариев, quoted-строки с \" ,
@@ -1357,5 +1416,39 @@ mod tests {
         b.draw(&mut backend);
         b.load_background(&mut backend);
         assert_eq!(b.state.background_count(), 0);
+    }
+
+    // --- FULL MENU recording-тесты (публичный Recording-Backend) ---
+
+    #[test]
+    fn full_recording_background_draw_color() {
+        // Нет тайлов и нет szPic -> DrawColor: fill_rect(colorBase).
+        let mut b = MenuBackgroundBitmap::new();
+        let mut rec = RecordingBackgroundBackend::new();
+        b.draw(&mut rec);
+        assert_eq!(rec.fill_rects.len(), 1);
+        assert_eq!(rec.fill_rects[0].2, b.color_base.rgba);
+        assert!(rec.pic_draws.is_empty() && rec.draw_pics.is_empty());
+    }
+
+    #[test]
+    fn full_recording_background_draw_pic_white() {
+        // C Draw: ветка szPic достижима только когда тайлов >0
+        // (background_count==0 -> DrawColor раньше). Загружаем 1 тайл
+        // через публичный load_background_image на Rec-backend-подобном
+        // окружении, затем рисуем Recording-backend'ом.
+        let mut b = MenuBackgroundBitmap::new();
+        b.set_picture(Some("gfx/shell/splash.bmp".to_owned()));
+        // Подделываем загруженный тайл напрямую в state (тест только;
+        // поля state — приватные, тест в том же модуле видит).
+        b.state.backgrounds[0].h_image = 42;
+        b.state.backgrounds[0].coord = Point::new(0, 0);
+        b.state.backgrounds[0].size = Size::new(100, 100);
+        b.state.background_count = 1;
+        let mut rec = RecordingBackgroundBackend::new();
+        b.draw(&mut rec);
+        assert_eq!(rec.draw_pics.len(), 1);
+        assert_eq!(rec.draw_pics[0].3, "gfx/shell/splash.bmp");
+        assert_eq!(rec.draw_pics[0].2, 0xFFFF_FFFF);
     }
 }

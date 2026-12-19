@@ -91,3 +91,12 @@ font=1/charSize=26, все виртуальные через трейт `MenuIte
 CMenuPicButton (B158) наследует этот базовый API.
 Тесты: `22 passed; 0 failed; 0 ignored` (baseline).
 
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/BaseItem.cpp/.h`: REAL `CMenuBaseItem` (ctor font=1/charSize=26, CalcPosition/CalcSizes скейлинг, `_Event` pressed-до-callback, released cl-active short-circuit, KeyValueData). Стабы: `EventCallback` схлопнут в `Box<dyn FnMut(&mut CMenuBaseItem)>`, `Parent` transmute, локальные `UiGlobals/EngineFuncs`.
+
+Изменений нет (аудит-only): FULL MENU draw в W3-B190 использует fallback `sc_pos/sc_size` (пустой -> pos/size) до подключения этого Calc*.
+
+Тесты: `22 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b149menu2 cargo test`).
+
+Спека для W3-B127: при dedup вернуть pExtra/IH-варианты EventSystem (B136); `CalcPosition/CalcSizes` подставить в `sync_all_sc_pos_size` W3-B190 вместо stand-in `sc=logical`. Для W2-B019: напрямую не нужен.

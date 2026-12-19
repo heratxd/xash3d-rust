@@ -123,3 +123,13 @@ Stub: рендера в паре нет — `Draw/VidInit` пунктов сюд
 
 - **Заменено (0 новых)**: `Point { x, y: i32 }` / `Size { w, h: i32 }` мигрированы в wave2 (`pub use xtypes::{Point, Size};`, локальный `impl new` удалён там же). В wave2C перепроверено: локальных определений `Point`/`Size`/`Rect` и inherent-impl на них в файле нет; вызовов канонных `ZERO`/`scale`/`scale_with`/`add`/`sub`/`AddAssign`/`SubAssign`/`add_vertical`/`add_horizontal`/`is_inside`/`set`/`set_size`/`set_coord` (Point/Size/Rect) в файле нет — менять места вызова не требуется. Rect в файле отсутствует — мигрировать нечего. `set_coord(x,y)`/`set_size(w,h)` на `MenuAction`/`MenuBaseWindow` — свои методы GUI-классов (аргументы `i32`), не `Rect::set_coord(Point)` канона, не тронуты.
 - **Тесты** (`CARGO_TARGET_DIR=/tmp/opencode/dedup-W3-B157 cargo test`): `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` (+ doctest-блок `0 passed`). Baseline (wave2) — тот же счётчик 10.
+
+## FULL MENU (2026-12-19)
+
+Аудит против `controls/MessageBox.cpp/.h`: REAL `CMenuMessageBox` (ctor INACTIVE, _Init prompt-bg + CENTER label, SetMessage). Стаб/dedup: локальные `MenuBaseWindow/MenuAction/MenuBackgroundBitmap` подмножества.
+
+Изменений нет (аудит-only): диалоги главного меню — `CMenuYesNoMessageBox` (отдельный порт, в W3-B190 dedup-тип с on_positive/bAutoHide).
+
+Тесты: `10 passed; 0 failed; 0 ignored` (baseline, `CARGO_TARGET_DIR=/tmp/opencode/rt-b157menu2 cargo test`).
+
+Спека для W3-B127: YesNo — отдельный юнит; MessageBox dedup свести с каноном. Для W2-B019: не нужен.
