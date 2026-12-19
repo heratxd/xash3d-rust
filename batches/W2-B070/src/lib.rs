@@ -1174,6 +1174,21 @@ impl RealSvInitHost {
         if self.spawn_state.is_none() {
             let n = if self.max_edicts > 16 { self.max_edicts } else { 16 };
             self.spawn_state = Some(w2_b069::SpawnState::new(n, 32));
+            // Первый спавн: bump выше не сработал (state ещё не было) —
+            // добиваем здесь, чтобы гейт ChangeLevel видел инкремент.
+            if let Some(st) = &mut self.spawn_state {
+                st.bump_spawncount();
+            }
+        }
+        // BSP TRACES: загруженный мир — в SpawnState (hull0/hull1 для
+        // настоящих трейсов DLL; без этого pfnTrace* остались бы плоскими).
+        if let Some(st) = &mut self.spawn_state {
+            if st.bsp_hulls.is_none() {
+                if let Some(world) = &self.loaded_world {
+                    let hulls = w2_b069::BspWorldHulls::from_brush_model(world);
+                    st.set_bsp_hulls(hulls);
+                }
+            }
         }
         let state_ptr: *mut w2_b069::SpawnState = {
             let st = self.spawn_state.as_mut().expect("spawn_state just init");

@@ -358,3 +358,18 @@ CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070live2 ca
 ```
 `spawned=50` честно: `CLight::Spawn` удаляет 225 светов без
 `targetname` живым `REMOVE_ENTITY` (см. W2-B069 ENGINEFUNCS LIVE).
+
+## VARIADIC+EXECUTE (W2-B070 сторона)
+
+Baseline до: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070var cargo test` — GREEN, 23 lib + 1 pfnspawn + 1 server_spawn.
+
+- **spawncount**: `spawn_live_entities` в начале после существующего state инкрементит `SpawnState.spawncount` (`bump_spawncount()`, W2-B069); при первом спавне (пул только создаётся) инкремент после создания не делается — интегратор с фасада при спавне без этого пути ставит сам. Гейт `pfnChangeLevel` в W2-B069 читает это поле.
+- **ServerExecute**: новый `RealSvInitHost::execute_server_commands() -> usize` — дренирует `SpawnState.server_commands` + pending `server_executed_commands` (от тел pfnServerExecute W2-B069) и исполняет каждую строку через `execute_string` (CmdSystem w2_b039, как штатный путь консоли); событие `server_execute:executed=N`. Вызывается автоматически в конце `spawn_live_entities`. Без spawn_state — 0.
+
+Тест `server_execute_drains_queue_through_cmd_system` (новый, +1): очередь из 3 cvar-команд + 1 через живой pfnServerExecute → все 4 применены консолью (skill/deathmatch/coop/sv_cheats), списки пусты, `server_executed_count=3`, повторный drain — 0.
+
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070var cargo test` — GREEN, 24 lib + 1 pfnspawn + 1 server_spawn passed / 0 failed (+0 doc).
+
+#### NEEDS (VARIADIC+EXECUTE, интегратору)
+
+- При спавне минуя `spawn_live_entities` интегратор обязан: `st.bump_spawncount()` + после спавн-фазы `host.execute_server_commands()`.
