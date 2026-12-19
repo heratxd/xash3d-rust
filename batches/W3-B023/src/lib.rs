@@ -4882,10 +4882,10 @@ mod tests {
         let path = std::env::var("CS16_DIR")
             .map(|d| format!("{d}/cstrike/models/player/terror/terror.mdl"))
             .unwrap_or_default();
-        if !std::path::Path::new(path).exists() {
+        if !std::path::Path::new(&path).exists() {
             return; // файла нет на этой машине — синтетика выше покрывает путь
         }
-        let header = parse_studio_model_file(path).expect("real CS player mdl parses");
+        let header = parse_studio_model_file(&path).expect("real CS player mdl parses");
         assert_eq!(header.bones.len(), 53, "terror.mdl: 53 кости");
         assert!(header.seqs.len() > 10, "seqs: {}", header.seqs.len());
         assert_eq!(header.seqs[1].label, "idle1");
