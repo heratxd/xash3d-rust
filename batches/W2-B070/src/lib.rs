@@ -832,6 +832,91 @@ impl RealSvInitHost {
         self.events.iter().any(|e| e.starts_with(prefix))
     }
 
+    /// SERVER SPAWN FIX: кандидаты gamedir для поиска карт при промахе FS.
+    /// Корни берутся только из существующих полей FS хоста: `basedir`,
+    /// `rootdir`, `gamedir` и plain-пути search path (+ их родители);
+    /// кандидаты — сами корни (FS построен с basedir=gamedir) и их
+    /// подкаталоги с `liblist.gam` по имени (FS построен с basedir=root,
+    /// gamedir `cstrike/`/`valve/` не зарегистрирован — случай фасада
+    /// W2-B046 `sibling_fs` до `fs_load_game_info`, loaded_gamefolder пуст).
+    /// Семантика — как `world_game_dir_candidates` в W2-B019.
+    fn world_game_dir_candidates(&self) -> Vec<std::path::PathBuf> {
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        let push_root = |roots: &mut Vec<std::path::PathBuf>, p: std::path::PathBuf| {
+            if !p.as_os_str().is_empty() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        };
+        let trim = |s: &str| s.trim_end_matches(['/', '\\']).to_string();
+        push_root(&mut roots, std::path::PathBuf::from(trim(&self.fs.basedir)));
+        if !self.fs.rootdir.is_empty() {
+            push_root(&mut roots, std::path::PathBuf::from(trim(&self.fs.rootdir)));
+        }
+        if !self.fs.gamedir.is_empty() {
+            push_root(&mut roots, std::path::PathBuf::from(trim(&self.fs.gamedir)));
+        }
+        for sp in self.fs.search_paths() {
+            if sp.pack.is_none() && sp.wad.is_none() {
+                let p = std::path::PathBuf::from(trim(&sp.filename));
+                push_root(&mut roots, p.clone());
+                if let Some(parent) = p.parent() {
+                    push_root(&mut roots, parent.to_path_buf());
+                }
+            }
+        }
+        let mut out: Vec<std::path::PathBuf> = Vec::new();
+        let push = |out: &mut Vec<std::path::PathBuf>, p: std::path::PathBuf| {
+            if p.is_dir() && !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        for r in &roots {
+            push(&mut out, r.clone());
+        }
+        for root in &roots {
+            let mut names: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && p.join("liblist.gam").is_file() {
+                        names.push(e.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            names.sort();
+            for n in names {
+                push(&mut out, root.join(n));
+            }
+        }
+        out
+    }
+
+    /// SERVER SPAWN FIX: прямой fallback чтения карты (как
+    /// `read_world_map_direct` в W2-B019): если FS карту не отдал
+    /// (search-path не знает gamedir), читаем `<кандидат>/<path>` напрямую
+    /// с диска по кандидатам `world_game_dir_candidates`.
+    fn read_world_map_direct(&self, path: &str) -> Option<Vec<u8>> {
+        for cand in self.world_game_dir_candidates() {
+            if let Ok(bytes) = std::fs::read(cand.join(path)) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    /// Байты файла мира: сначала FS (`load_file_with_size`, точный размер
+    /// без хвостового NUL), при промахе — прямой fallback по кандидатам.
+    fn world_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let fs_bytes = self.fs.load_file_with_size(path, false).map(|(mut bytes, size)| {
+            bytes.truncate(size.max(0) as usize);
+            bytes
+        });
+        match fs_bytes {
+            Some(b) => Some(b),
+            None => self.read_world_map_direct(path),
+        }
+    }
+
     /// Главная точка спавна из последнего `spawn_entities` хоста
     /// (парсинг entity-текста; DLL `pfnSpawn` не вызывается).
     pub fn primary_player_spawn(&self) -> Option<PlayerSpawn> {
@@ -1152,7 +1237,13 @@ impl SvInitHost for RealSvInitHost {
     fn load_world(&mut self, path: &str, multiplayer: bool) -> LoadedWorld {
         self.record(format!("load_world:{}:{}", path, multiplayer));
         self.last_load_world = Some((path.to_string(), multiplayer));
-        let Some(bytes) = self.fs.load_file(path, false) else {
+        // SERVER SPAWN FIX: FS может не видеть карту, если хост построен
+        // без gamedir в search path (W2-B046 sibling_fs до fs_load_game_info:
+        // basedir=root, loaded_gamefolder пуст) — тогда world_file_bytes
+        // читает байты напрямую по кандидатам (см. read_world_map_direct).
+        // Без fallback entities мира пустые => sv_entity_script пуст =>
+        // primary_player_spawn None.
+        let Some(bytes) = self.world_file_bytes(path) else {
             self.record_error(&format!("Mod_LoadWorld: can't open {}\n", path));
             return LoadedWorld::default();
         };
@@ -1413,8 +1504,9 @@ impl SvInitHost for RealSvInitHost {
     fn map_is_valid(&self, map_name: &str, spawn_entity: &str, _landmark: Option<&str>) -> bool {
         // FS + парс мира через w2_b054: файл обязан читаться и содержать
         // spawn-entity в entities worldspawn-энтити (как SV_MapIsValid).
+        // SERVER SPAWN FIX: тот же fallback, что в load_world (FS без gamedir).
         let path = bsp_path_for(map_name);
-        let Some(bytes) = self.fs.load_file(&path, false) else {
+        let Some(bytes) = self.world_file_bytes(&path) else {
             return false;
         };
         match w2_b054::load_brush_model(

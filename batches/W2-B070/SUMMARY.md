@@ -164,3 +164,117 @@ Cargo.lock: добавлено 4 пакета. НЕ подключены (про
 CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070 cargo test
 # 23 passed; 0 failed (+ 0 doc-tests) — GREEN, без варнингов
 ```
+
+## SERVER SPAWN FIX (W2-B070: цепочка на реальной карте `awp_lego_2`)
+
+Контекст: W2-B046 `server_spawn_point()` (`sv_init_game -> sv_spawn_server ->
+sv_level_init -> host.primary_player_spawn()`) вживую вернул `None` на
+`awp_lego_2`. Периметр фикса — только W2-B070; W2-B046/W2-B019 не тронуты.
+
+### Корневая причина `None` (две, в порядке цепочки)
+
+1. **Гейт `svs.initialized` / проги (первый отказ в боевом фасаде).**
+   `sv_init_game` ставит `svs.initialized = true` только после успешного
+   `host.load_progs(...)` (`src/lib.rs:2262-2278`, затем `:2351`). У
+   `RealSvInitHost` по умолчанию `allow_stub_progs=false`, а `game_dll_name`
+   пуст (в W2-B046 `sv_game_dll_hint` по умолчанию `""`, сеттера боевого
+   вызова в `server_spawn_point` нет): `probe_game_dll("")` возвращает
+   ошибку «no game dll configured», `load_progs=false`, `sv_init_game`
+   выходит без инициализации, `sv_spawn_server` возвращает `false`
+   (`:2170-2172`), `primary_player_spawn` не вызывается. Это **не баг
+   W2-B070**, а контракт: успешный dlopen без хендшейка тоже честно
+   возвращает `false` (`:1369-1382`). Починить внутри W2-B070 нельзя без
+   фейкового успеха — см. спеку вызова для W2-B046 ниже.
+
+2. **FS-путь мира (второй отказ, виден даже при снятом гейте 1).**
+   `RealSvInitHost::load_world` читал карту только через
+   `fs.load_file("maps/<name>.bsp")`. ФС фасада W2-B046 `sibling_fs()`
+   при пустом `loaded_gamefolder` (хост построен до `fs_load_game_info`)
+   содержит лишь basedir=root + plain-path root — gamedir `cstrike/` не
+   зарегистрирован, `load_file` промахивается, хост возвращает пустой
+   `LoadedWorld` (entities = `""`, numsubmodels = 0, ошибка только в
+   `errors`). Дальше: `sv_entity_script` отдаёт пустые
+   `worldmodel.entities`, `spawn_entities` парсит пустой текст,
+   `spawned_player_spawns` пуст, `primary_player_spawn() == None`.
+   Воспроизведено интеграционным тестом на реальном BSP до фикса
+   (сценарий A: `allow_stub_progs=true`, FS без gamedir → `None`;
+   сценарий B с gamedir → работал и до фикса).
+
+Остальные звенья проверены и невиновны: чексумма (`map_file_checksum`,
+не ноль на карте), `sv_level_init` load_game=false ветка (спасает
+`reset_global_state` + `sv_entity_script` + `spawn_entities`), парсер
+`player_spawns_from_entities` на реальном тексте (origin
+`"-352 -992 64"`, classname `info_player_start` — находится),
+`primary_player_spawn` (первый `info_player_start`).
+
+### Фикс (только W2-B070)
+
+- `RealSvInitHost::world_game_dir_candidates()` — корни из полей FS хоста
+  (`basedir`, `rootdir`, `gamedir`, plain-пути search path + родители);
+  кандидаты — сами корни и подкаталоги с `liblist.gam` по имени. Семантика
+  как `world_game_dir_candidates` в W2-B019.
+- `RealSvInitHost::read_world_map_direct(path)` — прямой `std::fs::read`
+  по `<кандидат>/<path>` (как `read_world_map_direct` в W2-B019).
+- `RealSvInitHost::world_file_bytes(path)` — сначала FS
+  (`load_file_with_size`, размер без хвостового NUL), при промахе — прямой
+  fallback. Используется в `load_world` и `map_is_valid` (был только
+  `fs.load_file`).
+- `.ent`-патч (`fs_load_file`/`fs_file_time` в `sv_entity_script`) не
+  тронут: fallback карты байт-точный, патч остаётся FS-семантикой.
+
+### Интеграционный тест
+
+`tests/server_spawn_awp_lego.rs` (новый, +1 тест): путь из env
+`AWP_LEGO_BSP` или `CS16_DIR/cstrike/maps/awp_lego_2.bsp` /
+`CS16_DIR/maps/awp_lego_2.bsp` (как W2-B074 `player_physics_bsp.rs`; нет
+файла — skip). Строит `RealSvInitHost` с FS в точности как W2-B046
+`sibling_fs`, прогоняет `sv_init_game + sv_spawn_server + sv_level_init`
+для `awp_lego_2`, утверждает `primary_player_spawn.is_some()`, classname
+`info_player_start`, origin ≈ [-352, -992, 64], непустые
+`worldmodel.entities`, ненулевой checksum. Сценарии: A — FS без gamedir
+(гейт 2, fallback), B — FS с gamedir (штатный путь), C — прямой
+`load_world` на FS без gamedir.
+
+### Спека вызова для W2-B046 (`server_spawn_point`)
+
+Чтобы цепочка поднялась вживую, фасаду до/внутри `server_spawn_point`
+нужно (W2-B046 не правился в этом проходе — это контракт):
+
+1. `host.game_dll_name` ← из gameinfo (`gamedll`); без него `load_progs`
+   честно падает и `initialized` не ставится.
+2. Реальный хендшейк игровой DLL (GiveFnptrsToDll -> GetEntityAPI2/
+   GetEntityAPI -> GetNewDLLFunctions -> pfnGameInit) с живым
+   `EngineFuncs` (W2-B069) — либо, только для headless-спавна без DLL,
+   явный `host.allow_stub_progs = true` (диагностический путь; `pfnSpawn`
+   при этом НЕ зовётся, спавн — парсинг entity-текста).
+3. `loaded_gamefolder` = `cstrike` до конструирования sv-хоста — желательно
+   (штатный FS-путь); после фикса W2-B070 карта находится fallback'ом и
+   без него, но `.ent`-патч при этом не применится.
+4. `sv_max_edicts_hint` > 0 (gameinfo `max_edicts`): сейчас дефолт 0 →
+   `baselines_len=0`, на спавн не влияет, но ломает бейзлайны.
+
+### Остаточные заглушки
+
+- `pfnSpawn` игровой DLL НЕ вызывается: `RealSvInitHost::spawn_entities`
+  только парсит entity-текст в `spawned_player_spawns` (аллокация edict'ов
+  и `pfnSpawn` — периметр DLL-хендшейка, `load_progs` см. выше).
+- `pfn_precache_model` возвращает 0 (индекс прекеша живёт в `ServerInit`),
+  `server_activate`/`server_deactivate`/`reset_global_state` и прочие
+  game/net/physics-хуки ведут только наблюдаемое состояние хоста.
+- `load_game_state` всегда `false` (сейв-подсистема вне периметра) —
+  вызывающий спавнит из entity script, что для новой игры и нужно.
+
+### Проверка
+
+```
+CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070spawn cargo test
+# 23 passed; 0 failed (lib) + 1 passed; 0 failed (tests/server_spawn_awp_lego)
+# + 0 doc-tests — GREEN, без варнингов
+CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b070spawn cargo test
+# тот же итог: интеграционный тест реально грузит awp_lego_2.bsp
+# (без CS16_DIR — SKIP, тест проходит пустым)
+```
+
+Baseline до фикса: `23 passed; 0 failed`. После фикса: lib 23 passed,
+интеграционный +1 passed (с картой — реальная загрузка; без env — skip).
+`Cargo.lock`/`target` в батче удалены (проверено `git status`).

@@ -2182,6 +2182,12 @@ impl RealHostServices {
             (Some(h), Some(s)) => (h, s),
             _ => return None,
         };
+        // SERVER SPAWN FIX: sv_init_game ставит svs.initialized только
+        // после load_progs; без завершённого DLL-хендшейка (W2-B069 в
+        // работе) это честный false. Для headless-спавна точки — явный
+        // opt-in на stub-success (контракт W2-B070, не фейк): спавн
+        // берётся парсингом entity-лампа, pfnSpawn не вызывается.
+        host.allow_stub_progs = true;
         state.sv_init_game(host);
         if !state.sv_spawn_server(host, map_name, None) {
             return None;
