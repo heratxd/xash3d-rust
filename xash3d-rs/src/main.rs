@@ -95,9 +95,12 @@ fn main() {
     }
     let _ = progname;
 
-    // Optional world load for render smoke: XASH_RUST_MAP=<name> (e.g. awp_lego_2)
-    if let Ok(map) = std::env::var("XASH_RUST_MAP") {
-        if !map.is_empty() {
+    // World load: XASH_RUST_MAP=<name> (smoke) или +map <name> на командной
+    // строке (как в C: `xash3d -game cstrike +map awp_lego_2`).
+    let map_arg = arg_value(&args, "+map");
+    let env_map = std::env::var("XASH_RUST_MAP").ok().filter(|s| !s.is_empty());
+    if let Some(map) = map_arg.or(env_map) {
+        {
             // FS GAMEINFO до спавна: иначе sv-хинт gamedll пуст и живой
             // хендшейк не стартует (probe_game_dll без имени — ошибка).
             use xash3d::w2_b046::HostServices as _;
