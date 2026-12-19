@@ -1271,6 +1271,14 @@ impl<B: AudioBackend> SoundEngine<B> {
             self.channels[i].leftvol = self.channels[i].master_vol;
             self.channels[i].rightvol = self.channels[i].master_vol;
         }
+        // SOUND BACKEND: ambient fade двигает master_vol/leftvol/rightvol —
+        // зеркалим в микшер тем же хуком, что и обычный spatialize.
+        for i in 0..NUM_AMBIENTS {
+            if self.channels[i].sfx.is_some() {
+                let snap = self.channels[i].clone();
+                self.backend.on_channel_spatialized(i, &snap);
+            }
+        }
     }
 
     // --- buffer / stop ---
@@ -1771,7 +1779,7 @@ impl<S: AudioSink> SoftMixer<S> {
             if clip.frames <= 0 || clip.samples.is_empty() {
                 continue;
             }
-            let step = clip.rate as f64 / dev_rate; // кадров-источника на кадр выхода
+            let step = clip.rate as f64 / dev_rate * v.pitch.max(0.01) as f64; // кадров-источника на кадр выхода
             let chs = clip.channels.max(1) as usize;
             let total_f = clip.frames as f64;
             for f in 0..frames {
@@ -1855,6 +1863,11 @@ impl<S: AudioSink> SoftMixer<S> {
     }
 }
 
+/// Pitch канала (`base_pitch`, 100 = норма) в множитель частоты; <=1 → 1.0.
+pub fn pitch_mult(base_pitch: i32) -> f32 {
+    if base_pitch <= 1 { 1.0 } else { base_pitch as f32 / 100.0 }
+}
+
 /// Gains канала движка (leftvol/rightvol 0..255) в 0..1.
 pub fn channel_gains(ch: &Channel) -> (f32, f32) {
     ((ch.leftvol.clamp(0, 255) as f32) / 255.0, (ch.rightvol.clamp(0, 255) as f32) / 255.0)
@@ -1912,8 +1925,12 @@ mod sdl2_ffi {
     unsafe fn to_string(ptr_: *const c_char) -> String {
         if ptr_.is_null() { String::new() } else { CStr::from_ptr(ptr_).to_string_lossy().into_owned() }
     }
+    /// true, если аудио-подсистема уже поднята (этот вызов её не инициализировал).
+    pub fn audio_already_inited() -> bool {
+        (unsafe { SDL_WasInit(SDL_INIT_AUDIO) } & SDL_INIT_AUDIO) != 0
+    }
     pub fn init_audio() -> Result<(), String> {
-        if unsafe { SDL_WasInit(SDL_INIT_AUDIO) } & SDL_INIT_AUDIO != 0 {
+        if audio_already_inited() {
             return Ok(());
         }
         if unsafe { SDL_Init(SDL_INIT_AUDIO) } != 0 {
@@ -1922,7 +1939,7 @@ mod sdl2_ffi {
         Ok(())
     }
     pub fn quit_audio_if_needed() {
-        if unsafe { SDL_WasInit(SDL_INIT_AUDIO) } & SDL_INIT_AUDIO != 0 {
+        if (unsafe { SDL_WasInit(SDL_INIT_AUDIO) } & SDL_INIT_AUDIO) != 0 {
             unsafe { SDL_QuitSubSystem(SDL_INIT_AUDIO) };
         }
     }
@@ -2003,8 +2020,11 @@ impl AudioSink for SdlSink {
         if self.dev != 0 {
             return Ok(());
         }
-        let was = sdl2_ffi::init_audio().is_ok();
-        self.started_here = was;
+        // quit на close делаем только если SDL_INIT_AUDIO подняли мы сами:
+        // раньше audio была уже поднята (WasInit) — чужую не гасим.
+        let already = sdl2_ffi::audio_already_inited();
+        sdl2_ffi::init_audio()?;
+        self.started_here = !already;
         let (dev, obtained) = sdl2_ffi::open_device(rate)?;
         self.dev = dev;
         self.rate = obtained.freq;
@@ -2385,6 +2405,27 @@ mod tests {
                 assert!(!sink.is_open());
             }
         }
+    }
+
+    #[test]
+    fn mixer_pitch_changes_playback_speed() {
+        assert_eq!(pitch_mult(0), 1.0);
+        assert_eq!(pitch_mult(1), 1.0);
+        assert_eq!(pitch_mult(100), 1.0);
+        assert_eq!(pitch_mult(200), 2.0);
+        // pitch 200 на 44100: шаг 2 кадра-источника, клип [0.1,0.2,0.3,0.4]
+        // играет кадры 0 и 2 за 2 кадра выхода и доигрывает.
+        let mut mx = SoftMixer::new(NullSink::new());
+        mx.open(44100).unwrap();
+        let mut ch = Channel::default();
+        ch.leftvol = 255; ch.rightvol = 255; ch.base_pitch = 200;
+        let sfx = Sfx { name: "p.wav".into(), cache: Some(wavdata(44100, 1, 4, vec![0.1, 0.2, 0.3, 0.4], -1)) };
+        assert!(mx.start_channel(0, &ch, &sfx));
+        assert_eq!(mx.pump(2), 2);
+        let cap = &mx.sink.captured;
+        assert!((cap[0] as i32 - (0.1f32 * 32767.0).round() as i32).abs() <= 1, "{}", cap[0]);
+        assert!((cap[2] as i32 - (0.3f32 * 32767.0).round() as i32).abs() <= 1, "{}", cap[2]);
+        assert_eq!(mx.active_voices(), 0); // доигран за 2 кадра (pitch 200)
     }
 
     #[test]

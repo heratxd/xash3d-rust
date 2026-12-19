@@ -341,7 +341,8 @@ pub type StreamFreeFunc = fn(&mut Stream);
 /// `None` у `formatstring` — NULL-терминатор C-таблицы; итерация по таблице
 /// в оригинале останавливается на нём (`format && format->formatstring`),
 /// здесь записи с `None` допустимы и эмулируют тот же стоп.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `PartialEq/Eq` вручную (без fn-указателей) — иначе warn `fn_addr_eq`.
+#[derive(Clone, Copy, Debug)]
 pub struct LoadWavFmt {
     pub formatstring: Option<&'static str>,
     pub ext: Option<&'static str>,
@@ -350,7 +351,9 @@ pub struct LoadWavFmt {
 
 /// `streamfmt_t` (soundlib.h, dedup): одна запись таблицы потоков (музыка).
 /// NULL-терминатор — запись с `formatstring: None`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `PartialEq/Eq` вручную по полям таблиц (кроме fn-указателей): derive на
+/// `Option<fn>` даёт warn `fn_addr_eq` (адрес не обязан быть стабилен).
+#[derive(Clone, Copy, Debug)]
 pub struct StreamFmt {
     pub formatstring: Option<&'static str>,
     pub ext: Option<&'static str>,
@@ -360,6 +363,26 @@ pub struct StreamFmt {
     pub getposfunc: Option<StreamGetPosFunc>,
     pub freefunc: Option<StreamFreeFunc>,
 }
+
+impl PartialEq for LoadWavFmt {
+    fn eq(&self, other: &Self) -> bool {
+        self.formatstring == other.formatstring && self.ext == other.ext
+            && self.loadfunc.map(|f| f as usize) == other.loadfunc.map(|f| f as usize)
+    }
+}
+impl Eq for LoadWavFmt {}
+
+impl PartialEq for StreamFmt {
+    fn eq(&self, other: &Self) -> bool {
+        self.formatstring == other.formatstring && self.ext == other.ext
+            && self.openfunc.map(|f| f as usize) == other.openfunc.map(|f| f as usize)
+            && self.readfunc.map(|f| f as usize) == other.readfunc.map(|f| f as usize)
+            && self.setposfunc.map(|f| f as usize) == other.setposfunc.map(|f| f as usize)
+            && self.getposfunc.map(|f| f as usize) == other.getposfunc.map(|f| f as usize)
+            && self.freefunc.map(|f| f as usize) == other.freefunc.map(|f| f as usize)
+    }
+}
+impl Eq for StreamFmt {}
 
 /// `stream_t` (soundlib.h, dedup). Поля `file_t *file` + `void *ptr`
 /// слиты в `state` (непрозрачное внутреннее состояние декодера).
@@ -470,6 +493,23 @@ impl SndLib {
             channels: self.channels as u8,
             flags: self.flags,
         }
+    }
+
+    /// SOUND BACKEND glue для интегратора: текущий звук сразу как
+    /// [`DecodedWav`] (f32 для микшера W3-B030), без повторного декода.
+    /// `decoded == None` → `None` (не-WAV загрузка / не загружен).
+    /// NB: `sound_reset` (начало каждого `fs_load_sound`) сбрасывает и
+    /// `decoded` — забирать надо до следующей загрузки.
+    pub fn take_decoded(&mut self) -> Option<DecodedWav> {
+        let samples_f32 = self.decoded.take()?;
+        Some(DecodedWav {
+            rate: self.rate as u16,
+            channels: self.channels as u8,
+            bits: (self.width.max(0) * 8) as u8,
+            loop_start: self.loopstart,
+            samples: self.samples as i32,
+            samples_f32,
+        })
     }
 
     /// `true`, когда таблицы загрузки нет: пустая или первая запись без `ext`
@@ -1362,6 +1402,23 @@ mod tests {
         assert_eq!(pack.samples, 2); // per-channel
         assert_eq!(pack.buffer.as_ref().map(|b| b.len()), Some(8));
         assert!(backend.requested.borrow().is_empty()); // '#' хак: без диска
+    }
+
+    #[test]
+    fn take_decoded_round_trips_and_clears() {
+        let mut pcm = Vec::new();
+        for s in [16384i16, -16384] {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav = make_wav(1, 22050, 16, &pcm);
+        let mut snd = SndLib::default();
+        assert!(snd.take_decoded().is_none()); // ничего не загружено
+        assert!(sound_load_wav(&mut snd, "x.wav", &wav));
+        let d = snd.take_decoded().expect("decoded");
+        assert_eq!((d.rate, d.channels, d.bits, d.samples), (22050, 1, 16, 2));
+        assert!((d.samples_f32[0] - 0.5).abs() < 1e-6);
+        assert!(snd.decoded.is_none()); // забрано
+        assert!(snd.take_decoded().is_none());
     }
 
     #[test]

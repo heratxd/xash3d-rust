@@ -114,3 +114,40 @@ Stub/DEDUP-поверхность (локальные, настоящий бэк
 - Проверка: `cargo test` — GREEN, 20 passed / 0 failed / 0 ignored
   (+ 0 doc-tests). Остались 6 pre-existing warnings про сравнения
   function pointers в derive `PartialEq/Eq` — вне скоупа фикса, не трогались.
+
+## SOUND BACKEND (retry, 2026-12-19)
+
+### Аудит против C (`xash3d/engine/common/soundlib/snd_main.c` 286 стр., `snd_wav.c` 469 стр., `s_load.c` в `engine/client/`)
+
+`snd_main.c` — REAL с PASS 1 (диспетчер `FS_LoadSound`/`FS_OpenStream`/стримы, см. выше). Декодеров форматов в батче не было: `loadfunc`/`openfunc` — колбэки таблиц, `Sound_LoadWAV` (`snd_wav.c`) и `Sound_LoadMPG`/`Stream_Open*` (`snd_mp3.c`, `libmpg/`) не портированы. С точки зрения звука — стаб: `FS_LoadSound` без реальной таблицы форматов возвращал `None` ("soundlib offline").
+
+### Реализовано в retry (этот проход + предыдущий уложившийся агент)
+
+Реальный порт `Sound_LoadWAV` для PCM WAV (без новых крейтов):
+
+- `pub fn decode_wav_to_f32(data: &[u8]) -> Option<DecodedWav>` — RIFF/WAVE проверка, `fmt `-чанк (`audioFormat==1`), только mono/stereo, rate 8000..192000, bits 8/16, `cue `-чанк → `loop_start` (+длина лупа через LIST/mark как в C), `data`-чанк. Выход: `DecodedWav { rate, channels, bits, loop_start, samples (per-channel), samples_f32: Vec<f32> interleaved }`, нормализация 8-bit unsigned `(b-128)/128`, 16-bit LE `v/32768`.
+- `pub fn sound_load_wav(sound: &mut SndLib, _name: &str, buf: &[u8]) -> bool` — `LoadFunc`: пишет сырой PCM в `sound.wav` (8-bit как signed, как в C) и f32 в `sound.decoded` (аддитивное поле `SndLib.decoded: Option<Vec<f32>>`, чистится в `sound_reset`). MP3-в-WAV (`fmt==85`) — `false`, декодер MPG в батч не входит.
+- `pub fn default_load_formats() -> Vec<LoadWavFmt>` + `pub fn init_sound_lib() -> SndLib` — `load_game`-таблица только WAV-часть (`"sound/%s%s.%s"`, `"%s%s.%s"`, ext `wav`), сетап без MPG.
+- Расхождения с C (безопасность): все чтения с bounds-check, битый/обрезанный файл → `None/false` вместо разыменовывания за границей; `MaxSamples` лимита C нет (входной буфер уже в памяти).
+
+Retry-фиксы: `SndLib::take_decoded() -> Option<DecodedWav>` (забрать f32 текущего звука для микшера B030 без повторного декода; NB `sound_reset` в начале каждого `fs_load_sound` сбрасывает и `decoded`); ручные `PartialEq/Eq` для `LoadWavFmt`/`StreamFmt` по адресам fn-указателей (`as usize`) вместо derive — сняты 6 warn `fn_addr_eq` (derive на `Option<fn>`).
+
+Не реализовано: MPG (`snd_mp3.c`, `libmpg/`) и stream-декодеры WAV (`Stream_OpenWAV` и др.) — музыка/стриминг вне минимального пути; `Sound_Process` (resample/convert16) из `snd_utils.c` не портирован (миксер B030 делает свой resample).
+
+### Спека интегратору
+
+```rust
+// Загрузка звука для движка (W3-B030 SoundEngine::load_sound):
+let mut lib = w3_b047::init_sound_lib();            // таблицы с WAV-декодером
+let pack = lib.load_sound(&engine_fs_backend, "sound/foo.wav", None); // FS_LoadSound
+// pack: WavData{rate,width,channels,loop_start,samples,typ,flags,buffer: Option<Vec<u8>>}
+// f32 для микшера — ДО следующей загрузки (sound_reset всё сбросит):
+let dec = lib.take_decoded();                        // Option<DecodedWav>
+// либо напрямую: w3_b047::decode_wav_to_f32(&bytes) -> Option<DecodedWav>
+// W3-B030 WavData::new(loop_start, rate: i32, channels: u8, frames: i32, samples: Vec<f32>)
+// кладётся в Sfx.cache; микшер возьмёт через Clip::from_wav.
+```
+
+Сигнатуры (дословно): `pub fn decode_wav_to_f32(data: &[u8]) -> Option<DecodedWav>`, `pub struct DecodedWav { pub rate: u16, pub channels: u8, pub bits: u8, pub loop_start: i32, pub samples: i32, pub samples_f32: Vec<f32> }`, `pub fn sound_load_wav(sound: &mut SndLib, _name: &str, buf: &[u8]) -> bool`, `pub fn default_load_formats() -> Vec<LoadWavFmt>`, `pub fn init_sound_lib() -> SndLib`, `SndLib.decoded: Option<Vec<f32>>`, `pub fn take_decoded(&mut self) -> Option<DecodedWav>`.
+
+Проверка: `SDL_AUDIODRIVER=dummy CARGO_TARGET_DIR=/tmp/opencode/rt-w3-b047snd2 cargo test` — 24 passed, 0 failed, 0 ignored (+ 0 doc-tests). Новые тесты: `decode_wav_16bit_stereo_synthetic`, `decode_wav_8bit_mono_and_rejects` (3 канала/24 бита/пустой/обрезанный/мусор → `None`), `sound_load_wav_fills_sndlib_and_default_table_loads` (прямой LoadFunc + через `fs_load_sound` с `#`-хаком без диска), `take_decoded_round_trips_and_clears`, `load_resets_stale_state_before_attempt`. Предупреждений `fn_addr_eq` нет. target/ и Cargo.lock в батче удалены.
