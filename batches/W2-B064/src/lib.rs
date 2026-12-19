@@ -2054,6 +2054,64 @@ pub trait EngineHooks {
     fn create_file_fragments(&mut self, _slot: usize, _filename: &str) {}
 }
 
+// ------------------------------------------------------------ BSP trace hook
+/// Реальный point-трейс по world BSP hull0 поверх public API W2-B074
+/// (`BspHullWorld`/`PlayerHullWorld`, порт `PM_RecursiveHullCheck`) и
+/// загрузчика W2-B054. Хит по миру = `ent: Some(0)` (worldspawn, как
+/// C `SV_Move` trace.ent); entity-половина остаётся локальной
+/// (`Server::trace_move_local` + `combine_trace` в `sv_get_cross_ent`).
+/// Нейтральный дефолт [`EngineHooks::trace_move`] НЕ заменён — он
+/// остаётся для пустого мира; интегратор подставляет этот хук, когда
+/// BSP загружен.
+pub struct BspTraceHook {
+    pub world: w2_b074::BspHullWorld,
+}
+impl BspTraceHook {
+    /// Точка = hull0 с нулевым боксом (mins=maxs=0, origin мира).
+    pub fn new(hull0: w2_b074::BspHullData) -> Self {
+        Self { world: w2_b074::BspHullWorld::new(hull0, [0.0; 3], [0.0; 3], [0.0; 3]) }
+    }
+    /// Hull0 из загруженного `BrushModel` (W2-B054 public API):
+    /// clipnodes hull0 (Mod_MakeHull0 в B054), firstclipnode =
+    /// headnode[0] world-сабмодели (не `hulls[0].firstclipnode` —
+    /// B054 tail-loop переписывает его на последний сабмодель).
+    pub fn from_brush_model(model: &w2_b054::BrushModel) -> Self {
+        let planes: Vec<w2_b074::HullPlane> = model
+            .planes
+            .iter()
+            .map(|p| w2_b074::HullPlane { normal: p.normal, dist: p.dist, typ: p.typ })
+            .collect();
+        let clipnodes: Vec<w2_b074::HullClipNode> = model.hulls[0]
+            .clipnodes
+            .iter()
+            .map(|c| w2_b074::HullClipNode { planenum: c.planenum, children: c.children })
+            .collect();
+        let last = clipnodes.len() as i32 - 1;
+        let first = model.submodels.first().map(|s| s.headnode[0]).unwrap_or(0);
+        Self::new(w2_b074::BspHullData {
+            planes,
+            clipnodes,
+            firstclipnode: first,
+            lastclipnode: last,
+            clip_mins: [0.0; 3],
+            clip_maxs: [0.0; 3],
+        })
+    }
+    /// `SV_PointContents` по hull0 (листовой contents узла).
+    pub fn point_contents(&self, pos: Vec3) -> i32 {
+        use w2_b074::PlayerHullWorld;
+        self.world.player_hull_contents(pos)
+    }
+}
+impl EngineHooks for BspTraceHook {
+    fn trace_move(&mut self, from: Vec3, to: Vec3, _ignore: usize) -> TraceRes {
+        use w2_b074::PlayerHullWorld;
+        let tr = self.world.player_hull_trace(from, to);
+        let ent = if tr.fraction < 1.0 || tr.startsolid { Some(0) } else { None };
+        TraceRes { ent, endpos: tr.endpos }
+    }
+}
+
 // ------------------------------------------------------------ pure helpers
 /// `SV_CalcPing` over a frames ring (pure; C reads `cl->frames/netchan`).
 pub fn sv_calc_ping(frames: &[ClientFrame], incoming_acknowledged: i32, backup: usize, fakeclient: bool) -> i32 {
@@ -5253,6 +5311,59 @@ mod tests {
         s.ents[2].absmin = [90.0, -10.0, -10.0]; s.ents[2].absmax = [110.0, 10.0, 10.0];
         s.ents[2].size = [20.0, 20.0, 20.0];
         let mut h = RecHooks::default();
+        assert_eq!(s.sv_get_cross_ent(1, &mut h), Some(2));
+    }
+
+    fn flat_floor_hook() -> BspTraceHook {
+        // Плоский пол z=0: одна плоскость (normal +z, dist 0, typ PLANE_Z),
+        // корень: front (z>=0) EMPTY, back (z<0) SOLID.
+        BspTraceHook::new(w2_b074::BspHullData {
+            planes: vec![w2_b074::HullPlane { normal: [0.0, 0.0, 1.0], dist: 0.0, typ: 2 }],
+            clipnodes: vec![w2_b074::HullClipNode { planenum: 0, children: [-1, -2] }],
+            firstclipnode: 0,
+            lastclipnode: 0,
+            clip_mins: [0.0; 3],
+            clip_maxs: [0.0; 3],
+        })
+    }
+
+    #[test]
+    fn bsp_hook_traces_flat_floor_and_contents() {
+        let mut h = flat_floor_hook();
+        // Вниз через пол: хит мира (ent 0), endpos на полу z~=0.
+        let tr = h.trace_move([0.0, 0.0, 100.0], [0.0, 0.0, -100.0], 1);
+        assert_eq!(tr.ent, Some(0));
+        assert!(tr.endpos[2].abs() < 1.0, "endpos={:?}", tr.endpos);
+        // Вверх: пусто.
+        let up = h.trace_move([0.0, 0.0, 100.0], [0.0, 0.0, 200.0], 1);
+        assert_eq!(up.ent, None);
+        assert_eq!(up.endpos, [0.0, 0.0, 200.0]);
+        // PointContents по hull0.
+        assert_eq!(h.point_contents([0.0, 0.0, -5.0]), -2);
+        assert_eq!(h.point_contents([0.0, 0.0, 5.0]), -1);
+    }
+
+    #[test]
+    fn bsp_hook_cross_ent_floor_and_entity() {
+        // Игрок смотрит вниз (pitch 90 -> forward -Z) на плоский BSP-пол:
+        // hook-трейс бьёт мир (ent 0), сущностей нет -> cross = world.
+        let mut s = server(2);
+        s.ensure_ent(0);
+        s.ents[0].valid = true;
+        s.ents[0].free = false;
+        s.ents[1].origin = [0.0, 0.0, 100.0];
+        s.ents[1].view_ofs = [0.0, 0.0, 0.0];
+        s.ents[1].v_angle = [90.0, 0.0, 0.0];
+        s.ents[2].free = true; // сервер преаллоцирует ent2 — в этом сценарии его нет
+        let mut h = flat_floor_hook();
+        assert_eq!(s.sv_get_cross_ent(1, &mut h), Some(0));
+        // Смотрим горизонтально (+X): энтити-половина находит ent2
+        // раньше (бокс на оси), BSP-пол не мешает.
+        s.ensure_ent(2);
+        s.ents[1].v_angle = [0.0, 0.0, 0.0];
+        s.ents[2].valid = true; s.ents[2].free = false; s.ents[2].solid = 2;
+        s.ents[2].absmin = [50.0, -10.0, 90.0]; s.ents[2].absmax = [60.0, 10.0, 110.0];
+        s.ents[2].size = [10.0, 20.0, 20.0];
         assert_eq!(s.sv_get_cross_ent(1, &mut h), Some(2));
     }
 }

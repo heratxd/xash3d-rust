@@ -172,3 +172,41 @@ touch против sized passer; `t==0` не хит), `combine_trace` (ближ�
 движка; `trace_move`-дефолт нейтрален намеренно.
 Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-b064rem3 cargo test` —
 `25 passed; 0 failed; 0 ignored` (+0 doc).
+
+## BSP TRACES
+
+Baseline до: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064bsp cargo test` —
+**GREEN, 25 passed / 0 failed** (+0 doc).
+
+Реализовано поверх того же hull, что и W2-B069 (public API W2-B074
+`BspHullWorld`/`PlayerHullWorld`, загрузчик W2-B054; W2-B074 не тронут):
+`BspTraceHook` — `EngineHooks` с реальным `trace_move` по hull0 мира:
+конструкторы `new(BspHullData)` (точка, бокс 0) и
+`from_brush_model(&BrushModel)` (planes + hull0-clipnodes,
+firstclipnode = `submodels[0].headnode[0]`), метод
+`point_contents` (`SV_PointContents`). Хит мира → `TraceRes{ent:
+Some(0), endpos}`; промах → `ent: None, endpos=to`. Entity-половина
+`SV_Move` (local AABB + combine) прежняя; `sv_get_cross_ent` работает
+и с нейтральным хуком (прежний тест), и с BSP-хуком (новый тест).
+Нейтральный дефолт трейта сохранён для пустого мира. В Cargo.toml
+добавлены path-deps `w2_b074` + `w2_b054`.
+
+Тесты (+2 unit, +1 integration):
+- `bsp_hook_traces_flat_floor_and_contents` — синтетический пол z=0:
+  трейс вниз `ent=Some(0)`, endpos.z≈0; вверх — промах; contents
+  ниже −2, выше −1.
+- `bsp_hook_cross_ent_floor_and_entity` — взгляд вниз на BSP-пол →
+  `Some(0)` (мир); взгляд горизонтально → ent2 по entity-половине.
+- `tests/bsp_cross_ent.rs` (живой, skip без BSP): awp_lego_2, глаз
+  спавна [-352,-992,92] вниз → дословно:
+  `live hull0 trace down: ent=Some(0) endpos=[-352.0, -992.0, 0.03125] contents@end=-1`
+  Т.е. визуальный пол hull0 на спавне — **z=0, а не 64** (origin
+  спавна z=64 висит на 64u над плоскостью пола; поправка к заданию,
+  проверено живым трейсом).
+
+Проверка: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064bsp cargo test` —
+**GREEN, 27 unit + 1 integration passed / 0 failed** (+0 doc).
+
+Осталось интегратору: подставить `BspTraceHook` в живой `EngineHooks`
+при загруженной карте (сейчас поведение по умолчанию не тронуто);
+brush-сабмодели/студии и area-tree клип — прежний периметр.
