@@ -62,3 +62,21 @@ offset_by_origin, real_cs_player_mdl_...) — зелёные до и после
 Интегратору (W2-B019): каждый кадр — parse once при загрузке модели,
 затем на сущность `W2-B018::ClEntity::to_entity_lite()` →
 `w3_b023::draw_studio_entity(&mut renderer, &header, &mut el, gl_backend, time, false, &mut rng)`.
+
+## WEAPONS/HUD (2026-12-19, аудит viewent-веток; правок в W3-B023 не было)
+
+Аудит `is_viewent`-веток против C `gl_studio.c` — все на месте и реальны:
+`cull_studio_model` (lefthand-hide, gl_studio.c:483), `studio_setup_transform`
+(инверсия столбца 1 при lefthand, :577), `StudioRenderer::set_remap_colors`
+(viewent→player colors, :2801-2807). `draw_studio_entity` не гейтит по
+`is_viewent` — в C гейты `R_DrawViewModel` (thirdperson/health/viewentity/
+model) решает вызывающий; клиентский setup (`V_SetupRefDef` + `CL_WeaponAnim`
++ гейты + `HudState` + загрузка `v_*.mdl`) добавлен в W2-B018
+(`setup_viewent_frame`/`viewent_to_entity_lite`/`load_viewmodel_*`), см.
+`batches/W2-B018/SUMMARY.md` §WEAPONS/HUD. Остаётся несобранным только
+top-level `R_DrawViewModel`/`R_RunViewmodelEvents` (depth-range hack,
+STUDIO_EVENTS-путь) — по-прежнему сборка интегратора (NEEDS п.2 выше);
+`draw_studio_entity` для viewmodel-кадра уже достаточен при открытых гейтах.
+
+Тесты: `CARGO_TARGET_DIR=/tmp/opencode/rt-w3b023hud cargo test` — 33 passed,
+0 failed (без изменений; baseline и после одинаковы).

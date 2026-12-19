@@ -253,3 +253,134 @@ for e in game.render_entities() {           // или active_render_entities()
 Примечание: `draw_studio_entity` мутирует `EntityLite` (setup_bones пишет
 sequence/prevframe) — для следующего кадра адаптер пересобирается из
 `ClEntity` заново (prev-значения уже в latched слота).
+
+## WEAPONS/HUD (2026-12-19, аудит + минимальный реальный API)
+
+### Аудит против C
+
+- **`CL_HUD_Redraw`/`CL_ProcessHUDRedraw` в движке НЕТ.** HUD рисует
+  `client.dll` мода: движковая `CL_DrawHUD` (cl_game.c:1021) = screenfade +
+  crosshair + centerprint, затем `clgame.dllFuncs.pfnRedraw(cl.time,
+  intermission)`. В порте это уже есть: `ClGame::CL_DrawHUD` +
+  `cl_draw_hud_state` (понижение состояния), `host.dll_redraw` — neutral no-op
+  по умолчанию (живой переопределяет интегратор). Здоровья/брони/патронов в
+  cl_game.c нет и быть не должно: health — `cl.frame.client.health` →
+  `cl.refdef.health` (client.h), armor/ammo — чисто client.dll-состояние.
+- **viewent setup в порте отсутствовал.** В C: `V_SetupRefDef` (cl_view.c:44-49)
+  каждый кадр пишет `clgame.viewent.curstate.{modelindex=predicted.viewmodel,
+  number=index=playernum+1, entityType=ET_NORMAL}`; `CL_WeaponAnim`
+  (cl_frame.c:692) ставит seq/starttime/latched prev-бленд; `R_DrawViewModel`
+  (gl_studio.c:3724) гейтит (thirdperson / health<=0 / viewentity!=playernum+1 /
+  !model), ставит `frame=0, framerate=1, scale=1, animtime=weaponstarttime,
+  sequence=weaponseq`, depth-range hack. В порте были только голый
+  `ClGame::viewent: usize` (индекс в `entities` — коллизия со слотом 0/world!)
+  и `pfnGetViewModel`, возвращающий индекс; setup не было, `weaponseq/
+  weaponstarttime` (client.h:205-206) не было.
+- **W3-B023 viewent-ветки**: `is_viewent` пробрасывается в
+  `cull_studio_model` (lefthand-hide), `studio_setup_transform` (инверсия
+  столбца при lefthand), `set_remap_colors` (viewent→player colors) — все
+  три реальны и покрыты. `draw_studio_entity` принимает любой `EntityLite`
+  (is_viewent не гейтит отрисовку — решает вызывающий: C `R_DrawViewModel`
+  зовёт `StudioDrawModel(STUDIO_RENDER)` только при открытых гейтах).
+  `R_DrawViewModel`/`R_RunViewmodelEvents`/`R_DrawStudioModelInternal`
+  в W3-B023 НЕ собраны (уже отмечено в NEEDS SUMMARY W3-B023 п.2) — сборка
+  на стороне движка; здесь добавлен только клиентский setup в W2-B018.
+- **Коллизия слота**: `ClEngine`/`clgame.viewent` в C (`client.h:416`) —
+  `cl_entity_t` ВНУТРИ `clgame_static_t`, не слот в `entities`. Порт трактовал
+  `viewent` как индекс → слот 0. Исправлено embedded-слотом `viewent_entity()`
+  (legacy-поле `viewent: usize` оставлено для совместимости `pfnGetViewModel`).
+
+### Реализовано (только `batches/W2-B018/`)
+
+- `HudState` (новый pub struct): `health/armor/ammo_primary/ammo_reserve/
+  ammo_secondary/weapon_name/viewmodel_index/viewmodel_path/weaponseq/
+  weaponstarttime` + `is_dead()/has_armor()/has_weapon()` + сеттеры
+  `set_health/set_armor/set_ammo/set_weapon/set_viewmodel_path`. Дефолт CS:
+  health=100, остальное 0/пусто. Поле `ClGame.hud` + latched weapon-поля
+  (`weaponstarttime/weaponseq/viewent_animtime/prevsequence/prevanimtime/
+  sequencetime`).
+- `ClGame` шов: `hud_state()/hud_state_mut()`, `set_hud_health/armor/ammo`,
+  `set_hud_weapon(name, modelindex, seq)` (CL_WeaponAnim-латчед при смене
+  сиквенса), `hud_is_dead()`.
+- `setup_viewent()` / `viewent_entity()` (V_SetupRefDef-кусок: number/index=
+  playernum+1, ET_NORMAL, modelindex из HudState, is_viewent=true),
+  `setup_viewent_frame(origin, angles)` (R_DrawViewModel: frame=0, framerate=1,
+  scale=1, animtime/sequence из weapon*), `viewent_to_entity_lite(e)` →
+  настоящий `w3_b023::EntityLite` 1:1 (без modelindex — резолв за интегратором).
+- `viewmodel_visible(has_model, draw_viewmodel_cfg)` — дословные гейты
+  `R_DrawViewModel`.
+- Загрузка viewmodel: `load_viewmodel_from_host(host, path)` (VFS хоста →
+  `w3_b023::parse_studio_model`), `load_viewmodel_file(path)` (диск →
+  `parse_studio_model_file`), `default_viewmodel_path(name)` /
+  `viewmodel_path(name)` ("ak47" → "models/v_ak47.mdl"), `LoadedViewModel
+  {path, header}`, `LoadViewModelError`.
+
+### Тесты (`tests/hud_viewmodel.rs`, 6 тестов)
+
+- `hud_state_roundtrip_health_armor_ammo_weapon` — сеттеры→поля→геттеры.
+- `hud_state_dead_gate_matches_c_refdef_health` — health<=0 режет viewmodel.
+- `viewmodel_path_from_weapon_name` — нормализация имён.
+- `synthetic_viewent_draws_at_origin_zero_polys_gt_zero` — synthetic viewent
+  (is_viewent, origin 0) → `setup_viewent_frame` → `viewent_to_entity_lite`
+  → `draw_studio_entity` через `RecordingGl`, polys>0, вершины в (0,0,0)… .
+- `real_cs_v_ak47_loads_and_draws_as_viewent` — настоящий
+  `Games/cs16/cstrike/models/v_ak47.mdl` (только при `CS16_DIR`; без него —
+  ранний return, маршрут покрыт синтетикой). **На этой машине с
+  `CS16_DIR=/home/heratxd/Games/cs16` тест реально прогнался и зелёный**
+  (v_ak47.mdl 1,3M парсится, polys>0).
+- `load_viewmodel_via_host_vfs` — VFS-хост + ошибка на отсутствующем файле.
+
+### Спека для интегратора W2-B019 (каждый кадр / на смену оружия)
+
+```rust
+// один раз при загрузке/смене оружия (не каждый кадр):
+use w2_b018::*;
+let mut game = ClGame::default();
+game.set_hud_health(100); game.set_hud_armor(50);
+game.set_hud_ammo(30, 90, 0);
+game.set_hud_weapon("ak47", /*modelindex*/ 7, /*seq*/ 0);   // CL_WeaponAnim-латчед внутри
+let path = game.hud_state().viewmodel_path_for();           // "models/v_ak47.mdl"
+let loaded = load_viewmodel_from_host(&mut host, &path)?;    // или load_viewmodel_file("/.../v_ak47.mdl")
+let header = loaded.header;                                  // кэшировать; текстуры GL-id вписать в header.textures[i].index
+
+// каждый кадр, перед отрисовкой мира/HUD:
+game.time = t;                                              // уже есть в ClGame
+if game.viewmodel_visible(true /*has_model*/, studio_cfg.draw_viewmodel) {
+    let ce = game.setup_viewent_frame(vieworg, viewangles); // origin=камера, НЕ 0 (0 — только тест)
+    let mut el = ClGame::viewent_to_entity_lite(&ce);
+    let polys = w3_b023::draw_studio_entity(&mut renderer, &header, &mut el, gl, t, false, &mut rng);
+}
+game.CL_DrawHUD(&mut host, CL_ACTIVE);                      // внутри: fade/crosshair/centerprint → host.dll_redraw(time, intermission) — клиент.dll мода рисует цифры HUD, читая game.hud_state()
+```
+
+Заметки интегратору:
+- `draw_viewmodel_cfg` — из `w3_b023::StudioConfig::draw_viewmodel`
+  (`r_drawviewmodel`); `has_model` — `header` загружен (`Mod_Handle!=NULL`).
+- Depth-range hack (gldepthmin..+0.3) и `R_RunViewmodelEvents`
+  (STUDIO_EVENTS без RENDER) в W3-B023 не собраны — интегратор делает вокруг
+  `draw_studio_entity` сам (depth range — GL-вызов хоста).
+- `lefthand`: `StudioRenderer::left_hand()` уже учитывается внутри
+  `draw_studio_entity` → `studio_setup_transform`; отдельно ничего не надо.
+- Смена сиквенса оружия — только через `set_hud_weapon` (латчед prev-бленд
+  готовится там же под `setup_bones` prev-seq crossfade W3-B023).
+- `pfnGetViewModel` (legacy `viewent: usize`) НЕ использовать для кадра —
+  звать `viewent_entity()`/`setup_viewent_frame()`.
+
+### Проверка: `cargo test` GREEN по обоим
+
+```
+CARGO_TARGET_DIR=/tmp/opencode/rt-w2b018hud cargo test
+  unit:            0 passed; 0 failed
+  entity_render:   4 passed; 0 failed
+  hud_viewmodel:   6 passed; 0 failed (+реальный v_ak47 при CS16_DIR)
+  realization:     5 passed; 0 failed
+  doc:             0 passed; 0 failed
+CARGO_TARGET_DIR=/tmp/opencode/rt-w3b023hud cargo test
+  unit:           33 passed; 0 failed
+  doc:             0 passed; 0 failed
+```
+
+Baseline до правок: W2-B018 9 passed (0 unit + 4 entity_render + 5 realization),
+W3-B023 33 passed. После: W2-B018 15 passed (+6 hud_viewmodel), W3-B023 33 passed.
+`target/` в батчах нет (CARGO_TARGET_DIR вынесен), `Cargo.lock` убран из обоих батчей.
+W2-B019 не тронут, коммитов нет.

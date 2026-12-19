@@ -924,6 +924,22 @@ pub struct ClGame {
     pub sprite_nearest: bool,
     pub menu_scr_width: i32,
     pub menu_scr_height: i32,
+    // WEAPONS/HUD (W2-B019-шов): состояние, которое в C живёт не в
+    // cl_game.c (HUD — в client.dll мода, здоровье — в cl.refdef/cl.frame),
+    // а в порте должно лежать рядом с viewent, иначе integratorу некуда
+    // класть health/armor/ammo кадра.
+    pub hud: HudState,
+    /// `cl.weaponstarttime` (client.h:205): 0 = не установлен, R_DrawViewModel
+    /// ставит = cl.time при первом кадре.
+    pub weaponstarttime: f32,
+    /// `cl.weaponseq` (client.h:206): текущая анимация оружия viewmodel.
+    pub weaponseq: i32,
+    /// Latched-поля viewmodel-анимации (в C — `clgame.viewent.latched`;
+    /// здесь отдельным embedded-slot'ом, см. `viewent_entity`).
+    pub viewent_animtime: f32,
+    pub viewent_prevsequence: i32,
+    pub viewent_prevanimtime: f32,
+    pub viewent_sequencetime: f32,
     // file-statics из cl_game.c
     pub crosshair: CrosshairState,
     pub text_channels: [client_textmessage_t; MAX_TEXTCHANNELS],
@@ -1040,6 +1056,13 @@ impl Default for ClGame {
             sprite_nearest: false,
             menu_scr_width: 0,
             menu_scr_height: 0,
+            hud: HudState::default(),
+            weaponstarttime: 0.0,
+            weaponseq: 0,
+            viewent_animtime: 0.0,
+            viewent_prevsequence: 0,
+            viewent_prevanimtime: 0.0,
+            viewent_sequencetime: 0.0,
             crosshair: CrosshairState::default(),
             text_channels: Default::default(),
             text_buffers: Default::default(),
@@ -2153,6 +2176,323 @@ impl ClGame {
     /// спеку в ENTITY RENDER (W2-B019 зовёт это каждый кадр).
     pub fn render_entities(&self) -> impl Iterator<Item = &ClEntity> {
         self.entities.iter().filter(|e| e.is_active() && e.index != 0)
+    }
+}
+
+// ============================== WEAPONS/HUD: HudState + viewmodel ==============================
+//
+// Аудит против C (см. SUMMARY.md §WEAPONS/HUD):
+// - `CL_HUD_Redraw`/`CL_ProcessHUDRedraw` в движке НЕТ — HUD рисует client.dll
+//   мода через экспорты `pfnRedraw` (`EngineHost::dll_redraw` уже есть).
+//   Движковая часть = `CL_DrawHUD` (уже портирована выше): screenfade +
+//   crosshair + centerprint ДО вызова `dll_redraw`. Поэтому сюда добавлено
+//   только состояние, которое client.dll читает через экспорты движка /
+//   присылает юзермесседжами, но которого в порте не было: здоровье/броня/
+//   патроны и setup viewmodel (`V_SetupRefDef` + `CL_WeaponAnim` + гейты
+//   `R_DrawViewModel`), который в C живёт в cl_frame.c/cl_view.c/gl_studio.c,
+//   а в порте — единственный кандидат W2-B018 (viewent уже здесь).
+
+/// Игровое состояние HUD локального игрока (client.dll-side числа).
+///
+/// В C поля распределены: `health` — `cl.frame.client.health` →
+/// `cl.refdef.health` (client.h, `ref_params_t`); armor/ammo в движке НЕТ —
+/// это чисто HUD-состояние client.dll мода (CS: `m_iHealth`/`m_iArmorValue`/
+/// `m_iPrimaryAmmo`/`m_iSecondaryAmmo` приходят юзермесседжами
+/// `Health`/`ArmorType`/`CurWeapon`). Порт хранит их одним struct'ом рядом
+/// с viewent, чтобы W2-B019 каждый кадр клал свежие значения и отдавал
+/// client.dll-интегратору через геттеры/свойства.
+///
+/// Семантика дефолтов CS: health=100, armor=0, ammo_primary=0,
+/// ammo_secondary=0, weapon_name пусто (нет оружия), `dead` выводится из
+/// health<=0 (C-гейт `cl.refdef.health <= 0` в R_DrawViewModel) — отдельного
+/// поля-флага нет, чтобы не рассинхронизировалось.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudState {
+    pub health: i32,
+    pub armor: i32,
+    /// Текущий магазин активного оружия (CS `m_iPrimaryAmmo`).
+    pub ammo_primary: i32,
+    /// Запасные патроны (CS считает сам; здесь — как пришло).
+    pub ammo_reserve: i32,
+    /// alt-fire ammo (CS `m_iSecondaryAmmo`); 0 = нет.
+    pub ammo_secondary: i32,
+    /// Имя текущего оружия в HUD ("weapon_ak47" / "ak47" — как отдаст мод).
+    pub weapon_name: String,
+    /// Индекс модели viewmodel (CS `cl.predicted.viewmodel`): какой
+    /// `v_<weapon>.mdl` загружать (см. `load_viewmodel`).
+    pub viewmodel_index: i32,
+    /// Сырой viewmodel-путь из мода ("models/v_ak47.mdl"), если задан —
+    /// приоритетнее `viewmodel_index` при загрузке.
+    pub viewmodel_path: String,
+    /// Текущий сиквенс viewmodel-анимации (зеркало `ClGame::weaponseq`).
+    pub weaponseq: i32,
+    /// Время старта текущей анимации (зеркало `ClGame::weaponstarttime`).
+    pub weaponstarttime: f32,
+}
+impl Default for HudState {
+    fn default() -> Self {
+        HudState {
+            health: 100,
+            armor: 0,
+            ammo_primary: 0,
+            ammo_reserve: 0,
+            ammo_secondary: 0,
+            weapon_name: String::new(),
+            viewmodel_index: 0,
+            viewmodel_path: String::new(),
+            weaponseq: 0,
+            weaponstarttime: 0.0,
+        }
+    }
+}
+impl HudState {
+    /// `cl.refdef.health <= 0` — гейт R_DrawViewModel / HUD-цифр смерти.
+    pub fn is_dead(&self) -> bool { self.health <= 0 }
+    /// Есть ли броня (HUD-иконка + цифра только если >0, как в CS HUD).
+    pub fn has_armor(&self) -> bool { self.armor > 0 }
+    /// Активное оружие задано (viewmodel должна рисоваться при живом игроке).
+    pub fn has_weapon(&self) -> bool { !self.weapon_name.is_empty() && self.health > 0 }
+
+    pub fn set_health(&mut self, v: i32) { self.health = v; }
+    pub fn set_armor(&mut self, v: i32) { self.armor = v; }
+    pub fn set_ammo(&mut self, primary: i32, reserve: i32, secondary: i32) {
+        self.ammo_primary = primary;
+        self.ammo_reserve = reserve;
+        self.ammo_secondary = secondary;
+    }
+    /// Смена оружия на новую анимацию: `CL_WeaponAnim(iAnim, body)` —
+    /// новый сиквенс, старт с текущего времени, frame=0. Latched-подготовка
+    /// для prev-sequence бленда робится в `ClGame::setup_viewent_frame`.
+    pub fn set_weapon(&mut self, name: &str, modelindex: i32, seq: i32, now: f32) {
+        self.weapon_name = name.to_string();
+        self.viewmodel_index = modelindex;
+        self.weaponseq = seq;
+        self.weaponstarttime = now;
+        self.viewmodel_path = default_viewmodel_path(name);
+    }
+    /// Сырой путь viewmodel-модели ("models/v_ak47.mdl"), если мод его дал.
+    pub fn set_viewmodel_path(&mut self, path: &str) { self.viewmodel_path = path.to_string(); }
+    /// Путь по имени оружия: "ak47"/"weapon_ak47" → "models/v_ak47.mdl";
+    /// уже путь с "v_" возвращается как есть. Пустое имя → пустая строка.
+    pub fn viewmodel_path_for(&self) -> String { self.viewmodel_path.clone() }
+}
+
+/// `models/v_<weapon>.mdl` из имени оружия (CS-нотация); пустое имя → "".
+pub fn default_viewmodel_path(weapon_name: &str) -> String {
+    let mut n = weapon_name.trim().trim_start_matches("weapon_");
+    if n.is_empty() { return String::new(); }
+    if n.starts_with("models/") || n.starts_with("v_") || n.ends_with(".mdl") {
+        if n.ends_with(".mdl") && !n.starts_with("models/") {
+            return format!("models/{}", n.trim_start_matches('/'));
+        }
+        return n.to_string();
+    }
+    n = n.trim_start_matches("v_");
+    format!("models/v_{}.mdl", n)
+}
+
+/// Загруженная viewmodel: распарсенный заголовок + путь, по которому взяли.
+#[derive(Debug, Clone)]
+pub struct LoadedViewModel {
+    pub path: String,
+    pub header: w3_b023::StudioHeader,
+}
+
+/// Результат загрузки viewmodel из VFS-хоста.
+#[derive(Debug, Clone)]
+pub struct LoadViewModelError {
+    pub path: String,
+    pub message: String,
+}
+impl std::fmt::Display for LoadViewModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "load viewmodel {}: {}", self.path, self.message)
+    }
+}
+impl std::error::Error for LoadViewModelError {}
+
+/// `V_LoadViewModel`-аналог: прочитать `models/v_<weapon>.mdl` через
+/// `EngineHost::fs_load_file` (VFS интегратора: каталоги игры/CS) и
+/// распарсить настоящим `w3_b023::parse_studio_model`. Один раз на смену
+/// оружия (не каждый кадр) — результат кэширует интегратор.
+pub fn load_viewmodel_from_host(
+    host: &mut dyn EngineHost,
+    path: &str,
+) -> Result<LoadedViewModel, LoadViewModelError> {
+    let p = if path.is_empty() { "models/v_ak47.mdl".to_string() } else { path.to_string() };
+    let buf = host.fs_load_file(&p).ok_or_else(|| LoadViewModelError {
+        path: p.clone(),
+        message: "fs_load_file returned None (file not found in VFS)".into(),
+    })?;
+    let header = w3_b023::parse_studio_model(&buf).map_err(|e| LoadViewModelError {
+        path: p.clone(),
+        message: e,
+    })?;
+    Ok(LoadedViewModel { path: p, header })
+}
+
+/// Прямой диск-путь (тесты/диагностика без VFS): настоящий
+/// `w3_b023::parse_studio_model_file` по файлу `v_*.mdl` с диска
+/// (напр. `Games/cs16/cstrike/models/v_ak47.mdl`).
+pub fn load_viewmodel_file(path: &str) -> Result<LoadedViewModel, LoadViewModelError> {
+    let header = w3_b023::parse_studio_model_file(path).map_err(|e| LoadViewModelError {
+        path: path.to_string(),
+        message: e,
+    })?;
+    Ok(LoadedViewModel { path: path.to_string(), header })
+}
+
+/// Путь к стандартному CS viewmodel по имени оружия — для тестов и
+/// интегратора: `default_viewmodel_path("ak47")` → "models/v_ak47.mdl".
+pub fn viewmodel_path(weapon_name: &str) -> String { default_viewmodel_path(weapon_name) }
+
+impl ClGame {
+    // ---------- HudState шов ----------
+
+    /// Геттер HUD-состояния (W2-B019 зовёт каждый кадр перед dll_redraw).
+    pub fn hud_state(&self) -> &HudState { &self.hud }
+    /// Мутабельный HUD (client.dll-интегратор пишет health/armor/ammo).
+    pub fn hud_state_mut(&mut self) -> &mut HudState { &mut self.hud }
+
+    pub fn set_hud_health(&mut self, v: i32) { self.hud.health = v; }
+    pub fn set_hud_armor(&mut self, v: i32) { self.hud.armor = v; }
+    pub fn set_hud_ammo(&mut self, primary: i32, reserve: i32, secondary: i32) {
+        self.hud.set_ammo(primary, reserve, secondary);
+    }
+    /// Смена активного оружия: HUD + `CL_WeaponAnim`-latched подготовка
+    /// (prevsequence/prevanimtime/sequeencetime под prev-seq бленд W3-B023).
+    pub fn set_hud_weapon(&mut self, name: &str, modelindex: i32, seq: i32) {
+        // CL_WeaponAnim: prev-бленд готовится только при смене сиквенса.
+        if seq != self.weaponseq {
+            self.viewent_prevsequence = self.weaponseq;
+            self.viewent_prevanimtime = self.viewent_animtime;
+            self.viewent_sequencetime = 0.0;
+        }
+        self.weaponseq = seq;
+        self.weaponstarttime = self.time;
+        self.viewent_animtime = self.time;
+        self.hud.set_weapon(name, modelindex, seq, self.time);
+    }
+    /// `cl.refdef.health <= 0` (гейт R_DrawViewModel).
+    pub fn hud_is_dead(&self) -> bool { self.hud.is_dead() }
+
+    // ---------- viewmodel setup (V_SetupRefDef + R_DrawViewModel гейты) ----------
+
+    /// `pfnGetViewModel`-составной аналог: встроенный слот viewmodel.
+    ///
+    /// ВАЖНО (найдено аудитом): `ClGame::viewent` в C — `cl_entity_t`
+    /// ВНУТРИ `clgame_static_t` (client.h:416), НЕ слот в `entities`.
+    /// В порте `entities[viewent]` — коллизия слота 0 (мировая сущность),
+    /// поэтому настоящий viewmodel хранится отдельным embedded-слотом
+    /// `viewent_entity`, а `viewent: usize` остаётся legacy-индексом для
+    /// `pfnGetViewModel` (совместимость; новый кадр зовёт этот метод).
+    pub fn viewent_entity(&self) -> ClEntity {
+        let mut e = ClEntity {
+            index: self.playernum + 1,
+            number: self.playernum + 1,
+            entity_type: ET_NORMAL,
+            modelindex: self.hud.viewmodel_index,
+            is_viewent: true,
+            sequence: self.weaponseq,
+            animtime: self.viewent_animtime,
+            prevsequence: self.viewent_prevsequence,
+            prevanimtime: self.viewent_prevanimtime,
+            sequencetime: self.viewent_sequencetime,
+            framerate: 1.0,
+            scale: 1.0,
+            renderamt: 255,
+            rendercolor: [255, 255, 255],
+            ..Default::default()
+        };
+        e.active = true;
+        e
+    }
+
+    /// `V_SetupRefDef` кусок про viewmodel (cl_view.c:44-49):
+    /// modelindex := predicted.viewmodel, number/index := playernum+1,
+    /// entityType=ET_NORMAL. `modelindex` берём из HudState (куда его
+    /// кладёт мод при смене оружия); origin/angles НЕ трогаем — их ставит
+    /// `setup_viewent_frame` из refdef камеры интегратора.
+    pub fn setup_viewent(&mut self) -> ClEntity {
+        self.viewent_entity()
+    }
+
+    /// Гейты `R_DrawViewModel` (gl_studio.c:3724-3746), дословно:
+    /// `thirdperson || health<=0 || viewentity != playernum+1` → false;
+    /// `!Mod_Extradata(viewent.model)` → false; `r_drawviewmodel==0` → false.
+    /// `has_model` — интегратор передаёт `header` загружен (Mod_Handle!=NULL).
+    pub fn viewmodel_visible(&self, has_model: bool, draw_viewmodel_cfg: bool) -> bool {
+        if !draw_viewmodel_cfg { return false; }
+        if self.thirdperson || self.hud.health <= 0 { return false; }
+        if self.refdef_viewentity != self.playernum + 1 { return false; }
+        if !has_model { return false; }
+        true
+    }
+
+    /// Кадовая подготовка viewmodel-сущности для `draw_studio_entity`:
+    /// `R_DrawViewModel` ставит `frame=0, framerate=1, scale=1,
+    /// animtime=weaponstarttime(или time), sequence=weaponseq`, а
+    /// `R_DrawStudioModelInternal` для viewent форсит `m_fDoInterp=true`.
+    /// Origin/angles — refdef камеры (vieworg/viewangles): viewmodel в C
+    /// рисуется в мировых координатах камеры; тест с origin=0 — частный
+    /// случай. Возвращает готовый `ClEntity` (is_viewent=true, origin задан).
+    pub fn setup_viewent_frame(&mut self, origin: vec3_t, angles: vec3_t) -> ClEntity {
+        if self.weaponstarttime == 0.0 { self.weaponstarttime = self.time; }
+        if self.viewent_animtime == 0.0 { self.viewent_animtime = self.weaponstarttime; }
+        let mut e = self.viewent_entity();
+        e.origin = origin;
+        e.angles = angles;
+        e.frame = 0.0;
+        e.framerate = 1.0;
+        e.scale = 1.0;
+        e.animtime = if self.viewent_animtime != 0.0 { self.viewent_animtime } else { self.weaponstarttime };
+        e.sequence = self.weaponseq;
+        e.prevsequence = self.viewent_prevsequence;
+        e.prevanimtime = self.viewent_prevanimtime;
+        e.sequencetime = self.viewent_sequencetime;
+        e
+    }
+
+    /// Адаптер viewmodel-кадра в настоящий `w3_b023::EntityLite` (1:1 поля,
+    /// без `modelindex` — его нет у цели; резолв модели по нему делает
+    /// интегратор через `hud.viewmodel_index`). `attachment/player` —
+    /// дефолты цели (у ClEntity их нет).
+    pub fn viewent_to_entity_lite(e: &ClEntity) -> w3_b023::EntityLite {
+        w3_b023::EntityLite {
+            origin: e.origin,
+            angles: e.angles,
+            index: e.index,
+            is_player: e.is_player,
+            is_viewent: true,
+            sequence: e.sequence,
+            frame: e.frame,
+            framerate: e.framerate,
+            animtime: e.animtime,
+            blending: e.blending,
+            controller: e.controller,
+            skin: e.skin,
+            body: e.body,
+            renderamt: e.renderamt,
+            rendermode: e.rendermode,
+            renderfx: e.renderfx,
+            effects: e.effects,
+            colormap: e.colormap,
+            movetype: e.movetype,
+            rendercolor: e.rendercolor,
+            number: e.number,
+            weaponmodel: e.weaponmodel,
+            gaitsequence: e.gaitsequence,
+            prevorigin: e.prevorigin,
+            prevangles: e.prevangles,
+            prevanimtime: e.prevanimtime,
+            prevframe: e.prevframe,
+            prevcontroller: e.prevcontroller,
+            prevblending: e.prevblending,
+            prevseqblending: [e.prevblending[0], e.prevblending[1]],
+            prevsequence: e.prevsequence,
+            sequencetime: e.sequencetime,
+            ..Default::default()
+        }
     }
 }
 
