@@ -1,8 +1,9 @@
 # W2-B064 — `xash3d/engine/server/sv_client.c` (3699 строк) → Rust (crate `w2_b064`)
 
-PASS 2 (FIX): `cargo test` GREEN — **18 passed, 0 failed, 0 ignored** (0 doc-тестов).
+PASS 3 (DELTA NETCODE): `cargo test` GREEN — **23 passed, 0 failed, 0 ignored** (0 doc-тестов).
 Трогалась только `batches/W2-B064/`. Crate: `Cargo.toml` (package `w2_b064`, edition 2021,
-**0 зависимостей**), `src/lib.rs` (~3600 строк, `#![forbid(unsafe_code)]`), тесты — unit в `src/lib.rs`.
+**0 зависимостей**), `src/lib.rs` (~5100 строк, `#![forbid(unsafe_code)]`), тесты — unit в `src/lib.rs`.
+См. раздел «DELTA NETCODE» ниже.
 
 ## API портировано (REAL)
 
@@ -62,3 +63,94 @@ for cl in self.clients.iter_mut().take(n) {
 client message (stringcmd/плохой), parse move (checksum fail), wildcard/info хелперы,
 status/info/TSource, userinfo penalty-гейты и dup-имена.
 Остался 1 предсуществующий warning (`self.time = self.time`, `src/lib.rs:1627`, dead_code) — не трогался.
+
+## DELTA NETCODE
+
+`cargo test` GREEN — **23 passed, 0 failed, 0 ignored** (0 doc-тестов; было 18).
+`grep todo!` по `src/lib.rs` — пусто (все 5 `todo!` трейтовых дефолтов убраны).
+Трогалась только `batches/W2-B064/`; фасад (skeleton crate / `xash3d-rs`) не тронут.
+
+### Что сделано по каждому todo!
+
+1. **SV_Move trace (`trace_move`)** — шов интегратора (C: `SV_Move` в
+   `sv_world.c`, вызывалась из `SV_GetCrossEnt` в `sv_client.c`).
+   `todo!` заменён на вызов трейта с нейтральным дефолтом: `TraceRes { ent: None, endpos: to }`
+   (пустой мир, луч не ограничен) — без паники и без придуманного мира;
+   интегратор обязан переопределить реальным BSP-trace (`SV_Move(start, 0, 0, end, 0, ent)`).
+2. **`MSG_ReadDeltaUsercmd`** — реальный декод 1-в-1 (net_encode.c):
+   `*to = *from` + `Delta_ReadField` по полям. Декоратор-хелперы
+   `write_bit_long`/`write_sbit_long`/`read_bit_long`/`read_sbit_long`/
+   `read_bit_angle`/`read_float`/`read_string_bytes` на `BitBuf`/`BitReader`
+   (signed = low n-1 бит + sign последним, как `BF_WriteSBitLong` в
+   `net_buffer.c`). Поля/биты/мультипликаторы берутся из активной таблицы
+   `delta_fields("usercmd_t")` (см. NEEDS ниже).
+3. **`MSG_WriteDeltaMovevars`** — реальный encode: байт `svc_deltamovevars` +
+   per-field `Delta_WriteField`; без изменений — `seek_to_bit(start)` + `false`
+   (C `BF_SeekToBit`). `SV_FullUpdateMovevars` теперь шлёт
+   `nullmovevars → Server.movevars` (добавлено поле `Server::movevars`).
+4. **`MSG_WriteDeltaEntity`** — реальный encode (net_encode.c:1736): remove
+   (word number + 2-bit type 2/1), заголовок (word + alive 0 + entityType-bit),
+   таблица по `entityType` (NORMAL → player ? player_t : entity_state_t;
+   BEAM → custom), `!force && !changes` → rewind. `SV_Baselines_f` передаёт
+   `Server::baseline_states[start]` (добавлено параллельное хранилище
+   `entity_state_t`; старый `baselines: Vec<i32>` оставлен для совместимости,
+   `None` → синтез из `ents[start]`).
+5. **`Delta_WriteTableField`** — реальное тело (net_encode.c:470):
+   `svc_deltatable` + tableIndex(4) + nameIndex(8) + flags(10) + bits-1(5) +
+   multiplier-presence-bit/float + post-presence-bit/float. `nameIndex` —
+   индекс в статических `*_fields[]` (`CMD_FIELD_NAMES` 16 / `PM_FIELD_NAMES` 31 /
+   `ENT_FIELD_NAMES` 91 / `EV` 18 / `WD` 22 / `CD` 56, `delta_name_index`).
+   Плюс read-туллиб `delta_parse_table_field` (C `Host_Error` → `Err`, без паники).
+
+Ядро — `delta_compare_field` / `delta_write_field` / `delta_read_field` /
+`delta_clamp_integer_field` / `q_rint` (net_encode.c; FLOAT/ANGLE сравнивают
+сырые float-биты, TIMEWINDOW_* — битовый паттерн округлённой разницы).
+Структуры-носители добавлены в батч: `Movevars` (pm_movevars.h, `#[repr(C)]`),
+`EntityState` (entity_state.h, `#[repr(C)]`), `UserCmd` получил `#[repr(C)]`;
+сериализация в little-endian байты — вручную, без unsafe (`#![forbid(unsafe_code)]`
+сохранён; `offset_of!`).
+
+### NEEDS (интегратор)
+
+- **Таблицы берутся из DLL/`delta.lst`, не из этого файла.** В C активные
+  поля/flags/bits/multipliers для `usercmd_t`/`entity_state_*`/`event_t`/
+  `clientdata_t`/`weapon_data_t` задаёт игровой `delta.lst`
+  (`Delta_InitFields` + `Delta_AddEncoder` из game DLL); хардкода в C нет
+  (кроме `movevars_t` в `Delta_Init` и `event_t.velocity` в `Delta_InitFields`).
+  Здесь дефолт `delta_fields(table)` = `builtin_delta_fields()`:
+  movevars — точная копия C-хардкода (31 поле, zmax 16/18 бит по
+  `large_coord`); usercmd/entity — HLSDK `delta.lst`-подобные дескрипторы
+  (16/91 полей), у которых общие поля round-trip точно, но точный набор/
+  биты/мультипликаторы HLFX/valve расходятся с реальным `delta.lst` игры.
+  Интегратор обязан переопределить `EngineHooks::delta_fields` таблицами из
+  игрового `delta.lst` (и при `customEncode = gamedll` — колбэки
+  `Delta_AddEncoder`, здесь не портированы: custom encode не вызывается,
+  все поля активны, как `Delta_CustomEncode` без userCallback).
+- Точная спека хука при таблицах из DLL: `delta_fields("usercmd_t"|"movevars_t"|"entity_state_t"|"entity_state_player_t"|"custom_entity_state_t") -> Vec<DeltaField>`
+  в порядке `DEFINE_DELTA` из `delta.lst`; поля без carrier-структуры в батче
+  (`event_t`/`clientdata_t`/`weapon_data_t` — нет носителей) возвращают пустой
+  список (в C такой use = `Host_Error`, здесь — no-op, без паники).
+- `trace_move` дефолт нейтральный (см. п.1); реальный `SV_Move` — интегратор.
+- `write_delta_entity` legacy-сигнатура (base number) резолвит стейты через
+  `delta_entity_from`/`delta_entity_to`/`delta_max_entities` (дефолт: пустой
+  стейт с номером базы, 4096); C-вариант — `write_delta_entity_states` /
+  `write_msg_delta_entity` с явными `from`/`to`.
+
+### Тесты (DELTA NETCODE)
+
+`CARGO_TARGET_DIR=/tmp/opencode/rt-w2b064delta cargo test`:
+**23 passed, 0 failed, 0 ignored**, 0 doc; осталось 1 предсуществующее
+warning (`self.time = self.time`).
+
+- baseline до правок: **18 passed, 0 failed, 0 ignored**.
+- новые (5): `delta_usercmd_roundtrip` (write→read, ANGLE-квантование 16 бит,
+  float*8.0 exact на 1/8, unchanged = 16 нулевых бит),
+  `delta_movevars_roundtrip_and_rewind` (svc-байт, waveHeight C-квirk 16/8 → 4.0,
+  skyName string, fog_settings 32 бита, rewind при no-change),
+  `delta_entity_roundtrip` (заголовок word+alive, origin/modelindex/health,
+  rewind без force, remove type 2, bad number), `delta_table_field_roundtrip`
+  (svc_deltatable, msec/table 2, waveHeight mult 16/post 8, out-of-range = пусто),
+  `delta_trace_and_signon_baselines` (нейтральный trace без паники,
+  полный `sv_delta_info_f` → `sv_baselines_f` с реальными байтами).
+- старый `parse_client_move_good_and_checksum_fail` переписан на настоящий
+  delta-блок (16 нулевых changed-битов usercmd) — семантика та же.

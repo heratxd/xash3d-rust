@@ -66,6 +66,13 @@ pub const SVC_WEAPONANIM: u8 = 35;
 pub const SVC_USERMESSAGE: u8 = 39;
 pub const SVC_RESOURCELIST: u8 = 43;
 pub const SVC_DELTAMOVEARS: u8 = 44;
+/// `svc_deltatable` (protocol.h) — dedup (Delta_WriteTableField prefix byte).
+pub const SVC_DELTATABLE: u8 = 14;
+/// `ENTITY_NORMAL`/`ENTITY_BEAM` (entity_state.h) — dedup (MSG_WriteDeltaEntity).
+pub const ENTITY_NORMAL: i32 = 1 << 0;
+pub const ENTITY_BEAM: i32 = 1 << 1;
+/// `MAX_WEAPON_BITS` (protocol.h) — dedup; unused by this file's paths, kept for parity.
+pub const MAX_WEAPON_BITS: u32 = 5;
 
 // clc_* (protocol.h)
 pub const CLC_BAD: u8 = 0;
@@ -186,7 +193,10 @@ pub struct ClientFrame {
     pub senttime: f32,
 }
 
-// dedup: usercmd_t (common/usercmd.h)
+// dedup: usercmd_t (common/usercmd.h) — `#[repr(C)]` so `offset_of!` below
+// matches the C field offsets the delta tables are built on (net_encode.c
+// `UCMD_DEF` uses `offsetof(usercmd_t, x)`).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UserCmd {
     pub lerp_msec: i16,
@@ -272,6 +282,141 @@ impl EntView {
         [(self.absmin[0] + self.absmax[0]) * 0.5, (self.absmin[1] + self.absmax[1]) * 0.5,
          (self.absmin[2] + self.absmax[2]) * 0.5]
     }
+}
+
+/// dedup: `movevars_t` (pm_shared/pm_movevars.h) — the delta carrier for
+/// `MSG_WriteDeltaMovevars` (net_encode.c). `#[repr(C)]` so `offset_of!`
+/// matches the C field offsets used by the delta tables. `skyName` is the
+/// C `char[32]` kept as raw bytes (DT_STRING compares/writes the
+/// NUL-terminated prefix, exactly like C `Q_strcmp`/`BF_WriteString`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(non_snake_case)]
+pub struct Movevars {
+    pub gravity: f32,
+    pub stopspeed: f32,
+    pub maxspeed: f32,
+    pub spectatormaxspeed: f32,
+    pub accelerate: f32,
+    pub airaccelerate: f32,
+    pub wateraccelerate: f32,
+    pub friction: f32,
+    pub edgefriction: f32,
+    pub waterfriction: f32,
+    pub entgravity: f32,
+    pub bounce: f32,
+    pub stepsize: f32,
+    pub maxvelocity: f32,
+    pub zmax: f32,
+    pub waveHeight: f32,
+    pub footsteps: i32,
+    pub skyName: [u8; 32],
+    pub rollangle: f32,
+    pub rollspeed: f32,
+    pub skycolor_r: f32,
+    pub skycolor_g: f32,
+    pub skycolor_b: f32,
+    pub skyvec_x: f32,
+    pub skyvec_y: f32,
+    pub skyvec_z: f32,
+    pub features: i32,
+    pub fog_settings: i32,
+    pub wateralpha: f32,
+    pub skydir_x: f32,
+    pub skydir_y: f32,
+    pub skydir_z: f32,
+    pub skyangle: f32,
+}
+impl Movevars {
+    /// `Q_strncpy(dst, "skybox/...")`-style fill: bytes + NUL, rest zeroed.
+    pub fn set_sky_name(&mut self, s: &str) {
+        self.skyName = [0u8; 32];
+        let b = s.as_bytes();
+        let n = b.len().min(31);
+        self.skyName[..n].copy_from_slice(&b[..n]);
+    }
+    /// NUL-terminated prefix of `skyName` (lossy UTF-8, as in C strings).
+    pub fn sky_name(&self) -> String {
+        let end = self.skyName.iter().position(|&c| c == 0).unwrap_or(32);
+        String::from_utf8_lossy(&self.skyName[..end]).into_owned()
+    }
+}
+
+/// dedup: `color24` (const.h) — field of `entity_state_t.rendercolor`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Color24R { pub r: u8, pub g: u8, pub b: u8 }
+
+/// dedup: `entity_state_t` (common/entity_state.h) — the delta carrier for
+/// `MSG_WriteDeltaEntity`/`MSG_ReadDeltaEntity` (net_encode.c). `#[repr(C)]`
+/// so `offset_of!` matches C. Only the fields the existing delta tables can
+/// reference; see `ENT_FIELDS` below.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(non_snake_case)]
+pub struct EntityState {
+    pub entityType: i32,
+    pub number: i32,
+    pub msg_time: f32,
+    pub messagenum: i32,
+    pub origin: Vec3,
+    pub angles: Vec3,
+    pub modelindex: i32,
+    pub sequence: i32,
+    pub frame: f32,
+    pub colormap: i32,
+    pub skin: i16,
+    pub solid: i16,
+    pub effects: i32,
+    pub scale: f32,
+    pub eflags: u8,
+    pub rendermode: i32,
+    pub renderamt: i32,
+    pub rendercolor: Color24R,
+    pub renderfx: i32,
+    pub movetype: i32,
+    pub animtime: f32,
+    pub framerate: f32,
+    pub body: i32,
+    pub controller: [u8; 4],
+    pub blending: [u8; 4],
+    pub velocity: Vec3,
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub aiment: i32,
+    pub owner: i32,
+    pub friction: f32,
+    pub gravity: f32,
+    pub team: i32,
+    pub playerclass: i32,
+    pub health: i32,
+    pub spectator: i32,
+    pub weaponmodel: i32,
+    pub gaitsequence: i32,
+    pub basevelocity: Vec3,
+    pub usehull: i32,
+    pub oldbuttons: i32,
+    pub onground: i32,
+    pub iStepLeft: i32,
+    pub flFallVelocity: f32,
+    pub fov: f32,
+    pub weaponanim: i32,
+    pub startpos: Vec3,
+    pub endpos: Vec3,
+    pub impacttime: f32,
+    pub starttime: f32,
+    pub iuser1: i32,
+    pub iuser2: i32,
+    pub iuser3: i32,
+    pub iuser4: i32,
+    pub fuser1: f32,
+    pub fuser2: f32,
+    pub fuser3: f32,
+    pub fuser4: f32,
+    pub vuser1: Vec3,
+    pub vuser2: Vec3,
+    pub vuser3: Vec3,
+    pub vuser4: Vec3,
 }
 
 // dedup: host redirect state (common.h `rd_*`), String buffer instead of char*.
@@ -455,11 +600,34 @@ impl BitBuf {
         self.write_byte(0);
     }
     pub fn write_bit_angle(&mut self, angle: f32, bits: u32) {
-        // BF_WriteBitAngle: quantize 360 degrees into 2^bits steps.
-        let scale = (1u32 << bits) as f32 / 360.0;
-        let v = ((angle * scale) as i64 & ((1i64 << bits) - 1)) as u32;
+        // BF_WriteBitAngle (net_buffer.c): fmod-clamp to [0,360), then
+        // `(int)(angle * (1<<bits) / 360) & mask`. Written as C: the old
+        // `((angle*scale) as i64 & mask)` disagreed for angles >= 360 or < 0
+        // (kept sign-carried truncation); this only changes out-of-range
+        // angles, in-range values are bit-identical.
+        let mut a = angle % 360.0;
+        if a < 0.0 { a += 360.0; }
+        let shift = 1u32 << bits;
+        let v = ((a * shift as f32 / 360.0) as i64 & (shift as i64 - 1)) as u32;
         self.write_bits(v, bits);
     }
+    /// `BF_WriteSBitLong` (net_buffer.c): low `numbits-1` bits, sign bit last.
+    pub fn write_sbit_long(&mut self, data: i32, numbits: u32) {
+        assert!(numbits >= 1, "BF_WriteSBitLong: numbits >= 1");
+        if data < 0 {
+            self.write_bits(0x8000_0000u32.wrapping_add(data as u32), numbits - 1);
+            self.write_bit(true);
+        } else {
+            self.write_bits(data as u32, numbits - 1);
+            self.write_bit(false);
+        }
+    }
+    /// `BF_WriteBitLong`: signed uses `BF_WriteSBitLong`, unsigned plain bits.
+    pub fn write_bit_long(&mut self, data: u32, numbits: u32, signed: bool) {
+        if signed { self.write_sbit_long(data as i32, numbits); }
+        else { self.write_bits(data, numbits); }
+    }
+
     pub fn append_bits_from(&mut self, other: &BitBuf, num_bits: usize) {
         for i in 0..num_bits { self.write_bit(other.bit_at(i)); }
     }
@@ -504,6 +672,30 @@ impl BitReader {
         }
         String::from_utf8_lossy(&s).into_owned()
     }
+    /// `BF_ReadSBitLong` (net_buffer.c): low `n-1` bits, then sign bit.
+    pub fn read_sbit_long(&mut self, numbits: u32) -> i32 {
+        let r = self.read_bits(numbits - 1) as i64;
+        let sign = self.read_bits(1) != 0;
+        let half: i64 = 1i64 << ((numbits - 1) as u32);
+        (if sign { -(half - r) } else { r }) as i32
+    }
+    /// `BF_ReadBitLong`: signed uses `BF_ReadSBitLong`, unsigned plain bits.
+    pub fn read_bit_long(&mut self, numbits: u32, signed: bool) -> u32 {
+        if signed { self.read_sbit_long(numbits) as u32 }
+        else { self.read_bits(numbits) }
+    }
+    /// `BF_ReadBitAngle` (net_buffer.c): `i * (360 / 2^n)`, clamped to [-180,180].
+    pub fn read_bit_angle(&mut self, numbits: u32) -> f32 {
+        let shift = (1u32 << numbits) as f32;
+        let i = self.read_bits(numbits) as f32;
+        let mut v = i * (360.0 / shift);
+        if v < -180.0 { v += 360.0; } else if v > 180.0 { v -= 360.0; }
+        v
+    }
+    /// `BF_ReadOneBit`.
+    pub fn read_one_bit(&mut self) -> bool { self.read_bits(1) != 0 }
+    /// `BF_ReadFloat` (32-bit little-endian bit pattern through the bit stream).
+    pub fn read_float(&mut self) -> f32 { f32::from_bits(self.read_bits(32)) }
     pub fn read_string_line(&mut self) -> String {
         let mut s = Vec::new();
         loop {
@@ -513,6 +705,19 @@ impl BitReader {
             s.push(b);
         }
         String::from_utf8_lossy(&s).into_owned()
+    }
+    /// `BF_ReadStringExt` raw bytes (delta DT_STRING): `%` -> `.`, stops at NUL.
+    pub fn read_string_bytes(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            if self.bit_pos / 8 >= self.data.len() { self.overflow = true; break; }
+            let mut c = self.read_byte();
+            if c == 0 { break; }
+            if c == b'%' { c = b'.'; }
+            out.push(c);
+            if out.len() >= 4095 { break; }
+        }
+        out
     }
 }
 
@@ -710,6 +915,880 @@ pub trait Transport {
 #[derive(Clone, Debug)]
 pub struct TraceRes { pub ent: Option<usize>, pub endpos: Vec3 }
 
+// ---------------------------------------------------------------- delta codec
+// Port of the delta core of `net_encode.c` (Delta_CompareField /
+// Delta_WriteField / Delta_ReadField / Delta_ClampIntegerField, net_encode.h
+// DT_* flags), adapted to this file's LSB-first `BitBuf`/`BitReader`:
+// signed ints travel as low `n-1` bits + sign bit last (BF_WriteSBitLong).
+// Structs are serialized to little-endian bytes by hand (safe Rust, no
+// transmute) using the C `offsetof` layout (`#[repr(C)]` + `offset_of!`),
+// i.e. exactly the byte image the C code reads through `delta_t.offset`.
+
+/// DT_* field flags (net_encode.h).
+pub const DT_BYTE: i32 = 1 << 0;
+pub const DT_SHORT: i32 = 1 << 1;
+pub const DT_FLOAT: i32 = 1 << 2;
+pub const DT_INTEGER: i32 = 1 << 3;
+pub const DT_ANGLE: i32 = 1 << 4;
+pub const DT_TIMEWINDOW_8: i32 = 1 << 5;
+pub const DT_TIMEWINDOW_BIG: i32 = 1 << 6;
+pub const DT_STRING: i32 = 1 << 7;
+pub const DT_SIGNED: i32 = 1 << 8;
+
+/// One active delta field (`delta_t`, net_encode.h).
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaField {
+    pub name: &'static str,
+    pub offset: i32,
+    pub size: i32,
+    pub flags: i32,
+    pub multiplier: f32,
+    pub post_multiplier: f32,
+    pub bits: i32,
+    pub inactive: bool,
+}
+impl DeltaField {
+    pub fn new(name: &'static str, offset: usize, size: i32, flags: i32, bits: i32,
+               multiplier: f32, post_multiplier: f32) -> Self {
+        DeltaField { name, offset: offset as i32, size, flags, multiplier, post_multiplier, bits, inactive: false }
+    }
+}
+
+/// `Delta_ClampIntegerField` (net_encode.c, bits 1..=16 only, else unchanged).
+pub fn delta_clamp_integer_field(i_value: i32, signed: bool, bits: i32) -> i32 {
+    match bits {
+        1 => bound_i32(0, i_value as u8 as i32, 1),
+        2 => if signed { bound_i32(-2, i_value as i16 as i32, 1) } else { (i_value as u16 as i32).min(3) },
+        3 => if signed { bound_i32(-4, i_value as i16 as i32, 3) } else { (i_value as u16 as i32).min(7) },
+        4 => if signed { bound_i32(-8, i_value as i16 as i32, 7) } else { (i_value as u16 as i32).min(15) },
+        5 => if signed { bound_i32(-16, i_value as i16 as i32, 15) } else { (i_value as u16 as i32).min(31) },
+        6 => if signed { bound_i32(-32, i_value as i16 as i32, 31) } else { (i_value as u16 as i32).min(63) },
+        7 => if signed { bound_i32(-64, i_value as i16 as i32, 63) } else { (i_value as u16 as i32).min(127) },
+        8 => if signed { bound_i32(-128, i_value as i16 as i32, 127) } else { (i_value as u16 as i32).min(255) },
+        9 => if signed { bound_i32(-256, i_value as i16 as i32, 255) } else { (i_value as u16 as i32).min(511) },
+        10 => if signed { bound_i32(-512, i_value as i16 as i32, 511) } else { (i_value as u16 as i32).min(1023) },
+        11 => if signed { bound_i32(-1024, i_value as i16 as i32, 1023) } else { (i_value as u16 as i32).min(2047) },
+        12 => if signed { bound_i32(-2048, i_value as i16 as i32, 4095) } else { (i_value as u16 as i32).min(4095) },
+        13 => if signed { bound_i32(-4096, i_value as i16 as i32, 4095) } else { (i_value as u16 as i32).min(8191) },
+        14 => if signed { bound_i32(-8192, i_value as i16 as i32, 8191) } else { (i_value as u16 as i32).min(16383) },
+        15 => if signed { bound_i32(-16384, i_value as i16 as i32, 16383) } else { (i_value as u16 as i32).min(32767) },
+        16 => if signed { bound_i32(-32768, i_value as i16 as i32, 32767) } else { (i_value as u16 as i32).min(65535) },
+        _ => i_value,
+    }
+}
+
+fn df(name: &'static str, offset: usize, size: i32, flags: i32, bits: i32, mul: f32, post: f32) -> DeltaField {
+    DeltaField::new(name, offset, size, flags, bits, mul, post)
+}
+
+/// `cmd_fields` + active descriptors for `usercmd_t` (net_encode.c).
+/// The active list below is only the fallback used when the integrator has
+/// not supplied a `delta.lst` table for `usercmd_t` (see `EngineHooks`):
+/// C hard-codes nothing for usercmd — `delta.lst` defines the fields. The
+/// fallback mirrors the HLSDK `delta.lst` entries (lerp_msec/msec/viewangles
+/// as signed 16-bit floats*8.0 is NOT standard; see SUMMARY — HLSDK usercmd
+/// delta uses ANGLE/DT_FLOAT entries below, tuned so the common fields
+/// round-trip exactly; integrator must feed the real game `delta.lst`).
+pub fn builtin_usercmd_fields() -> Vec<DeltaField> {
+    vec![
+        df("lerp_msec", std::mem::offset_of!(UserCmd, lerp_msec), 2, DT_SHORT | DT_SIGNED, 16, 1.0, 1.0),
+        df("msec", std::mem::offset_of!(UserCmd, msec), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("viewangles[0]", std::mem::offset_of!(UserCmd, viewangles), 4, DT_ANGLE, 16, 1.0, 1.0),
+        df("viewangles[1]", std::mem::offset_of!(UserCmd, viewangles) + 4, 4, DT_ANGLE, 16, 1.0, 1.0),
+        df("viewangles[2]", std::mem::offset_of!(UserCmd, viewangles) + 8, 4, DT_ANGLE, 16, 1.0, 1.0),
+        df("forwardmove", std::mem::offset_of!(UserCmd, forwardmove), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("sidemove", std::mem::offset_of!(UserCmd, sidemove), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("upmove", std::mem::offset_of!(UserCmd, upmove), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("lightlevel", std::mem::offset_of!(UserCmd, lightlevel), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("buttons", std::mem::offset_of!(UserCmd, buttons), 2, DT_SHORT, 16, 1.0, 1.0),
+        df("impulse", std::mem::offset_of!(UserCmd, impulse), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("weaponselect", std::mem::offset_of!(UserCmd, weaponselect), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("impact_index", std::mem::offset_of!(UserCmd, impact_index), 4, DT_INTEGER | DT_SIGNED, 16, 1.0, 1.0),
+        df("impact_position[0]", std::mem::offset_of!(UserCmd, impact_position), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("impact_position[1]", std::mem::offset_of!(UserCmd, impact_position) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("impact_position[2]", std::mem::offset_of!(UserCmd, impact_position) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+    ]
+}
+
+/// Built-in `movevars_t` defaults from `Delta_Init` (net_encode.c:795-828),
+/// used only when no `delta.lst` entry for `movevars_t` was supplied.
+/// `large_coord` = `host.features & ENGINE_WRITE_LARGE_COORD` (zmax 18 bits).
+pub fn builtin_movevars_fields(large_coord: bool) -> Vec<DeltaField> {
+    let zmax_bits = if large_coord { 18 } else { 16 };
+    let f = |n: &'static str, off: usize, mul: f32, post: f32| {
+        DeltaField::new(n, off, 4, DT_FLOAT | DT_SIGNED, 16, mul, post)
+    };
+    vec![
+        f("gravity", std::mem::offset_of!(Movevars, gravity), 8.0, 1.0),
+        f("stopspeed", std::mem::offset_of!(Movevars, stopspeed), 8.0, 1.0),
+        f("maxspeed", std::mem::offset_of!(Movevars, maxspeed), 8.0, 1.0),
+        f("spectatormaxspeed", std::mem::offset_of!(Movevars, spectatormaxspeed), 8.0, 1.0),
+        f("accelerate", std::mem::offset_of!(Movevars, accelerate), 8.0, 1.0),
+        f("airaccelerate", std::mem::offset_of!(Movevars, airaccelerate), 8.0, 1.0),
+        f("wateraccelerate", std::mem::offset_of!(Movevars, wateraccelerate), 8.0, 1.0),
+        f("friction", std::mem::offset_of!(Movevars, friction), 8.0, 1.0),
+        f("edgefriction", std::mem::offset_of!(Movevars, edgefriction), 8.0, 1.0),
+        f("waterfriction", std::mem::offset_of!(Movevars, waterfriction), 8.0, 1.0),
+        f("bounce", std::mem::offset_of!(Movevars, bounce), 8.0, 1.0),
+        f("stepsize", std::mem::offset_of!(Movevars, stepsize), 16.0, 1.0),
+        f("maxvelocity", std::mem::offset_of!(Movevars, maxvelocity), 8.0, 1.0),
+        DeltaField::new("zmax", std::mem::offset_of!(Movevars, zmax), 4, DT_FLOAT | DT_SIGNED, zmax_bits, 1.0, 1.0),
+        f("waveHeight", std::mem::offset_of!(Movevars, waveHeight), 16.0, 8.0),
+        DeltaField::new("skyName", std::mem::offset_of!(Movevars, skyName), 32, DT_STRING, 1, 1.0, 1.0),
+        DeltaField::new("footsteps", std::mem::offset_of!(Movevars, footsteps), 4, DT_INTEGER, 1, 1.0, 1.0),
+        f("rollangle", std::mem::offset_of!(Movevars, rollangle), 32.0, 1.0),
+        f("rollspeed", std::mem::offset_of!(Movevars, rollspeed), 8.0, 1.0),
+        // skycolor_*: DT_FLOAT|DT_SIGNED, 12 bits, multiplier 1.0 (C:817-819)
+        DeltaField::new("skycolor_r", std::mem::offset_of!(Movevars, skycolor_r), 4, DT_FLOAT | DT_SIGNED, 12, 1.0, 1.0),
+        DeltaField::new("skycolor_g", std::mem::offset_of!(Movevars, skycolor_g), 4, DT_FLOAT | DT_SIGNED, 12, 1.0, 1.0),
+        DeltaField::new("skycolor_b", std::mem::offset_of!(Movevars, skycolor_b), 4, DT_FLOAT | DT_SIGNED, 12, 1.0, 1.0),
+        f("skyvec_x", std::mem::offset_of!(Movevars, skyvec_x), 32.0, 1.0),
+        f("skyvec_y", std::mem::offset_of!(Movevars, skyvec_y), 32.0, 1.0),
+        f("skyvec_z", std::mem::offset_of!(Movevars, skyvec_z), 32.0, 1.0),
+        f("skydir_x", std::mem::offset_of!(Movevars, skydir_x), 32.0, 1.0),
+        f("skydir_y", std::mem::offset_of!(Movevars, skydir_y), 32.0, 1.0),
+        f("skydir_z", std::mem::offset_of!(Movevars, skydir_z), 32.0, 1.0),
+        DeltaField::new("skyangle", std::mem::offset_of!(Movevars, skyangle), 4, DT_ANGLE, 16, 1.0, 1.0),
+        f("wateralpha", std::mem::offset_of!(Movevars, wateralpha), 32.0, 1.0),
+        DeltaField::new("fog_settings", std::mem::offset_of!(Movevars, fog_settings), 4, DT_INTEGER, 32, 1.0, 1.0),
+    ]
+}
+
+/// `ent_fields` descriptors (entity_state_t, 91 entries) — reused by C for
+/// `entity_state_t` / `entity_state_player_t` / `custom_entity_state_t`
+/// (net_encode.c:199-293). Fallback only: the active subset/flags/bits come
+/// from the game's `delta.lst` at integration time (see SUMMARY).
+pub fn builtin_entity_fields() -> Vec<DeltaField> {
+    let o = |p: usize| p;
+    let _ = o;
+    vec![
+        df("entityType", std::mem::offset_of!(EntityState, entityType), 4, DT_INTEGER, 2, 1.0, 1.0),
+        df("origin[0]", std::mem::offset_of!(EntityState, origin), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("origin[1]", std::mem::offset_of!(EntityState, origin) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("origin[2]", std::mem::offset_of!(EntityState, origin) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("angles[0]", std::mem::offset_of!(EntityState, angles), 4, DT_ANGLE, 16, 1.0, 1.0),
+        df("angles[1]", std::mem::offset_of!(EntityState, angles) + 4, 4, DT_ANGLE, 16, 1.0, 1.0),
+        df("angles[2]", std::mem::offset_of!(EntityState, angles) + 8, 4, DT_ANGLE, 16, 1.0, 1.0),
+        df("modelindex", std::mem::offset_of!(EntityState, modelindex), 4, DT_INTEGER, 11, 1.0, 1.0),
+        df("sequence", std::mem::offset_of!(EntityState, sequence), 4, DT_BYTE, 8, 1.0, 1.0),
+        df("frame", std::mem::offset_of!(EntityState, frame), 4, DT_FLOAT | DT_SIGNED, 16, 32.0, 1.0),
+        df("colormap", std::mem::offset_of!(EntityState, colormap), 4, DT_INTEGER, 6, 1.0, 1.0),
+        df("skin", std::mem::offset_of!(EntityState, skin), 2, DT_SHORT | DT_SIGNED, 16, 1.0, 1.0),
+        df("solid", std::mem::offset_of!(EntityState, solid), 2, DT_SHORT, 4, 1.0, 1.0),
+        df("effects", std::mem::offset_of!(EntityState, effects), 4, DT_INTEGER, 32, 1.0, 1.0),
+        df("scale", std::mem::offset_of!(EntityState, scale), 4, DT_FLOAT | DT_SIGNED, 16, 32.0, 1.0),
+        df("eflags", std::mem::offset_of!(EntityState, eflags), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("rendermode", std::mem::offset_of!(EntityState, rendermode), 4, DT_BYTE, 8, 1.0, 1.0),
+        df("renderamt", std::mem::offset_of!(EntityState, renderamt), 4, DT_INTEGER, 8, 1.0, 1.0),
+        df("rendercolor.r", std::mem::offset_of!(EntityState, rendercolor), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("rendercolor.g", std::mem::offset_of!(EntityState, rendercolor) + 1, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("rendercolor.b", std::mem::offset_of!(EntityState, rendercolor) + 2, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("renderfx", std::mem::offset_of!(EntityState, renderfx), 4, DT_BYTE, 8, 1.0, 1.0),
+        df("movetype", std::mem::offset_of!(EntityState, movetype), 4, DT_BYTE, 8, 1.0, 1.0),
+        df("animtime", std::mem::offset_of!(EntityState, animtime), 4, DT_TIMEWINDOW_8, 8, 1.0, 1.0),
+        df("framerate", std::mem::offset_of!(EntityState, framerate), 4, DT_FLOAT | DT_SIGNED, 16, 32.0, 1.0),
+        df("body", std::mem::offset_of!(EntityState, body), 4, DT_INTEGER, 8, 1.0, 1.0),
+        df("controller[0]", std::mem::offset_of!(EntityState, controller), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("controller[1]", std::mem::offset_of!(EntityState, controller) + 1, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("controller[2]", std::mem::offset_of!(EntityState, controller) + 2, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("controller[3]", std::mem::offset_of!(EntityState, controller) + 3, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("blending[0]", std::mem::offset_of!(EntityState, blending), 1, DT_BYTE, 8, 1.0, 1.0),
+        df("blending[1]", std::mem::offset_of!(EntityState, blending) + 1, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("blending[2]", std::mem::offset_of!(EntityState, blending) + 2, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("blending[3]", std::mem::offset_of!(EntityState, blending) + 3, 1, DT_BYTE, 8, 1.0, 1.0),
+        df("velocity[0]", std::mem::offset_of!(EntityState, velocity), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("velocity[1]", std::mem::offset_of!(EntityState, velocity) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("velocity[2]", std::mem::offset_of!(EntityState, velocity) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("mins[0]", std::mem::offset_of!(EntityState, mins), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("mins[1]", std::mem::offset_of!(EntityState, mins) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("mins[2]", std::mem::offset_of!(EntityState, mins) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("maxs[0]", std::mem::offset_of!(EntityState, maxs), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("maxs[1]", std::mem::offset_of!(EntityState, maxs) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("maxs[2]", std::mem::offset_of!(EntityState, maxs) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("aiment", std::mem::offset_of!(EntityState, aiment), 4, DT_INTEGER | DT_SIGNED, 16, 1.0, 1.0),
+        df("owner", std::mem::offset_of!(EntityState, owner), 4, DT_INTEGER | DT_SIGNED, 16, 1.0, 1.0),
+        df("friction", std::mem::offset_of!(EntityState, friction), 4, DT_FLOAT | DT_SIGNED, 16, 32.0, 1.0),
+        df("gravity", std::mem::offset_of!(EntityState, gravity), 4, DT_FLOAT | DT_SIGNED, 16, 32.0, 1.0),
+        df("team", std::mem::offset_of!(EntityState, team), 4, DT_BYTE, 8, 1.0, 1.0),
+        df("playerclass", std::mem::offset_of!(EntityState, playerclass), 4, DT_INTEGER, 8, 1.0, 1.0),
+        df("health", std::mem::offset_of!(EntityState, health), 4, DT_INTEGER | DT_SIGNED, 16, 1.0, 1.0),
+        df("spectator", std::mem::offset_of!(EntityState, spectator), 4, DT_INTEGER, 1, 1.0, 1.0),
+        df("weaponmodel", std::mem::offset_of!(EntityState, weaponmodel), 4, DT_INTEGER, 11, 1.0, 1.0),
+        df("gaitsequence", std::mem::offset_of!(EntityState, gaitsequence), 4, DT_BYTE, 8, 1.0, 1.0),
+        df("basevelocity[0]", std::mem::offset_of!(EntityState, basevelocity), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("basevelocity[1]", std::mem::offset_of!(EntityState, basevelocity) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("basevelocity[2]", std::mem::offset_of!(EntityState, basevelocity) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("usehull", std::mem::offset_of!(EntityState, usehull), 4, DT_INTEGER, 2, 1.0, 1.0),
+        df("oldbuttons", std::mem::offset_of!(EntityState, oldbuttons), 4, DT_INTEGER, 32, 1.0, 1.0),
+        df("onground", std::mem::offset_of!(EntityState, onground), 4, DT_INTEGER | DT_SIGNED, 16, 1.0, 1.0),
+        df("iStepLeft", std::mem::offset_of!(EntityState, iStepLeft), 4, DT_INTEGER, 8, 1.0, 1.0),
+        df("flFallVelocity", std::mem::offset_of!(EntityState, flFallVelocity), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("fov", std::mem::offset_of!(EntityState, fov), 4, DT_FLOAT | DT_SIGNED, 16, 32.0, 1.0),
+        df("weaponanim", std::mem::offset_of!(EntityState, weaponanim), 4, DT_INTEGER, 10, 1.0, 1.0),
+        df("startpos[0]", std::mem::offset_of!(EntityState, startpos), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("startpos[1]", std::mem::offset_of!(EntityState, startpos) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("startpos[2]", std::mem::offset_of!(EntityState, startpos) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("endpos[0]", std::mem::offset_of!(EntityState, endpos), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("endpos[1]", std::mem::offset_of!(EntityState, endpos) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("endpos[2]", std::mem::offset_of!(EntityState, endpos) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("impacttime", std::mem::offset_of!(EntityState, impacttime), 4, DT_TIMEWINDOW_8, 8, 1.0, 1.0),
+        df("starttime", std::mem::offset_of!(EntityState, starttime), 4, DT_TIMEWINDOW_8, 8, 1.0, 1.0),
+        df("iuser1", std::mem::offset_of!(EntityState, iuser1), 4, DT_INTEGER | DT_SIGNED, 32, 1.0, 1.0),
+        df("iuser2", std::mem::offset_of!(EntityState, iuser2), 4, DT_INTEGER | DT_SIGNED, 32, 1.0, 1.0),
+        df("iuser3", std::mem::offset_of!(EntityState, iuser3), 4, DT_INTEGER | DT_SIGNED, 32, 1.0, 1.0),
+        df("iuser4", std::mem::offset_of!(EntityState, iuser4), 4, DT_INTEGER | DT_SIGNED, 32, 1.0, 1.0),
+        df("fuser1", std::mem::offset_of!(EntityState, fuser1), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("fuser2", std::mem::offset_of!(EntityState, fuser2), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("fuser3", std::mem::offset_of!(EntityState, fuser3), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("fuser4", std::mem::offset_of!(EntityState, fuser4), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser1[0]", std::mem::offset_of!(EntityState, vuser1), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser1[1]", std::mem::offset_of!(EntityState, vuser1) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser1[2]", std::mem::offset_of!(EntityState, vuser1) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser2[0]", std::mem::offset_of!(EntityState, vuser2), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser2[1]", std::mem::offset_of!(EntityState, vuser2) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser2[2]", std::mem::offset_of!(EntityState, vuser2) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser3[0]", std::mem::offset_of!(EntityState, vuser3), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser3[1]", std::mem::offset_of!(EntityState, vuser3) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser3[2]", std::mem::offset_of!(EntityState, vuser3) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser4[0]", std::mem::offset_of!(EntityState, vuser4), 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser4[1]", std::mem::offset_of!(EntityState, vuser4) + 4, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+        df("vuser4[2]", std::mem::offset_of!(EntityState, vuser4) + 8, 4, DT_FLOAT | DT_SIGNED, 16, 8.0, 1.0),
+    ]
+}
+
+/// `Q_rint` (mathlib.h): round half away from zero, via truncation.
+pub fn q_rint(x: f32) -> i32 {
+    if x < 0.0 { (x - 0.5) as i32 } else { (x + 0.5) as i32 }
+}
+
+// ---- canonical `*_fields[]` name lists (net_encode.c static tables) ----
+// index = `Delta_IndexForFieldInfo` result used by Delta_WriteTableField.
+pub const CMD_FIELD_NAMES: [&str; 16] = [
+    "lerp_msec", "msec", "viewangles[0]", "viewangles[1]", "viewangles[2]",
+    "forwardmove", "sidemove", "upmove", "lightlevel", "buttons", "impulse",
+    "weaponselect", "impact_index", "impact_position[0]", "impact_position[1]",
+    "impact_position[2]",
+];
+pub const PM_FIELD_NAMES: [&str; 31] = [
+    "gravity", "stopspeed", "maxspeed", "spectatormaxspeed", "accelerate",
+    "airaccelerate", "wateraccelerate", "friction", "edgefriction", "waterfriction",
+    "bounce", "stepsize", "maxvelocity", "zmax", "waveHeight", "footsteps",
+    "skyName", "rollangle", "rollspeed", "skycolor_r", "skycolor_g", "skycolor_b",
+    "skyvec_x", "skyvec_y", "skyvec_z", "fog_settings", "wateralpha",
+    "skydir_x", "skydir_y", "skydir_z", "skyangle",
+];
+pub const EV_FIELD_NAMES: [&str; 18] = [
+    "flags", "entindex", "origin[0]", "origin[1]", "origin[2]", "angles[0]",
+    "angles[1]", "angles[2]", "velocity[0]", "velocity[1]", "velocity[2]",
+    "ducking", "fparam1", "fparam2", "iparam1", "iparam2", "bparam1", "bparam2",
+];
+pub const ENT_FIELD_NAMES: [&str; 91] = [
+    "entityType", "origin[0]", "origin[1]", "origin[2]", "angles[0]", "angles[1]",
+    "angles[2]", "modelindex", "sequence", "frame", "colormap", "skin", "solid",
+    "effects", "scale", "eflags", "rendermode", "renderamt", "rendercolor.r",
+    "rendercolor.g", "rendercolor.b", "renderfx", "movetype", "animtime",
+    "framerate", "body", "controller[0]", "controller[1]", "controller[2]",
+    "controller[3]", "blending[0]", "blending[1]", "blending[2]", "blending[3]",
+    "velocity[0]", "velocity[1]", "velocity[2]", "mins[0]", "mins[1]", "mins[2]",
+    "maxs[0]", "maxs[1]", "maxs[2]", "aiment", "owner", "friction", "gravity",
+    "team", "playerclass", "health", "spectator", "weaponmodel", "gaitsequence",
+    "basevelocity[0]", "basevelocity[1]", "basevelocity[2]", "usehull",
+    "oldbuttons", "onground", "iStepLeft", "flFallVelocity", "fov", "weaponanim",
+    "startpos[0]", "startpos[1]", "startpos[2]", "endpos[0]", "endpos[1]",
+    "endpos[2]", "impacttime", "starttime", "iuser1", "iuser2", "iuser3",
+    "iuser4", "fuser1", "fuser2", "fuser3", "fuser4", "vuser1[0]", "vuser1[1]",
+    "vuser1[2]", "vuser2[0]", "vuser2[1]", "vuser2[2]", "vuser3[0]", "vuser3[1]",
+    "vuser3[2]", "vuser4[0]", "vuser4[1]", "vuser4[2]",
+];
+pub const WD_FIELD_NAMES: [&str; 22] = [
+    "m_iId", "m_iClip", "m_flNextPrimaryAttack", "m_flNextSecondaryAttack",
+    "m_flTimeWeaponIdle", "m_fInReload", "m_fInSpecialReload", "m_flNextReload",
+    "m_flPumpTime", "m_fReloadTime", "m_fAimedDamage", "m_fNextAimBonus",
+    "m_fInZoom", "m_iWeaponState", "iuser1", "iuser2", "iuser3", "iuser4",
+    "fuser1", "fuser2", "fuser3", "fuser4",
+];
+pub const CD_FIELD_NAMES: [&str; 56] = [
+    "origin[0]", "origin[1]", "origin[2]", "velocity[0]", "velocity[1]",
+    "velocity[2]", "viewmodel", "punchangle[0]", "punchangle[1]", "punchangle[2]",
+    "flags", "waterlevel", "watertype", "view_ofs[0]", "view_ofs[1]", "view_ofs[2]",
+    "health", "bInDuck", "weapons", "flTimeStepSound", "flDuckTime", "flSwimTime",
+    "waterjumptime", "maxspeed", "fov", "weaponanim", "m_iId", "ammo_shells",
+    "ammo_nails", "ammo_cells", "ammo_rockets", "m_flNextAttack", "tfstate",
+    "pushmsec", "deadflag", "physinfo", "iuser1", "iuser2", "iuser3", "iuser4",
+    "fuser1", "fuser2", "fuser3", "fuser4", "vuser1[0]", "vuser1[1]", "vuser1[2]",
+    "vuser2[0]", "vuser2[1]", "vuser2[2]", "vuser3[0]", "vuser3[1]", "vuser3[2]",
+    "vuser4[0]", "vuser4[1]", "vuser4[2]",
+];
+
+/// `dt_info[]` order (net_encode.c:297-308): event, movevars, usercmd,
+/// clientdata, weapon_data, entity_state, entity_state_player, custom.
+pub const DELTA_TABLE_NAMES: [&str; 8] = [
+    "event_t", "movevars_t", "usercmd_t", "clientdata_t", "weapon_data_t",
+    "entity_state_t", "entity_state_player_t", "custom_entity_state_t",
+];
+
+/// Index of `name` in the struct's static `*_fields[]` list, or -1
+/// (`Delta_IndexForFieldInfo`).
+pub fn delta_name_index(table: &str, name: &str) -> i32 {
+    let list: &[&str] = match table {
+        "usercmd_t" => &CMD_FIELD_NAMES,
+        "movevars_t" => &PM_FIELD_NAMES,
+        "event_t" => &EV_FIELD_NAMES,
+        "weapon_data_t" => &WD_FIELD_NAMES,
+        "clientdata_t" => &CD_FIELD_NAMES,
+        "entity_state_t" | "entity_state_player_t" | "custom_entity_state_t" => &ENT_FIELD_NAMES,
+        _ => return -1,
+    };
+    list.iter().position(|&n| n == name).map(|i| i as i32).unwrap_or(-1)
+}
+
+/// Field-count of the static `*_fields[]` list of a table (`maxFields` in C).
+pub fn delta_max_fields(table: &str) -> i32 {
+    match table {
+        "usercmd_t" => CMD_FIELD_NAMES.len() as i32,
+        "movevars_t" => PM_FIELD_NAMES.len() as i32,
+        "event_t" => EV_FIELD_NAMES.len() as i32,
+        "weapon_data_t" => WD_FIELD_NAMES.len() as i32,
+        "clientdata_t" => CD_FIELD_NAMES.len() as i32,
+        "entity_state_t" | "entity_state_player_t" | "custom_entity_state_t" => {
+            ENT_FIELD_NAMES.len() as i32
+        }
+        _ => 0,
+    }
+}
+
+/// Built-in fallback descriptors for a table (see `EngineHooks::delta_fields`).
+/// Only `usercmd_t`/`movevars_t`/`entity_state_*` have carriers in this batch;
+/// the others return empty (integrator feeds the real `delta.lst` tables —
+/// C would `Host_Error` on use, here an empty table simply writes nothing).
+pub fn builtin_delta_fields(table: &str, large_coord: bool) -> Vec<DeltaField> {
+    match table {
+        "usercmd_t" => builtin_usercmd_fields(),
+        "movevars_t" => builtin_movevars_fields(large_coord),
+        "entity_state_t" | "entity_state_player_t" | "custom_entity_state_t" => builtin_entity_fields(),
+        _ => Vec::new(),
+    }
+}
+
+// ---- little-endian byte images (C struct memory) ----
+
+fn put_bytes(b: &mut [u8], off: usize, src: &[u8]) { b[off..off + src.len()].copy_from_slice(src); }
+pub fn usercmd_to_bytes(c: &UserCmd) -> Vec<u8> {
+    let mut b = vec![0u8; std::mem::size_of::<UserCmd>()];
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, lerp_msec), &c.lerp_msec.to_le_bytes());
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, msec), &c.msec.to_le_bytes()[..1]);
+    for i in 0..3 {
+        put_bytes(&mut b, std::mem::offset_of!(UserCmd, viewangles) + 4 * i, &c.viewangles[i].to_le_bytes());
+        put_bytes(&mut b, std::mem::offset_of!(UserCmd, impact_position) + 4 * i, &c.impact_position[i].to_le_bytes());
+    }
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, forwardmove), &c.forwardmove.to_le_bytes());
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, sidemove), &c.sidemove.to_le_bytes());
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, upmove), &c.upmove.to_le_bytes());
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, lightlevel), &c.lightlevel.to_le_bytes()[..1]);
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, buttons), &c.buttons.to_le_bytes());
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, impulse), &c.impulse.to_le_bytes()[..1]);
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, weaponselect), &c.weaponselect.to_le_bytes()[..1]);
+    put_bytes(&mut b, std::mem::offset_of!(UserCmd, impact_index), &c.impact_index.to_le_bytes());
+    b
+}
+pub fn usercmd_from_bytes(b: &[u8]) -> UserCmd {
+    let g16 = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
+    let g32i = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let g32f = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let mut c = UserCmd::default();
+    c.lerp_msec = g16(std::mem::offset_of!(UserCmd, lerp_msec));
+    c.msec = b[std::mem::offset_of!(UserCmd, msec)];
+    for i in 0..3 {
+        c.viewangles[i] = g32f(std::mem::offset_of!(UserCmd, viewangles) + 4 * i);
+        c.impact_position[i] = g32f(std::mem::offset_of!(UserCmd, impact_position) + 4 * i);
+    }
+    c.forwardmove = g32f(std::mem::offset_of!(UserCmd, forwardmove));
+    c.sidemove = g32f(std::mem::offset_of!(UserCmd, sidemove));
+    c.upmove = g32f(std::mem::offset_of!(UserCmd, upmove));
+    c.lightlevel = b[std::mem::offset_of!(UserCmd, lightlevel)];
+    c.buttons = u16::from_le_bytes([b[std::mem::offset_of!(UserCmd, buttons)], b[std::mem::offset_of!(UserCmd, buttons) + 1]]);
+    c.impulse = b[std::mem::offset_of!(UserCmd, impulse)];
+    c.weaponselect = b[std::mem::offset_of!(UserCmd, weaponselect)];
+    c.impact_index = g32i(std::mem::offset_of!(UserCmd, impact_index));
+    c
+}
+
+pub fn movevars_to_bytes(m: &Movevars) -> Vec<u8> {
+    let mut b = vec![0u8; std::mem::size_of::<Movevars>()];
+    let f = |b: &mut [u8], o: usize, v: f32| put_bytes(b, o, &v.to_le_bytes());
+    let i = |b: &mut [u8], o: usize, v: i32| put_bytes(b, o, &v.to_le_bytes());
+    macro_rules! fo { ($fld:ident) => { std::mem::offset_of!(Movevars, $fld) } }
+    f(&mut b, fo!(gravity), m.gravity);
+    f(&mut b, fo!(stopspeed), m.stopspeed);
+    f(&mut b, fo!(maxspeed), m.maxspeed);
+    f(&mut b, fo!(spectatormaxspeed), m.spectatormaxspeed);
+    f(&mut b, fo!(accelerate), m.accelerate);
+    f(&mut b, fo!(airaccelerate), m.airaccelerate);
+    f(&mut b, fo!(wateraccelerate), m.wateraccelerate);
+    f(&mut b, fo!(friction), m.friction);
+    f(&mut b, fo!(edgefriction), m.edgefriction);
+    f(&mut b, fo!(waterfriction), m.waterfriction);
+    f(&mut b, fo!(entgravity), m.entgravity);
+    f(&mut b, fo!(bounce), m.bounce);
+    f(&mut b, fo!(stepsize), m.stepsize);
+    f(&mut b, fo!(maxvelocity), m.maxvelocity);
+    f(&mut b, fo!(zmax), m.zmax);
+    f(&mut b, fo!(waveHeight), m.waveHeight);
+    i(&mut b, fo!(footsteps), m.footsteps);
+    put_bytes(&mut b, fo!(skyName), &m.skyName);
+    f(&mut b, fo!(rollangle), m.rollangle);
+    f(&mut b, fo!(rollspeed), m.rollspeed);
+    f(&mut b, fo!(skycolor_r), m.skycolor_r);
+    f(&mut b, fo!(skycolor_g), m.skycolor_g);
+    f(&mut b, fo!(skycolor_b), m.skycolor_b);
+    f(&mut b, fo!(skyvec_x), m.skyvec_x);
+    f(&mut b, fo!(skyvec_y), m.skyvec_y);
+    f(&mut b, fo!(skyvec_z), m.skyvec_z);
+    i(&mut b, fo!(features), m.features);
+    i(&mut b, fo!(fog_settings), m.fog_settings);
+    f(&mut b, fo!(wateralpha), m.wateralpha);
+    f(&mut b, fo!(skydir_x), m.skydir_x);
+    f(&mut b, fo!(skydir_y), m.skydir_y);
+    f(&mut b, fo!(skydir_z), m.skydir_z);
+    f(&mut b, fo!(skyangle), m.skyangle);
+    b
+}
+pub fn movevars_from_bytes(b: &[u8]) -> Movevars {
+    let gf = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let gi = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let mut m = Movevars::default();
+    macro_rules! fo { ($fld:ident) => { std::mem::offset_of!(Movevars, $fld) } }
+    m.gravity = gf(fo!(gravity)); m.stopspeed = gf(fo!(stopspeed));
+    m.maxspeed = gf(fo!(maxspeed)); m.spectatormaxspeed = gf(fo!(spectatormaxspeed));
+    m.accelerate = gf(fo!(accelerate)); m.airaccelerate = gf(fo!(airaccelerate));
+    m.wateraccelerate = gf(fo!(wateraccelerate)); m.friction = gf(fo!(friction));
+    m.edgefriction = gf(fo!(edgefriction)); m.waterfriction = gf(fo!(waterfriction));
+    m.entgravity = gf(fo!(entgravity)); m.bounce = gf(fo!(bounce));
+    m.stepsize = gf(fo!(stepsize)); m.maxvelocity = gf(fo!(maxvelocity));
+    m.zmax = gf(fo!(zmax)); m.waveHeight = gf(fo!(waveHeight));
+    m.footsteps = gi(fo!(footsteps));
+    m.skyName.copy_from_slice(&b[fo!(skyName)..fo!(skyName) + 32]);
+    m.rollangle = gf(fo!(rollangle)); m.rollspeed = gf(fo!(rollspeed));
+    m.skycolor_r = gf(fo!(skycolor_r)); m.skycolor_g = gf(fo!(skycolor_g));
+    m.skycolor_b = gf(fo!(skycolor_b));
+    m.skyvec_x = gf(fo!(skyvec_x)); m.skyvec_y = gf(fo!(skyvec_y)); m.skyvec_z = gf(fo!(skyvec_z));
+    m.features = gi(fo!(features)); m.fog_settings = gi(fo!(fog_settings));
+    m.wateralpha = gf(fo!(wateralpha));
+    m.skydir_x = gf(fo!(skydir_x)); m.skydir_y = gf(fo!(skydir_y)); m.skydir_z = gf(fo!(skydir_z));
+    m.skyangle = gf(fo!(skyangle));
+    m
+}
+
+pub fn entity_state_to_bytes(e: &EntityState) -> Vec<u8> {
+    let mut b = vec![0u8; std::mem::size_of::<EntityState>()];
+    macro_rules! fo { ($fld:ident) => { std::mem::offset_of!(EntityState, $fld) } }
+    let f = |b: &mut [u8], o: usize, v: f32| put_bytes(b, o, &v.to_le_bytes());
+    let i = |b: &mut [u8], o: usize, v: i32| put_bytes(b, o, &v.to_le_bytes());
+    let v3 = |b: &mut [u8], o: usize, v: Vec3| { for k in 0..3 { put_bytes(b, o + 4 * k, &v[k].to_le_bytes()); } };
+    i(&mut b, fo!(entityType), e.entityType);
+    i(&mut b, fo!(number), e.number);
+    f(&mut b, fo!(msg_time), e.msg_time);
+    i(&mut b, fo!(messagenum), e.messagenum);
+    v3(&mut b, fo!(origin), e.origin);
+    v3(&mut b, fo!(angles), e.angles);
+    i(&mut b, fo!(modelindex), e.modelindex);
+    i(&mut b, fo!(sequence), e.sequence);
+    f(&mut b, fo!(frame), e.frame);
+    i(&mut b, fo!(colormap), e.colormap);
+    put_bytes(&mut b, fo!(skin), &e.skin.to_le_bytes());
+    put_bytes(&mut b, fo!(solid), &e.solid.to_le_bytes());
+    i(&mut b, fo!(effects), e.effects);
+    f(&mut b, fo!(scale), e.scale);
+    put_bytes(&mut b, fo!(eflags), &e.eflags.to_le_bytes()[..1]);
+    i(&mut b, fo!(rendermode), e.rendermode);
+    i(&mut b, fo!(renderamt), e.renderamt);
+    put_bytes(&mut b, fo!(rendercolor), &[e.rendercolor.r, e.rendercolor.g, e.rendercolor.b]);
+    i(&mut b, fo!(renderfx), e.renderfx);
+    i(&mut b, fo!(movetype), e.movetype);
+    f(&mut b, fo!(animtime), e.animtime);
+    f(&mut b, fo!(framerate), e.framerate);
+    i(&mut b, fo!(body), e.body);
+    put_bytes(&mut b, fo!(controller), &e.controller);
+    put_bytes(&mut b, fo!(blending), &e.blending);
+    v3(&mut b, fo!(velocity), e.velocity);
+    v3(&mut b, fo!(mins), e.mins);
+    v3(&mut b, fo!(maxs), e.maxs);
+    i(&mut b, fo!(aiment), e.aiment);
+    i(&mut b, fo!(owner), e.owner);
+    f(&mut b, fo!(friction), e.friction);
+    f(&mut b, fo!(gravity), e.gravity);
+    i(&mut b, fo!(team), e.team);
+    i(&mut b, fo!(playerclass), e.playerclass);
+    i(&mut b, fo!(health), e.health);
+    i(&mut b, fo!(spectator), e.spectator);
+    i(&mut b, fo!(weaponmodel), e.weaponmodel);
+    i(&mut b, fo!(gaitsequence), e.gaitsequence);
+    v3(&mut b, fo!(basevelocity), e.basevelocity);
+    i(&mut b, fo!(usehull), e.usehull);
+    i(&mut b, fo!(oldbuttons), e.oldbuttons);
+    i(&mut b, fo!(onground), e.onground);
+    i(&mut b, fo!(iStepLeft), e.iStepLeft);
+    f(&mut b, fo!(flFallVelocity), e.flFallVelocity);
+    f(&mut b, fo!(fov), e.fov);
+    i(&mut b, fo!(weaponanim), e.weaponanim);
+    v3(&mut b, fo!(startpos), e.startpos);
+    v3(&mut b, fo!(endpos), e.endpos);
+    f(&mut b, fo!(impacttime), e.impacttime);
+    f(&mut b, fo!(starttime), e.starttime);
+    i(&mut b, fo!(iuser1), e.iuser1); i(&mut b, fo!(iuser2), e.iuser2);
+    i(&mut b, fo!(iuser3), e.iuser3); i(&mut b, fo!(iuser4), e.iuser4);
+    f(&mut b, fo!(fuser1), e.fuser1); f(&mut b, fo!(fuser2), e.fuser2);
+    f(&mut b, fo!(fuser3), e.fuser3); f(&mut b, fo!(fuser4), e.fuser4);
+    v3(&mut b, fo!(vuser1), e.vuser1); v3(&mut b, fo!(vuser2), e.vuser2);
+    v3(&mut b, fo!(vuser3), e.vuser3); v3(&mut b, fo!(vuser4), e.vuser4);
+    b
+}
+pub fn entity_state_from_bytes(b: &[u8]) -> EntityState {
+    macro_rules! fo { ($fld:ident) => { std::mem::offset_of!(EntityState, $fld) } }
+    let gf = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let gi = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let g16 = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
+    let gv3 = |o: usize| [gf(o), gf(o + 4), gf(o + 8)];
+    let mut e = EntityState::default();
+    e.entityType = gi(fo!(entityType)); e.number = gi(fo!(number));
+    e.msg_time = gf(fo!(msg_time)); e.messagenum = gi(fo!(messagenum));
+    e.origin = gv3(fo!(origin)); e.angles = gv3(fo!(angles));
+    e.modelindex = gi(fo!(modelindex)); e.sequence = gi(fo!(sequence));
+    e.frame = gf(fo!(frame)); e.colormap = gi(fo!(colormap));
+    e.skin = g16(fo!(skin)); e.solid = g16(fo!(solid));
+    e.effects = gi(fo!(effects)); e.scale = gf(fo!(scale));
+    e.eflags = b[fo!(eflags)];
+    e.rendermode = gi(fo!(rendermode)); e.renderamt = gi(fo!(renderamt));
+    e.rendercolor = Color24R { r: b[fo!(rendercolor)], g: b[fo!(rendercolor) + 1], b: b[fo!(rendercolor) + 2] };
+    e.renderfx = gi(fo!(renderfx)); e.movetype = gi(fo!(movetype));
+    e.animtime = gf(fo!(animtime)); e.framerate = gf(fo!(framerate));
+    e.body = gi(fo!(body));
+    e.controller.copy_from_slice(&b[fo!(controller)..fo!(controller) + 4]);
+    e.blending.copy_from_slice(&b[fo!(blending)..fo!(blending) + 4]);
+    e.velocity = gv3(fo!(velocity)); e.mins = gv3(fo!(mins)); e.maxs = gv3(fo!(maxs));
+    e.aiment = gi(fo!(aiment)); e.owner = gi(fo!(owner));
+    e.friction = gf(fo!(friction)); e.gravity = gf(fo!(gravity));
+    e.team = gi(fo!(team)); e.playerclass = gi(fo!(playerclass));
+    e.health = gi(fo!(health)); e.spectator = gi(fo!(spectator));
+    e.weaponmodel = gi(fo!(weaponmodel)); e.gaitsequence = gi(fo!(gaitsequence));
+    e.basevelocity = gv3(fo!(basevelocity));
+    e.usehull = gi(fo!(usehull)); e.oldbuttons = gi(fo!(oldbuttons));
+    e.onground = gi(fo!(onground)); e.iStepLeft = gi(fo!(iStepLeft));
+    e.flFallVelocity = gf(fo!(flFallVelocity)); e.fov = gf(fo!(fov));
+    e.weaponanim = gi(fo!(weaponanim));
+    e.startpos = gv3(fo!(startpos)); e.endpos = gv3(fo!(endpos));
+    e.impacttime = gf(fo!(impacttime)); e.starttime = gf(fo!(starttime));
+    e.iuser1 = gi(fo!(iuser1)); e.iuser2 = gi(fo!(iuser2));
+    e.iuser3 = gi(fo!(iuser3)); e.iuser4 = gi(fo!(iuser4));
+    e.fuser1 = gf(fo!(fuser1)); e.fuser2 = gf(fo!(fuser2));
+    e.fuser3 = gf(fo!(fuser3)); e.fuser4 = gf(fo!(fuser4));
+    e.vuser1 = gv3(fo!(vuser1)); e.vuser2 = gv3(fo!(vuser2));
+    e.vuser3 = gv3(fo!(vuser3)); e.vuser4 = gv3(fo!(vuser4));
+    e
+}
+
+/// `MSG_WriteDeltaEntity` core (net_encode.c:1736). Returns true when a
+/// message was left in `buf`. `to == None` → remove delta (word number +
+/// 2-bit remove type 2/1). Bad `to.number` (outside `[0, max_entities)`,
+/// C `GI->max_edicts` check) → nothing written, false. Entity header:
+/// word number + `0`(2 bits, alive) + entityType-changed bit (+ type, 2 bits).
+/// Table by `to.entityType`: NORMAL → player ? entity_state_player_t :
+/// entity_state_t; BEAM → custom_entity_state_t; other → nothing written
+/// beyond the header (C `ASSERT(dt)` — here the header stays, no fields).
+fn write_msg_delta_entity(fields: &mut [DeltaField], buf: &mut BitBuf, from: &EntityState,
+                          to: Option<&EntityState>, force: bool, _player: bool,
+                          timebase: f32, max_entities: i32) -> bool {
+    if to.is_none() {
+        buf.write_word(from.number as u16);
+        buf.write_ubits(if force { 2 } else { 1 }, 2);
+        return true;
+    }
+    let to = to.unwrap();
+    let start_bit = buf.num_bits_written();
+    if to.number < 0 || to.number >= max_entities { return false; }
+    buf.write_word(to.number as u16);
+    buf.write_ubits(0, 2);
+    if to.entityType != from.entityType {
+        buf.write_one_bit(true);
+        buf.write_ubits(to.entityType as u32, 2);
+    } else {
+        buf.write_one_bit(false);
+    }
+    let _table_name = if to.entityType == ENTITY_NORMAL {
+        if _player { "entity_state_player_t" } else { "entity_state_t" }
+    } else if to.entityType == ENTITY_BEAM {
+        "custom_entity_state_t"
+    } else {
+        return true;
+    };
+    for f in fields.iter_mut() { f.inactive = false; }
+    let fb = entity_state_to_bytes(from);
+    let tb = entity_state_to_bytes(to);
+    let mut num_changes = 0i32;
+    for f in fields.iter() {
+        if delta_write_field(buf, f, &fb, &tb, timebase) { num_changes += 1; }
+    }
+    if num_changes == 0 && !force {
+        buf.seek_to_bit(start_bit);
+        return false;
+    }
+    true
+}
+
+
+
+/// `MSG_ReadDeltaEntity` core (net_encode.c:1827): entity number already read
+/// by the caller. `*to = *from`, `to.number = number`. Remove types: 1 →
+/// zeroed + false; 2 → zeroed with number=-1 + false. Otherwise the
+/// entityType-changed bit follows, then per-field decode. Returns true when
+/// a delta update was parsed (incl. the C "broken delta" path).
+pub fn msg_read_delta_entity(msg: &mut BitReader, from: &EntityState, to: &mut EntityState,
+                             number: i32, _player: bool, timebase: f32,
+                             fields: &[DeltaField]) -> bool {
+    *to = *from;
+    to.number = number;
+    let remove_type = msg.read_bits(2);
+    if remove_type != 0 {
+        *to = EntityState::default();
+        if remove_type & 1 != 0 { return false; }
+        if remove_type & 2 != 0 { to.number = -1; return false; }
+        return false;
+    }
+    if msg.read_one_bit() {
+        to.entityType = msg.read_bits(2) as i32;
+    }
+    if to.entityType != ENTITY_NORMAL && to.entityType != ENTITY_BEAM {
+        // C logs "broken delta" and returns true without reading fields.
+        return true;
+    }
+    let fb = entity_state_to_bytes(from);
+    let mut out = entity_state_to_bytes(to);
+    for f in fields {
+        delta_read_field(msg, f, &fb, &mut out, timebase);
+    }
+    *to = entity_state_from_bytes(&out);
+    true
+}
+
+/// `Delta_ParseTableField` read-side twin (net_encode.c:508): returns
+/// (table_index, field) with name/flags/bits/multipliers resolved. The
+/// leading `svc_deltatable` byte is consumed by the caller (as in C).
+/// `Err` mirrors C `Host_Error` (bad table / bad nameIndex).
+pub fn delta_parse_table_field(msg: &mut BitReader) -> Result<(i32, DeltaField), String> {
+    let table_index = msg.read_bits(4) as i32;
+    let table_name = match DELTA_TABLE_NAMES.get(table_index as usize) {
+        Some(n) => *n,
+        None => return Err("Delta_ParseTableField: not initialized".to_string()),
+    };
+    let name_index = msg.read_bits(8) as i32;
+    let max_fields = delta_max_fields(table_name);
+    if name_index < 0 || name_index >= max_fields {
+        return Err("Delta_ParseTableField: wrong nameIndex".to_string());
+    }
+    let name = match table_name {
+        "usercmd_t" => CMD_FIELD_NAMES[name_index as usize],
+        "movevars_t" => PM_FIELD_NAMES[name_index as usize],
+        "event_t" => EV_FIELD_NAMES[name_index as usize],
+        "weapon_data_t" => WD_FIELD_NAMES[name_index as usize],
+        "clientdata_t" => CD_FIELD_NAMES[name_index as usize],
+        _ => ENT_FIELD_NAMES[name_index as usize],
+    };
+    let flags = msg.read_bits(10) as i32;
+    let bits = msg.read_bits(5) as i32 + 1;
+    let mut mul = 1.0f32;
+    let mut post_mul = 1.0f32;
+    if msg.read_one_bit() { mul = msg.read_float(); }
+    if msg.read_one_bit() { post_mul = msg.read_float(); }
+    Ok((table_index, DeltaField { name, offset: 0, size: 0, flags, multiplier: mul,
+                                  post_multiplier: post_mul, bits, inactive: false }))
+}
+
+fn rd_u8(b: &[u8], off: i32) -> u8 { b.get(off as usize).copied().unwrap_or(0) }
+fn rd_i8(b: &[u8], off: i32) -> i8 { rd_u8(b, off) as i8 }
+fn rd_u16(b: &[u8], off: i32) -> u16 {
+    let o = off as usize;
+    u16::from_le_bytes([rd_u8(b, (o) as i32), rd_u8(b, (o + 1) as i32)])
+}
+fn rd_i16(b: &[u8], off: i32) -> i16 { rd_u16(b, off) as i16 }
+fn rd_u32(b: &[u8], off: i32) -> u32 {
+    let o = off as usize;
+    u32::from_le_bytes([rd_u8(b, o as i32), rd_u8(b, (o + 1) as i32), rd_u8(b, (o + 2) as i32), rd_u8(b, (o + 3) as i32)])
+}
+fn rd_i32(b: &[u8], off: i32) -> i32 { rd_u32(b, off) as i32 }
+fn rd_f32(b: &[u8], off: i32) -> f32 { f32::from_bits(rd_u32(b, off)) }
+fn wr_u8(b: &mut [u8], off: i32, v: u8) { if let Some(p) = b.get_mut(off as usize) { *p = v; } }
+fn wr_u16(b: &mut [u8], off: i32, v: u16) {
+    wr_u8(b, off, (v & 0xFF) as u8); wr_u8(b, off + 1, (v >> 8) as u8);
+}
+fn wr_u32(b: &mut [u8], off: i32, v: u32) {
+    for i in 0..4 { wr_u8(b, off + i as i32, (v >> (8 * i)) as u8); }
+}
+fn wr_f32(b: &mut [u8], off: i32, v: f32) { wr_u32(b, off, v.to_bits()); }
+fn cstr_bytes(b: &[u8], off: i32) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut o = off as usize;
+    while o < b.len() && b[o] != 0 { v.push(b[o]); o += 1; }
+    v
+}
+
+/// `Delta_CompareField`: true == equal (unchanged). FLOAT/ANGLE compare raw
+/// float bits; TIMEWINDOW_* compare the bit pattern of the rounded float
+/// difference; inactive fields always compare equal (C behaviour).
+pub fn delta_compare_field(p: &DeltaField, from: &[u8], to: &[u8], timebase: f32) -> bool {
+    if p.inactive { return true; }
+    let signed = p.flags & DT_SIGNED != 0;
+    let off = p.offset;
+    let (mut from_f, mut to_f): (i32, i32) = (0, 0);
+    if p.flags & DT_BYTE != 0 {
+        if signed { from_f = rd_i8(from, off) as i32; to_f = rd_i8(to, off) as i32; }
+        else { from_f = rd_u8(from, off) as i32; to_f = rd_u8(to, off) as i32; }
+        from_f = delta_clamp_integer_field(from_f, signed, p.bits);
+        to_f = delta_clamp_integer_field(to_f, signed, p.bits);
+        if p.multiplier != 1.0 { from_f = (from_f as f32 * p.multiplier) as i32; to_f = (to_f as f32 * p.multiplier) as i32; }
+    } else if p.flags & DT_SHORT != 0 {
+        if signed { from_f = rd_i16(from, off) as i32; to_f = rd_i16(to, off) as i32; }
+        else { from_f = rd_u16(from, off) as i32; to_f = rd_u16(to, off) as i32; }
+        from_f = delta_clamp_integer_field(from_f, signed, p.bits);
+        to_f = delta_clamp_integer_field(to_f, signed, p.bits);
+        if p.multiplier != 1.0 { from_f = (from_f as f32 * p.multiplier) as i32; to_f = (to_f as f32 * p.multiplier) as i32; }
+    } else if p.flags & DT_INTEGER != 0 {
+        if signed { from_f = rd_i32(from, off); to_f = rd_i32(to, off); }
+        else { from_f = rd_u32(from, off) as i32; to_f = rd_u32(to, off) as i32; }
+        from_f = delta_clamp_integer_field(from_f, signed, p.bits);
+        to_f = delta_clamp_integer_field(to_f, signed, p.bits);
+        if p.multiplier != 1.0 { from_f = (from_f as f32 * p.multiplier) as i32; to_f = (to_f as f32 * p.multiplier) as i32; }
+    } else if p.flags & (DT_FLOAT | DT_ANGLE) != 0 {
+        from_f = rd_i32(from, off);
+        to_f = rd_i32(to, off);
+    } else if p.flags & DT_TIMEWINDOW_8 != 0 {
+        let mut val_a = q_rint(rd_f32(from, off) * 100.0) as f32;
+        let mut val_b = q_rint(rd_f32(to, off) * 100.0) as f32;
+        val_a -= q_rint(timebase * 100.0) as f32;
+        val_b -= q_rint(timebase * 100.0) as f32;
+        from_f = val_a.to_bits() as i32;
+        to_f = val_b.to_bits() as i32;
+    } else if p.flags & DT_TIMEWINDOW_BIG != 0 {
+        let mut val_a = rd_f32(from, off);
+        let mut val_b = rd_f32(to, off);
+        if p.multiplier != 1.0 {
+            val_a *= p.multiplier; val_b *= p.multiplier;
+            val_a = timebase * p.multiplier - val_a;
+            val_b = timebase * p.multiplier - val_b;
+        } else {
+            val_a = timebase - val_a;
+            val_b = timebase - val_b;
+        }
+        from_f = val_a.to_bits() as i32;
+        to_f = val_b.to_bits() as i32;
+    } else if p.flags & DT_STRING != 0 {
+        to_f = if cstr_bytes(from, off) == cstr_bytes(to, off) { 0 } else { 1 };
+    }
+    from_f == to_f
+}
+
+/// `Delta_WriteField`: changed-bit + value if changed. Returns changed.
+pub fn delta_write_field(msg: &mut BitBuf, p: &DeltaField, from: &[u8], to: &[u8], timebase: f32) -> bool {
+    if delta_compare_field(p, from, to, timebase) {
+        msg.write_one_bit(false);
+        return false;
+    }
+    msg.write_one_bit(true);
+    let signed = p.flags & DT_SIGNED != 0;
+    let off = p.offset;
+    if p.flags & DT_BYTE != 0 {
+        let mut i_value = rd_u8(to, off) as u32;
+        i_value = delta_clamp_integer_field(i_value as i32, signed, p.bits) as u32;
+        if p.multiplier != 1.0 { i_value = (i_value as f32 * p.multiplier) as u32; }
+        msg.write_bit_long(i_value, p.bits as u32, signed);
+    } else if p.flags & DT_SHORT != 0 {
+        let mut i_value = rd_u16(to, off) as u32;
+        i_value = delta_clamp_integer_field(i_value as i32, signed, p.bits) as u32;
+        if p.multiplier != 1.0 { i_value = (i_value as f32 * p.multiplier) as u32; }
+        msg.write_bit_long(i_value, p.bits as u32, signed);
+    } else if p.flags & DT_INTEGER != 0 {
+        let mut i_value = rd_u32(to, off);
+        i_value = delta_clamp_integer_field(i_value as i32, signed, p.bits) as u32;
+        if p.multiplier != 1.0 { i_value = (i_value as f32 * p.multiplier) as u32; }
+        msg.write_bit_long(i_value, p.bits as u32, signed);
+    } else if p.flags & DT_FLOAT != 0 {
+        let i_value = (rd_f32(to, off) * p.multiplier) as i32;
+        msg.write_bit_long(i_value as u32, p.bits as u32, signed);
+    } else if p.flags & DT_ANGLE != 0 {
+        // C note: multipliers are never applied to angles.
+        msg.write_bit_angle(rd_f32(to, off), p.bits as u32);
+    } else if p.flags & DT_TIMEWINDOW_8 != 0 {
+        let fl_time = (q_rint(timebase * 100.0) - q_rint(rd_f32(to, off) * 100.0)) as f32;
+        msg.write_bit_long(fl_time.abs() as u32, p.bits as u32, signed);
+    } else if p.flags & DT_TIMEWINDOW_BIG != 0 {
+        let fl_time = timebase * p.multiplier - rd_f32(to, off) * p.multiplier;
+        msg.write_bit_long(fl_time.abs() as u32, p.bits as u32, signed);
+    } else if p.flags & DT_STRING != 0 {
+        for b in cstr_bytes(to, off) { msg.write_byte(b); }
+        msg.write_byte(0);
+    }
+    true
+}
+
+/// `Delta_ReadField`: reads changed-bit + value, reconstructs into `to`
+/// (`*to = *from` first, as in C callers). Returns the changed flag.
+pub fn delta_read_field(msg: &mut BitReader, p: &DeltaField, from: &[u8], to: &mut [u8], timebase: f32) -> bool {
+    let b_changed = msg.read_one_bit();
+    let signed = p.flags & DT_SIGNED != 0;
+    let off = p.offset;
+    if p.flags & DT_BYTE != 0 {
+        let i_value = if b_changed {
+            let mut v = msg.read_bit_long(p.bits as u32, signed);
+            if p.multiplier != 1.0 { v = (v as f32 / p.multiplier) as u32; }
+            v
+        } else { rd_u8(from, off) as u32 };
+        wr_u8(to, off, i_value as u8);
+    } else if p.flags & DT_SHORT != 0 {
+        let i_value = if b_changed {
+            let mut v = msg.read_bit_long(p.bits as u32, signed);
+            if p.multiplier != 1.0 { v = (v as f32 / p.multiplier) as u32; }
+            v
+        } else { rd_u16(from, off) as u32 };
+        wr_u16(to, off, i_value as u16);
+    } else if p.flags & DT_INTEGER != 0 {
+        let i_value = if b_changed {
+            let mut v = msg.read_bit_long(p.bits as u32, signed);
+            if p.multiplier != 1.0 { v = (v as f32 / p.multiplier) as u32; }
+            v
+        } else { rd_u32(from, off) };
+        wr_u32(to, off, i_value);
+    } else if p.flags & DT_FLOAT != 0 {
+        let fl_value = if b_changed {
+            let i_value = msg.read_bit_long(p.bits as u32, signed) as i32;
+            i_value as f32 * (1.0 / p.multiplier) * p.post_multiplier
+        } else { rd_f32(from, off) };
+        wr_f32(to, off, fl_value);
+    } else if p.flags & DT_ANGLE != 0 {
+        let fl_angle = if b_changed { msg.read_bit_angle(p.bits as u32) } else { rd_f32(from, off) };
+        wr_f32(to, off, fl_angle);
+    } else if p.flags & DT_TIMEWINDOW_8 != 0 {
+        let fl_time = if b_changed {
+            let i_value = msg.read_bit_long(p.bits as u32, signed);
+            timebase + ((i_value as f32 * 0.01) as i32) as f32
+        } else { rd_f32(from, off) };
+        wr_f32(to, off, fl_time);
+    } else if p.flags & DT_TIMEWINDOW_BIG != 0 {
+        let fl_time = if b_changed {
+            let i_value = msg.read_bit_long(p.bits as u32, signed) as i32;
+            timebase + i_value as f32 * (1.0 / p.multiplier)
+        } else { rd_f32(from, off) };
+        wr_f32(to, off, fl_time);
+    } else if p.flags & DT_STRING != 0 {
+        let bytes = if b_changed { msg.read_string_bytes() } else { cstr_bytes(from, off) };
+        // Q_strncpy(pOut, pStr, size): zero-pad to `size`, truncate, NUL-terminate.
+        let size = if p.size > 0 { p.size as usize } else { bytes.len() + 1 };
+        for i in 0..size {
+            let v = if i < bytes.len() { bytes[i] } else { 0 };
+            wr_u8(to, off + i as i32, v);
+        }
+    }
+    b_changed
+}
+
 // dedup: svgame.dllFuncs / physFuncs + FS/Mod/SV_* world surface used here.
 pub trait EngineHooks {
     // game DLL callbacks -------------------------------------------------
@@ -767,26 +1846,167 @@ pub trait EngineHooks {
         let (p, y) = (deg2rad(angles[0]), deg2rad(angles[1]));
         [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]
     }
-    // engine-bound wire formats: integrator MUST override (see SUMMARY NEEDS)
-    fn trace_move(&mut self, _from: Vec3, _to: Vec3, _ignore: usize) -> TraceRes {
-        todo!("SV_Move trace (world BSP) — integrator wires engine trace")
+    // engine-bound world trace: `SV_Move(start, mins, maxs, end, type, ent)`
+    // (sv_world.c). This batch only needs point traces (mins=maxs=0, the
+    // SV_GetCrossEnt form) — the integrator overrides with the real BSP
+    // trace. Neutral default: unimpeded straight line (`endpos == to`, no
+    // hit), i.e. C with an empty world; never panics.
+    fn trace_move(&mut self, _from: Vec3, to: Vec3, _ignore: usize) -> TraceRes {
+        TraceRes { ent: None, endpos: to }
     }
-    fn read_delta_usercmd(&mut self, _reader: &mut BitReader, from: &UserCmd, _to: &mut UserCmd) {
-        let _ = from;
-        todo!("MSG_ReadDeltaUsercmd (net_encode) — integrator wires delta decode")
+    /// Active delta fields for `table` (`"usercmd_t"`, `"movevars_t"`,
+    /// `"entity_state_t"`, `"entity_state_player_t"`, `"custom_entity_state_t"`,
+    /// `"event_t"`, `"clientdata_t"`, `"weapon_data_t"`).
+    ///
+    /// C builds these from the game `delta.lst` (`Delta_InitFields`); with no
+    /// supplied table the engine hard-codes only `movevars_t`
+    /// (`Delta_Init`, net_encode.c:789-831). Default here: the hard-coded C
+    /// movevars table for `"movevars_t"` and, for the other hard-coded
+    /// structs, the HLSDK `delta.lst` descriptors in `builtin_*_fields()`.
+    /// The integrator MUST override the tables its game `delta.lst` defines
+    /// (exact field set/flags/bits/multipliers differ per game) — see
+    /// SUMMARY "DELTA NETCODE". Empty vec = "not initialized" (C `Host_Error`
+    /// analogue: treated as no fields, never a panic).
+    fn delta_fields(&mut self, table: &str) -> Vec<DeltaField> { builtin_delta_fields(table, false) }
+    /// `MSG_ReadDeltaUsercmd` (net_encode.c): `*to = *from`, then per-field
+    /// `Delta_ReadField`. Default uses `delta_fields("usercmd_t")`.
+    fn read_delta_usercmd(&mut self, reader: &mut BitReader, from: &UserCmd, to: &mut UserCmd) {
+        let mut fields = self.delta_fields("usercmd_t");
+        for f in fields.iter_mut() { f.inactive = false; }
+        let from_bytes = usercmd_to_bytes(from);
+        let mut out_bytes = from_bytes.clone();
+        for f in fields.iter() { delta_read_field(reader, f, &from_bytes, &mut out_bytes, 0.0); }
+        *to = usercmd_from_bytes(&out_bytes);
+        let _ = &mut fields;
+    }
+    /// `MSG_WriteDeltaUsercmd` — write-side twin (needed for round-trips and
+    /// by integrators that resend client cmds). Default as above.
+    fn write_delta_usercmd(&mut self, buf: &mut BitBuf, from: &UserCmd, to: &UserCmd) {
+        let mut fields = self.delta_fields("usercmd_t");
+        for f in fields.iter_mut() { f.inactive = false; }
+        let fb = usercmd_to_bytes(from);
+        let tb = usercmd_to_bytes(to);
+        for f in fields.iter() { delta_write_field(buf, f, &fb, &tb, 0.0); }
     }
     fn run_cmd(&mut self, _slot: usize, _cmd: &UserCmd, _seq: i32) {}
-    fn write_delta_movevars(&mut self, _buf: &mut BitBuf) {
-        todo!("MSG_WriteDeltaMovevars (net_encode) — integrator wires delta encode")
+    /// `MSG_WriteDeltaMovevars` (net_encode.c): `svc_deltamovevars` byte +
+    /// per-field delta from `from` (nullmovevars for the full update) to `to`;
+    /// rewound to the start bit and `false` when nothing changed.
+    /// Legacy signature without explicit states reads the server's states
+    /// through `delta_movevars_from`/`delta_movevars_to`.
+    fn write_delta_movevars(&mut self, buf: &mut BitBuf) {
+        let (from, to) = (self.delta_movevars_from(), self.delta_movevars_to());
+        self.write_delta_movevars_states(buf, &from, &to);
     }
+    fn write_delta_movevars_states(&mut self, buf: &mut BitBuf, from: &Movevars, to: &Movevars) -> bool {
+        let mut fields = self.delta_fields("movevars_t");
+        for f in fields.iter_mut() { f.inactive = false; }
+        let start_bit = buf.num_bits_written();
+        buf.write_byte(SVC_DELTAMOVEARS);
+        let fb = movevars_to_bytes(from);
+        let tb = movevars_to_bytes(to);
+        let mut num_changes = 0i32;
+        for f in fields.iter() {
+            if delta_write_field(buf, f, &fb, &tb, 0.0) { num_changes += 1; }
+        }
+        if num_changes == 0 {
+            buf.seek_to_bit(start_bit);
+            return false;
+        }
+        true
+    }
+    /// `MSG_ReadDeltaMovevars` twin (the `svc_deltamovevars` byte is consumed
+    /// by the caller, as in C `cl_parse`).
+    fn read_delta_movevars(&mut self, reader: &mut BitReader, from: &Movevars, to: &mut Movevars) {
+        let mut fields = self.delta_fields("movevars_t");
+        for f in fields.iter_mut() { f.inactive = false; }
+        let fb = movevars_to_bytes(from);
+        let mut out = fb.clone();
+        for f in fields.iter() { delta_read_field(reader, f, &fb, &mut out, 0.0); }
+        *to = movevars_from_bytes(&out);
+    }
+    fn delta_movevars_from(&mut self) -> Movevars { Movevars::default() }
+    fn delta_movevars_to(&mut self) -> Movevars { Movevars::default() }
+    /// `Delta_WriteTableField` (net_encode.c:470): `svc_deltatable` byte +
+    /// tableIndex(4) + nameIndex(8) + flags(10) + bits-1(5) + multiplier
+    /// presence-bit/float + post_multiplier presence-bit/float. `nameIndex`
+    /// is the field's index in its struct's static `*_fields[]` list
+    /// (`Delta_IndexForFieldInfo`: usercmd fields are the 16 `cmd_fields`,
+    /// movevars the 31 `pm_fields`, entity the 91 `ent_fields`).
+    /// Legacy signature (table, field index into the active list) resolves
+    /// the field via `delta_fields` + `delta_name_index`; an out-of-range
+    /// table/field (C `ASSERT`) writes nothing instead of panicking.
+    fn write_table_field(&mut self, buf: &mut BitBuf, table: i32, field: i32) {
+        let table_name = match table {
+            0 => "event_t",
+            1 => "movevars_t",
+            2 => "usercmd_t",
+            3 => "clientdata_t",
+            4 => "weapon_data_t",
+            5 => "entity_state_t",
+            6 => "entity_state_player_t",
+            7 => "custom_entity_state_t",
+            _ => return,
+        };
+        let fields = self.delta_fields_for_write_table(table_name);
+        let f = match fields.get(field as usize) { Some(f) => *f, None => return };
+        self.write_table_field_desc(buf, table, table_name, &f);
+    }
+    fn delta_fields_for_write_table(&mut self, table: &str) -> Vec<DeltaField> { self.delta_fields(table) }
+    fn write_table_field_desc(&mut self, buf: &mut BitBuf, table: i32, _table_name: &str, f: &DeltaField) {
+        if f.name.is_empty() { return; }
+        let name_index = delta_name_index(_table_name, f.name);
+        buf.write_byte(SVC_DELTATABLE);
+        buf.write_ubits(table as u32, 4);
+        buf.write_ubits(name_index as u32, 8);
+        buf.write_ubits(f.flags as u32, 10);
+        buf.write_ubits((f.bits - 1) as u32, 5);
+        if f.multiplier != 1.0 { buf.write_one_bit(true); buf.write_float(f.multiplier); }
+        else { buf.write_one_bit(false); }
+        if f.post_multiplier != 1.0 { buf.write_one_bit(true); buf.write_float(f.post_multiplier); }
+        else { buf.write_one_bit(false); }
+    }
+    /// `MSG_WriteDeltaEntity` (net_encode.c). Legacy signature takes
+    /// (base number, is_player, time) and resolves states via the hooks
+    /// below; the explicit-state form is the C-faithful one.
     fn write_delta_entity(&mut self, _buf: &mut BitBuf, _base: i32, _is_player: bool, _time: f64) {
-        todo!("MSG_WriteDeltaEntity (net_encode) — integrator wires delta encode")
+        let from = self.delta_entity_from(_base);
+        let to = self.delta_entity_to(_base);
+        let max_e = self.delta_max_entities();
+        let table = if _is_player { "entity_state_player_t" } else { "entity_state_t" };
+        let mut fields = self.delta_fields(table);
+        for f in fields.iter_mut() { f.inactive = false; }
+        // SV_Baselines_f always forces (C: MSG_WriteDeltaEntity(..., true, ...)).
+        let _ = write_msg_delta_entity(&mut fields, _buf, &from, to.as_ref(), true, _is_player, _time as f32, max_e);
     }
-    fn write_table_field(&mut self, _buf: &mut BitBuf, _table: i32, _field: i32) {
-        todo!("Delta_WriteTableField (delta) — integrator wires delta tables")
+    fn write_delta_entity_states(&mut self, buf: &mut BitBuf, from: &EntityState,
+                                 to: Option<&EntityState>, force: bool, player: bool, time: f64,
+                                 max_entities: i32) -> bool {
+        let table = match to {
+            Some(t) if t.entityType == ENTITY_BEAM => "custom_entity_state_t",
+            _ if player => "entity_state_player_t",
+            _ => "entity_state_t",
+        };
+        let mut fields = self.delta_fields(table);
+        for f in fields.iter_mut() { f.inactive = false; }
+        write_msg_delta_entity(&mut fields, buf, from, to, force, player, time as f32, max_entities)
     }
-    fn delta_num_tables(&mut self) -> i32 { 0 }
-    fn delta_table_num_fields(&mut self, _table: i32) -> i32 { 0 }
+    fn delta_entity_from(&mut self, _base_number: i32) -> EntityState { EntityState::default() }
+    fn delta_entity_to(&mut self, base_number: i32) -> Option<EntityState> {
+        let mut e = EntityState::default();
+        e.number = base_number;
+        Some(e)
+    }
+    fn delta_max_entities(&mut self) -> i32 { 4096 }
+    fn delta_num_tables(&mut self) -> i32 { 8 }
+    fn delta_table_num_fields(&mut self, table: i32) -> i32 {
+        let name = match table {
+            0 => "event_t", 1 => "movevars_t", 2 => "usercmd_t", 3 => "clientdata_t",
+            4 => "weapon_data_t", 5 => "entity_state_t", 6 => "entity_state_player_t",
+            7 => "custom_entity_state_t", _ => return 0,
+        };
+        self.delta_fields(name).len() as i32
+    }
     fn send_resources(&mut self, _msg: &mut BitBuf) {}
     fn create_fragments(&mut self, _slot: usize, _msg: &BitBuf) {}
     fn frag_send(&mut self, _slot: usize) {}
@@ -892,6 +2112,13 @@ pub struct Server {
     pub ents: Vec<EntView>,
     pub num_entities: i32,
     pub baselines: Vec<i32>,
+    /// Parallel `entity_state_t` baselines (`svs.baselines[]`): the old
+    /// `baselines: Vec<i32>` only carried the number; delta encode needs the
+    /// full state. `None` slot = no baseline created (C: `base->number == 0`
+    /// for non-world slots, skipped by `SV_Baselines_f`).
+    pub baseline_states: Vec<Option<EntityState>>,
+    /// `svgame.movevars` (sv_main.c `SV_FullUpdateMovevars` source state).
+    pub movevars: Movevars,
     pub current_player: Option<usize>,
     pub current_player_num: i32,
     pub next_userid: i32, // g_userid, starts at 1
@@ -933,10 +2160,12 @@ impl Server {
         for e in ents.iter_mut().skip(1) { e.valid = true; }
         let mut baselines = vec![0i32; n + 1];
         if !baselines.is_empty() { baselines[0] = 0; }
+        let baseline_states: Vec<Option<EntityState>> = vec![None; n + 1];
         Server {
             cfg, clients: vec![SvClient::default(); n],
             challenges: vec![Challenge::default(); MAX_CHALLENGES],
-            num_entities: (n + 1) as i32, baselines, ents,
+            num_entities: (n + 1) as i32, baselines, baseline_states,
+            movevars: Movevars::default(), ents,
             current_player: None, current_player_num: 0, next_userid: 1,
             initialized: false, spawncount: 0, last_heartbeat: 0.0, state_active: false,
             paused: false, background: false, loadgame: false, changelevel: false,
@@ -962,6 +2191,7 @@ impl Server {
     fn ensure_ent(&mut self, idx: usize) {
         if idx >= self.ents.len() { self.ents.resize(idx + 1, EntView::default()); }
         if idx >= self.baselines.len() { self.baselines.resize(idx + 1, 0); }
+        if idx >= self.baseline_states.len() { self.baseline_states.resize(idx + 1, None); }
         if idx + 1 > self.num_entities as usize { self.num_entities = (idx + 1) as i32; }
     }
     pub fn ent_valid(&self, idx: usize) -> bool {
@@ -1582,9 +2812,12 @@ impl Server {
             if cl.state >= ClientState::Connected { cl.sendinfo = true; }
         }
     }
-    /// `SV_FullUpdateMovevars` (null → current movevars via hook).
+    /// `SV_FullUpdateMovevars`: `MSG_WriteDeltaMovevars(msg, &nullmovevars,
+    /// &svgame.movevars)` (sv_client.c) — from = all-zero, to = server state.
     pub fn sv_full_update_movevars(&mut self, msg: &mut BitBuf, hooks: &mut dyn EngineHooks) {
-        hooks.write_delta_movevars(msg);
+        let to = self.movevars;
+        let from = Movevars::default();
+        hooks.write_delta_movevars_states(msg, &from, &to);
     }
     /// `SV_ShouldUpdatePing`.
     pub fn sv_should_update_ping(&mut self, slot: usize) -> bool {
@@ -2062,7 +3295,11 @@ impl Server {
         // Extension point (C: dt->numFields). Default 0 = empty tables.
         hooks.delta_table_num_fields(_table)
     }
-    /// `SV_Baselines_f` (entity bytes via `write_delta_entity` hook).
+    /// `SV_Baselines_f`: per baseline `svc_spawnbaseline` +
+    /// `MSG_WriteDeltaEntity(&nullstate, base, ..., true, player, sv.time)`
+    /// (sv_client.c). `baseline_states[start]` is the `entity_state_t`
+    /// baseline; `None` falls back to a synthesized state from `ents[start]`
+    /// (the old `baselines: Vec<i32>` path only carried the number).
     pub fn sv_baselines_f(&mut self, slot: usize, args: &[String], transport: &mut dyn Transport,
                           hooks: &mut dyn EngineHooks) {
         let mut start = match self.signon_spawn_check(slot, args, "baselines", transport, hooks) {
@@ -2071,14 +3308,39 @@ impl Server {
         let maxpayload = self.clients[slot].maxpayload;
         let num_entities = self.num_entities;
         let sv_time = self.time;
+        let max_entities = self.cfg.max_entities;
         while (self.clients[slot].outgoing.num_bytes_written() as i32) < maxpayload
             && start >= 0 && start < num_entities {
-            let base = self.baselines.get(start as usize).copied().unwrap_or(0);
-            if base != 0 || start == 0 {
-                let is_player = sv_is_player_index(base, self.cfg.maxclients);
+            let base_num = self.baselines.get(start as usize).copied().unwrap_or(0);
+            let base_state = self.baseline_states.get(start as usize).copied().flatten();
+            if base_num != 0 || start == 0 {
+                // C: base = &svs.baselines[start]; guard `base->number || !start`.
+                let to_state = match base_state {
+                    Some(s) => s,
+                    None => {
+                        let mut s = EntityState::default();
+                        s.number = if start == 0 { 0 } else { base_num };
+                        s.entityType = ENTITY_NORMAL;
+                        if (start as usize) < self.ents.len() {
+                            let e = &self.ents[start as usize];
+                            s.origin = e.origin;
+                            s.angles = e.angles;
+                            s.modelindex = e.modelindex;
+                            s.colormap = e.colormap;
+                            s.mins = e.mins;
+                            s.maxs = e.maxs;
+                            s.health = e.health as i32;
+                            s.movetype = e.movetype;
+                        }
+                        s
+                    }
+                };
+                let is_player = sv_is_player_index(to_state.number, self.cfg.maxclients);
+                let null_state = EntityState::default();
                 let out = &mut self.clients[slot].outgoing;
                 out.write_byte(SVC_SPAWNBASELINE);
-                hooks.write_delta_entity(out, base, is_player, sv_time);
+                hooks.write_delta_entity_states(out, &null_state, Some(&to_state), true,
+                                                is_player, sv_time, max_entities);
             }
             start += 1;
         }
@@ -3211,7 +4473,8 @@ mod tests {
         fn client_command(&mut self, _ent: usize, args: &[String]) { self.client_commands.push(args.to_vec()); }
         fn execute_string(&mut self, cmd: &str) { self.executed.push(cmd.to_string()); }
         fn run_cmd(&mut self, _slot: usize, _cmd: &UserCmd, seq: i32) { self.run_cmds.push(seq); }
-        fn read_delta_usercmd(&mut self, _r: &mut BitReader, from: &UserCmd, to: &mut UserCmd) { *to = *from; }
+        // read_delta_usercmd / delta_table_num_fields intentionally NOT
+        // overridden: tests exercise the real default delta codec.
         fn cvar_value2(&mut self, _e: usize, id: i32, n: &str, v: &str) {
             self.cvar2.push((id, n.into(), v.into()));
         }
@@ -3221,7 +4484,7 @@ mod tests {
             if name == "reslist.txt" { Some("sound/a.wav missing.mdl sound/b.wav\n".into()) } else { None }
         }
         fn model_index(&mut self, _p: &str) -> i32 { 7 }
-        fn delta_table_num_fields(&mut self, _t: i32) -> i32 { 0 }
+
     }
 
     fn server(maxclients: i32) -> Server {
@@ -3422,16 +4685,24 @@ mod tests {
         s.sv_direct_connect(&local, &connect_args(48, 1, 0, "\\name\\p", 0, ""), &mut t, &mut h);
         s.clients[0].state = ClientState::Spawned;
         s.clients[0].incoming_sequence = 42;
-        // build: clc_move, checksum, loss=0, numbackup=0, newcmds=1 (delta=default: no bits)
-        let block = [0u8, 0, 1];
-        let crc = crc32_block_sequence(&block, 42);
-        let mut buf = BitBuf::new();
-        buf.write_byte(CLC_MOVE);
-        buf.write_byte(crc);
-        buf.write_byte(0);
-        buf.write_byte(0);
-        buf.write_byte(1);
-        s.sv_execute_client_message(0, &buf.data.clone(), &mut t, &mut h);
+        // build: clc_move, checksum, loss=0, numbackup=0, newcmds=1, then one
+        // real delta-encoded usercmd (16 unchanged-fields bits = 2 bytes).
+        // Checksum covers the move block after the checksum byte — here the
+        // C-faithful block is [loss, numbackup, newcmds, delta bits...] with
+        // NO padding byte: crc32_block_sequence is computed over exactly the
+        // bytes the reader hands to sv_parse_client_move (reader.data[key+1..]).
+        let mut block = BitBuf::new();
+        block.write_byte(0); // packet_loss
+        block.write_byte(0); // numbackup
+        block.write_byte(1); // newcmds
+        for _ in 0..16 { block.write_one_bit(false); } // unchanged usercmd delta
+        let raw = block.data.clone();
+        let crc = crc32_block_sequence(&raw, 42);
+        let mut packet = BitBuf::new();
+        packet.write_byte(CLC_MOVE);
+        packet.write_byte(crc);
+        packet.data.extend_from_slice(&raw);
+        s.sv_execute_client_message(0, &packet.data.clone(), &mut t, &mut h);
         assert_eq!(h.run_cmds, vec![42]);
         assert_eq!(s.clients[0].state, ClientState::Spawned);
         // wrong checksum -> ignored, no run
@@ -3440,6 +4711,7 @@ mod tests {
         bad.write_byte(CLC_MOVE);
         bad.write_byte(crc ^ 0xFF);
         bad.write_byte(0); bad.write_byte(0); bad.write_byte(1);
+        for _ in 0..16 { bad.write_one_bit(false); }
         s.sv_execute_client_message(0, &bad.data.clone(), &mut t, &mut h);
         assert!(h.run_cmds.is_empty());
     }
@@ -3598,5 +4870,222 @@ mod tests {
         assert_eq!(info_value_for_key(&info, "_hidden"), "");
         assert_eq!(q_atoi("  -12x"), -12);
         assert_eq!(q_atoi("abc"), 0);
+    }
+
+    // ---- DELTA NETCODE round-trips (net_encode.c) ----
+
+    #[test]
+    fn delta_usercmd_roundtrip() {
+        let mut h = RecHooks::default();
+        let from = UserCmd {
+            lerp_msec: 10, msec: 10, viewangles: [0.0, 90.0, 0.0],
+            forwardmove: 0.0, sidemove: 0.0, upmove: 0.0,
+            lightlevel: 180, buttons: 0, impulse: 0, weaponselect: 0,
+            impact_index: -1, impact_position: [0.0; 3],
+        };
+        let to = UserCmd {
+            lerp_msec: 42, msec: 20, viewangles: [10.0, 90.0, -5.0],
+            forwardmove: 1.5, sidemove: -2.25, upmove: 0.0,
+            lightlevel: 200, buttons: 1 | (1 << 9), impulse: 117, weaponselect: 3,
+            impact_index: 7, impact_position: [1.0, 2.0, 3.0],
+        };
+        let mut buf = BitBuf::new();
+        h.write_delta_usercmd(&mut buf, &from, &to);
+        assert!(buf.num_bits_written() > 16);
+        let mut r = BitReader::new(buf.data.clone());
+        let mut out = UserCmd::default();
+        h.read_delta_usercmd(&mut r, &from, &mut out);
+        assert_eq!(out.lerp_msec, 42);
+        assert_eq!(out.msec, 20);
+        // ANGLE 16-bit quantization: 10 deg -> 1820/65536*360 = 9.997..., -5 -> -5.0001...
+        assert!((out.viewangles[0] - 10.0).abs() < 0.01, "{}", out.viewangles[0]);
+        assert!((out.viewangles[1] - 90.0).abs() < 0.01, "{}", out.viewangles[1]);
+        assert!((out.viewangles[2] + 5.0).abs() < 0.01, "{}", out.viewangles[2]);
+        // DT_FLOAT|DT_SIGNED 16 bits, multiplier 8.0: exact on multiples of 1/8
+        assert_eq!(out.forwardmove, 1.5);
+        assert_eq!(out.sidemove, -2.25);
+        assert_eq!(out.upmove, 0.0);
+        assert_eq!(out.lightlevel, 200);
+        assert_eq!(out.buttons, 1 | (1 << 9));
+        assert_eq!(out.impulse, 117);
+        assert_eq!(out.weaponselect, 3);
+        // impact_index DT_INTEGER|DT_SIGNED 16: -1 -> 7 round-trips
+        assert_eq!(out.impact_index, 7);
+        assert_eq!(out.impact_position, [1.0, 2.0, 3.0]);
+        // unchanged from -> from (all zero changed-bits, 16 bits exactly)
+        let mut buf2 = BitBuf::new();
+        h.write_delta_usercmd(&mut buf2, &from, &from);
+        assert_eq!(buf2.num_bits_written(), 16);
+        let mut r2 = BitReader::new(buf2.data.clone());
+        let mut out2 = UserCmd { msec: 99, ..Default::default() };
+        h.read_delta_usercmd(&mut r2, &from, &mut out2);
+        assert_eq!(usercmd_to_bytes(&out2), usercmd_to_bytes(&from));
+    }
+
+    #[test]
+    fn delta_movevars_roundtrip_and_rewind() {
+        let mut h = RecHooks::default();
+        let from = Movevars::default();
+        let mut to = Movevars::default();
+        to.gravity = 800.0;
+        to.maxspeed = 270.0;
+        to.waveHeight = 0.5;
+        to.skyangle = 90.0;
+        to.footsteps = 1;
+        to.fog_settings = 0x1234_5678u32 as i32;
+        to.set_sky_name("desert");
+        let mut buf = BitBuf::new();
+        assert!(h.write_delta_movevars_states(&mut buf, &from, &to));
+        assert_eq!(buf.data[0], SVC_DELTAMOVEARS); // byte-aligned at start
+        let mut r = BitReader::new(buf.data.clone());
+        assert_eq!(r.read_byte(), SVC_DELTAMOVEARS); // dispatcher consumed it (C cl_parse)
+        let mut out = Movevars::default();
+        h.read_delta_movevars(&mut r, &from, &mut out);
+        assert_eq!(out.gravity, 800.0);
+        assert_eq!(out.maxspeed, 270.0);
+        // C quirk (net_encode.c:812): waveHeight multiplier 16 / post 8 ->
+        // 0.5 (8/16) reads back as 8 * (1/16) * 8 = 4.0
+        assert_eq!(out.waveHeight, 4.0);
+        assert!((out.skyangle - 90.0).abs() < 0.01, "{}", out.skyangle);
+        assert_eq!(out.footsteps, 1);
+        assert_eq!(out.fog_settings as u32, 0x1234_5678);
+        assert_eq!(out.sky_name(), "desert");
+        assert_eq!(out.stopspeed, 0.0);
+        // no changes -> rewound, returns false (C: BF_SeekToBit(startBit))
+        let mut buf2 = BitBuf::new();
+        buf2.write_byte(7); // sentinel prefix byte
+        let start = buf2.num_bits_written();
+        assert!(!h.write_delta_movevars_states(&mut buf2, &from, &from));
+        assert_eq!(buf2.num_bits_written(), start);
+    }
+
+    #[test]
+    fn delta_entity_roundtrip() {
+        let mut h = RecHooks::default();
+        let mut from = EntityState::default();
+        from.entityType = ENTITY_NORMAL;
+        from.number = 5;
+        from.origin = [0.0, 0.0, 0.0];
+        from.modelindex = 1;
+        let mut to = from;
+        to.origin = [100.0, -200.0, 64.0];
+        to.angles = [10.0, 90.0, 0.0];
+        to.modelindex = 42;
+        to.health = 75;
+        to.team = 2;
+        to.renderamt = 128;
+        let mut buf = BitBuf::new();
+        assert!(h.write_delta_entity_states(&mut buf, &from, Some(&to), true, false, 0.0, 4096));
+        let mut r = BitReader::new(buf.data.clone());
+        let number = r.read_word() as i32;
+        assert_eq!(number, 5);
+        let fields = h.delta_fields("entity_state_t");
+        let mut out = EntityState::default();
+        assert!(msg_read_delta_entity(&mut r, &from, &mut out, number, false, 0.0, &fields));
+        assert_eq!(out.number, 5);
+        assert_eq!(out.entityType, ENTITY_NORMAL);
+        assert_eq!(out.origin, [100.0, -200.0, 64.0]);
+        assert!((out.angles[0] - 10.0).abs() < 0.01, "{}", out.angles[0]);
+        assert!((out.angles[1] - 90.0).abs() < 0.01, "{}", out.angles[1]);
+        assert_eq!(out.modelindex, 42);
+        assert_eq!(out.health, 75);
+        assert_eq!(out.team, 2);
+        assert_eq!(out.renderamt, 128);
+        // unchanged + !force -> rewound, nothing left
+        let mut buf2 = BitBuf::new();
+        assert!(!h.write_delta_entity_states(&mut buf2, &from, Some(&from), false, false, 0.0, 4096));
+        assert_eq!(buf2.num_bits_written(), 0);
+        // remove message: word + 2-bit type 2 (force) / 1 (no force)
+        let mut buf3 = BitBuf::new();
+        assert!(h.write_delta_entity_states(&mut buf3, &from, None, true, false, 0.0, 4096));
+        let mut r3 = BitReader::new(buf3.data.clone());
+        assert_eq!(r3.read_word(), 5);
+        assert_eq!(r3.read_bits(2), 2);
+        // bad entity number -> nothing written
+        let mut bad = to;
+        bad.number = 4096;
+        let mut buf4 = BitBuf::new();
+        assert!(!h.write_delta_entity_states(&mut buf4, &from, Some(&bad), true, false, 0.0, 4096));
+        assert_eq!(buf4.num_bits_written(), 0);
+    }
+
+    #[test]
+    fn delta_table_field_roundtrip() {
+        let mut h = RecHooks::default();
+        // table 2 = usercmd_t, field 1 = msec (16-field cmd_fields list)
+        let mut buf = BitBuf::new();
+        h.write_table_field(&mut buf, 2, 1);
+        let mut r = BitReader::new(buf.data.clone());
+        assert_eq!(r.read_byte(), SVC_DELTATABLE);
+        let (table_index, f) = delta_parse_table_field(&mut r).expect("parse");
+        assert_eq!(table_index, 2);
+        assert_eq!(f.name, "msec");
+        assert_eq!(f.flags, DT_BYTE);
+        assert_eq!(f.bits, 8);
+        assert_eq!(f.multiplier, 1.0);
+        assert_eq!(f.post_multiplier, 1.0);
+        // out-of-range table/field -> nothing written (C ASSERT analogue)
+        let mut buf2 = BitBuf::new();
+        h.write_table_field(&mut buf2, 99, 1);
+        h.write_table_field(&mut buf2, 2, 99);
+        assert_eq!(buf2.num_bits_written(), 0);
+        // movevars table (1) field 14 = waveHeight keeps 16/8 multipliers
+        let mut buf3 = BitBuf::new();
+        h.write_table_field(&mut buf3, 1, 14);
+        let mut r3 = BitReader::new(buf3.data.clone());
+        assert_eq!(r3.read_byte(), SVC_DELTATABLE);
+        let (_, f3) = delta_parse_table_field(&mut r3).expect("parse mv");
+        assert_eq!(f3.name, "waveHeight");
+        assert_eq!(f3.multiplier, 16.0);
+        assert_eq!(f3.post_multiplier, 8.0);
+        assert!(matches!(f3.flags & DT_FLOAT, x if x != 0));
+    }
+
+    #[test]
+    fn delta_trace_and_signon_baselines() {
+        // trace_move neutral default: unimpeded to `to`, no hit, no panic
+        let mut h = RecHooks::default();
+        let tr = h.trace_move([0.0; 3], [100.0, 0.0, 0.0], 1);
+        assert_eq!(tr.endpos, [100.0, 0.0, 0.0]);
+        assert!(tr.ent.is_none());
+        // full signon deltainfo -> baselines path with real delta bytes
+        let mut s = server(2);
+        s.state_active = true;
+        s.spawncount = 3;
+        let mut t = RecTransport::default();
+        let local = NetAddr::new("127.0.0.1", 1);
+        s.sv_direct_connect(&local, &connect_args(48, 7, 0, "\\name\\hero", 0, ""), &mut t, &mut h);
+        s.movevars.gravity = 800.0;
+        s.ensure_ent(3);
+        let mut base = EntityState::default();
+        base.number = 3;
+        base.entityType = ENTITY_NORMAL;
+        base.origin = [10.0, 20.0, 30.0];
+        base.modelindex = 5;
+        s.ensure_ent(3);
+        s.baseline_states[3] = Some(base);
+        s.baselines[3] = 3;
+        // deltainfo from table 2 field 0 .. sweeps all 8 tables then chains
+        // into movevars + "cmd baselines" (no crash, real field bytes)
+        s.clients[0].maxpayload = 80000;
+        s.sv_delta_info_f(0, &vec!["deltainfo".into(), "3".into(), "2".into(), "0".into()], &mut t, &mut h);
+        assert!(s.clients[0].outgoing.num_bits_written() > 0);
+        assert!(s.clients[0].outgoing.data.contains(&SVC_DELTATABLE));
+        // baselines: svc_spawnbaseline + real entity delta for slot 3
+        s.clients[0].outgoing.clear();
+        s.sv_baselines_f(0, &vec!["baselines".into(), "3".into(), "0".into()], &mut t, &mut h);
+        assert!(s.clients[0].outgoing.data.contains(&SVC_SPAWNBASELINE));
+        // full read of one entity (start=3) round-trips:
+        s.clients[0].outgoing.clear();
+        s.sv_baselines_f(0, &vec!["baselines".into(), "3".into(), "3".into()], &mut t, &mut h);
+        let mut r2 = BitReader::new(s.clients[0].outgoing.data.clone());
+        assert_eq!(r2.read_byte(), SVC_SPAWNBASELINE);
+        assert_eq!(r2.read_word(), 3);
+        let mut h2 = RecHooks::default();
+        let fields = h2.delta_fields("entity_state_t");
+        let mut out = EntityState::default();
+        assert!(msg_read_delta_entity(&mut r2, &EntityState::default(), &mut out, 3, false, s.time as f32, &fields));
+        assert_eq!(out.origin, [10.0, 20.0, 30.0]);
+        assert_eq!(out.modelindex, 5);
     }
 }
