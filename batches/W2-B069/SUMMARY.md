@@ -423,3 +423,91 @@ VFS hit/miss/free, compare, гейт changelevel, журнал, счётчики
 реальный FS вместо `vfs_*`, физика MoveToOrigin.
 Проверка: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-b069rem3 cargo test` —
 **21 passed; 0 failed; 0 ignored** (+0 doc).
+
+## BSP TRACES
+
+Baseline (после стабилизации параллельного variadic-прохода, файл
+19:52:29 / 264650 байт): `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069bsp cargo test` —
+**GREEN, 23 passed / 0 failed** (+0 doc).
+
+Реализовано поверх того же hull, что и W2-B064 (public API W2-B074
+`BspHullWorld`/`PlayerHullWorld` + загрузчик W2-B054; W2-B074 не
+тронут; dep-на-w074/w054 выбран вместо копирования типов):
+
+- `SpawnState::bsp_hulls: Option<BspWorldHulls>` (`set_bsp_hulls`;
+  `None` = прежняя плоская нейтраль пустого мира — спавн-совместимость).
+  `BspWorldHulls::from_brush_model(&BrushModel)` (planes + hull0/hull1
+  clipnodes, firstclipnode = `submodels[0].headnode[k]`, hull1 clip_mins
+  перебит с B054-slota на GI [-16,-16,-36]).
+- API на SpawnState: `bsp_trace_line` (hull0-точка), `bsp_trace_hull`
+  (hull k), `bsp_trace_box` (mins/maxs), `bsp_point_contents`,
+  `bsp_trace_texture_name` (texinfo-имён нет → `""` честно) →
+  `BspTraceOut{fraction,endpos,plane_normal,plane_dist,allsolid,
+  startsolid,ent_index}`; без BSP — `flat()` (fraction=1).
+- Тела слотов по C-сигнатурам eiface.h:135-141 (хвост `TraceResult*`):
+  pfnTraceLine(31)/TraceHull(34)/TraceMonsterHull(33, бокс ent,
+  невалид→1)/TraceModel(35, world hull k)/TraceToss(32, SV_MoveToss-
+  шаги 0.05с с гравитацией, бокс ent)/TraceSphere(37, бокс ±r;
+  C-Host_Error)/TraceTexture(36, имя по endpos; нет данных → пустая
+  строка, стабильный адрес)/PointContents(45, hull0 contents).
+  Результат пишется И в globals (прежняя спека), И в `*ptr`
+  (64-bit layout TraceResult: pHit@48, iHitgroup@56, size 64 —
+  сверено с ctypes repr(C)).
+
+Тесты (+2 unit, +1 integration):
+- `bsp_trace_flat_floor_and_contents` — синтетический пол z=0:
+  трейс вниз fraction<1, endpos на полу, normal +z; вверх — 1.0;
+  startsolid внутри; contents −2/−1; текстура `""`.
+- `bsp_enginefuncs_trace_slots_write_result_and_globals` — слоты
+  31/34/45 через таблицу: TraceResult* (fraction/endpos/normal/pHit=
+  worldspawn) подтверждён.
+- `tests/bsp_traces.rs` (живой, skip без BSP): awp_lego_2, глаз спавна
+  [-352,-992,92] вниз, дословно:
+  `live hull0 down: frac=0.09196875 endpos=[-352.0, -992.0, 0.03125] normal=[0.0, 0.0, 1.0] contents@end=-1`
+  `live hull1 down: frac=0.05596875 endpos=[-352.0, -992.0, 36.03125] normal=[0.0, 0.0, 1.0]`
+  `live trace_texture_name=""`
+  Визуальный пол hull0 на спавне — **z=0, а не 64** (факт живого трейса;
+  hull1-бокс упирается на z≈36 — расширенная граница пола).
+
+Проверка: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069bsp cargo test` —
+**GREEN, 25 unit + 1 integration passed / 0 failed** (+0 doc).
+
+Осталось: entity/brush-сабмодельный клип в TraceModel/MonsterHull
+(сейчас только world hull0/hull1 + бокс edict), SV_TraceTexture через
+реальные поверхности (сейчас только имя по endpos → пусто),
+fInOpen/fInWater нейтральны, гравитация Toss захардкожена 800.
+
+## VARIADIC+EXECUTE (W2-B069 сторона)
+
+Baseline до: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069var cargo test` — GREEN, 21 passed / 0 failed.
+
+### Variadic (слоты 41/61/62/80/81)
+
+Стабильный Rust не умеет определять C-variadic (`c_variadic` unstable, проверено rustc 1.97.1: E0658 на объявление `...` и на тип `VaList`). Реализация — naked-шаблоны `spawn_bodies::variadic_wrapper!` (x86_64 SysV): на входе сохраняют rdi/rsi/rdx/rcx/r8/r9 + xmm0..7 в reg_save_area на стеке, собирают `VaListShim {gp_offset, fp_offset, overflow_arg_area, reg_save_area}` (overflow = стековый аргумент №1 за ret-адресом) и зовут uniform impl `(ap, a1, a2, a3)`. gp_offset по слотам: ClientCommand/AlertMessage/EngineFprintf=16, ServerPrint=8, ClientPrintf=24; fp_offset=48. `vformat`: %d/%i/%u/%x/%X/%f/%F/%g/%G/%e/%E/%s/%c/%p/%%, флаги/ширина/точность/длина пропускаются (ширина `*` потребляет int-аргумент). Не-x86_64 — plain fallback без подстановки (null ap). Install ставит `*_variadic` (cfg x86_64) вместо plain-обёрток.
+
+Журналы с подстановкой: AlertMessage/EngineFprintf/ServerPrint → `alert_log` с прежними префиксами (`at_error:…`, `fprintf:…`, `server:…`); ClientPrintf → `alert_log` как `print_chat:ent=<idx>:…` (idx = индекс edict по указателю, NULL → -1); ClientCommand → `client_command_lines` как `ent=<idx>:…`.
+
+Прототип отдельно от крейта проверен двумя вызывающими: Rust typed-variadic transmute и C (`gcc main.c libvar.a` → `level=3 -> C: -7 1.25 world Z % 10 20 30 40 50 60 3.5`, exit 0).
+
+### ServerExecute
+
+Тело `server_execute` (слот 40): инкремент `server_execute_calls` + `SpawnState::execute_server_commands()` — очередь `server_commands` дренируется в pending `server_executed_commands`, `server_executed_count += n`. Исполнение — консоль интегратора (W2-B070 `RealSvInitHost::execute_server_commands` через CmdSystem). Публичные методы SpawnState: `drain_server_commands()` (чистый take), `execute_server_commands()` (drain+pending+счётчик), `take_server_executed_commands()`.
+
+### spawncount
+
+Новое поле `SpawnState::spawncount: u32` + `bump_spawncount()`. Гейт `pfnChangeLevel` читает его (`spawncount as c_int == change_level_last_spawncount`); прежний `max_entities` там больше не используется. Инкремент ставит W2-B070 в начале `spawn_live_entities` (до создания пула при первом спавне — пропуск, интегратор при спавне без B070 дёргает `bump_spawncount()` сам).
+
+### Тесты (новые, 2; прежних 21 + variadic-тест писателя сохранены)
+
+- `variadic_naked_wrappers_substitute_args` — server_print (%d %s %f %%) и alert_message (%d) через слоты.
+- `variadic_and_server_execute_spawncount_gate` — fprintf со всеми типами + стековый overflow (>6 GP, >8 FP слотов: хвосты 10..60 и f2=3.5), client_printf/client_command с ent=3, ServerExecute (очередь→pending, счётчики, чистый drain), гейт changelevel по spawncount (равенство глушит, bump открывает, повтор глушит).
+
+Старый тест `remaining_audit_slots_live_on_spawn_state` адаптирован под настоящий spawncount (до спавна равенство 0==0 глушит вызов — bump открыл гейт).
+
+Проверка: `CARGO_TARGET_DIR=/tmp/opencode/rt-w2b069var cargo test` — GREEN, 23 lib passed / 0 failed (+ BSP-trace тесты писателя, +0 doc). Конкуррентный писатель правил этот же файл параллельно (BSP hull/trace, deps w2_b074/w2_b054 в Cargo.toml) — его изменения сохранены, мои правки поверх его структуры, финальный прогон целиком зелёный.
+
+#### NEEDS (VARIADIC+EXECUTE, интегратору)
+
+- Не-x86_64: variadic-слоты падают в plain fallback без подстановки.
+- Ширина/точность в выводе не применяются (пропускаются): `%08.3f` печатается как `{v}`.
+- `ClientPrintf`/`ClientCommand` ent-индекс считается по указателю в пул; указатель вне пула → ent=-1.
