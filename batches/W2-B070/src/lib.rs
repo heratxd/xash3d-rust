@@ -1165,6 +1165,11 @@ impl RealSvInitHost {
     fn spawn_live_entities(&mut self, entities_text: &str) {
         use w2_b069::{EdictFfi, EntVarsFfi};
 
+        // (0) VARIADIC+EXECUTE: C `sv.spawncount++` на каждый спавн
+        // (гейт pfnChangeLevel в W2-B069 читает SpawnState::spawncount).
+        if let Some(st) = &mut self.spawn_state {
+            st.bump_spawncount();
+        }
         // (1) init pool / state if needed
         if self.spawn_state.is_none() {
             let n = if self.max_edicts > 16 { self.max_edicts } else { 16 };
@@ -1406,6 +1411,33 @@ impl RealSvInitHost {
             "spawn_live_done:pfn_spawn={}:spawned={}:inhibited={}",
             pfn_calls, spawned, inhibited
         ));
+        // VARIADIC+EXECUTE: C после спавна исполняет очередь серверных
+        // команд (pfnServerExecute в DLL-фазах спавна дренируется в
+        // pending-список SpawnState; здесь — в CmdSystem хоста).
+        self.execute_server_commands();
+    }
+
+    /// VARIADIC+EXECUTE: исполнить очередь серверных команд DLL
+    /// (`SpawnState.server_commands` + pending от `pfnServerExecute`)
+    /// через консоль хоста `RealSvInitHost::execute_string` (CmdSystem
+    /// w2_b039). Источник правды — `SpawnState` W2-B069 (тела
+    /// pfnServerCommand/pfnAddServerCommand/pfnServerExecute кладут
+    /// очередь туда). Возврат — сколько команд исполнено этим вызовом;
+    /// без spawn_state — 0 (нечего дренировать).
+    pub fn execute_server_commands(&mut self) -> usize {
+        let mut cmds: Vec<String> = Vec::new();
+        if let Some(st) = &mut self.spawn_state {
+            cmds.extend(st.drain_server_commands());
+            cmds.extend(st.take_server_executed_commands());
+        }
+        let n = cmds.len();
+        for c in &cmds {
+            self.execute_string(c);
+        }
+        if n > 0 {
+            self.record(format!("server_execute:executed={}", n));
+        }
+        n
     }
 
     fn record(&mut self, event: String) {
@@ -4094,5 +4126,47 @@ mod tests {
         assert_eq!(s.sv.num_consistency_resources, 0);
         assert_eq!(s.svs.timestart, 0.0);
         assert_eq!(s.sv.time, 1.0);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn server_execute_drains_queue_through_cmd_system() {
+        // VARIADIC+EXECUTE (сторона B070): очередь DLL (pfnServerCommand/
+        // pfnAddServerCommand/pfnServerExecute в SpawnState W2-B069)
+        // исполняется консолью хоста через execute_string (CmdSystem
+        // w2_b039): cvar-команды реально применяются, списки пустеют.
+        let (base, game_s) = temp_gamedir("svx");
+        let mut host = real_host_on(&game_s);
+        // Без spawn_state — честный ноль (нечего дренировать).
+        assert_eq!(host.execute_server_commands(), 0);
+
+        let mut st = w2_b069::SpawnState::new(64, 4);
+        st.server_commands.push("skill 3\n".to_string());
+        st.server_commands.push("deathmatch 1\n".to_string());
+        st.server_executed_commands.push("sv_cheats 1\n".to_string());
+        host.spawn_state = Some(st);
+        let st_ptr = host.spawn_state.as_mut().unwrap() as *mut w2_b069::SpawnState;
+
+        // Живые тела слотов поверх этого же SpawnState (install ставит
+        // thread-local указатель именно на него).
+        let mut table = w2_b069::stub_enginefuncs_table();
+        w2_b069::install_spawn_enginefuncs(&mut table, st_ptr);
+        type ScFn = unsafe extern "C" fn(*const u8);
+        let sc: ScFn = unsafe { std::mem::transmute(table.words[39]) };
+        let exec: unsafe extern "C" fn() = unsafe { std::mem::transmute(table.words[40]) };
+        unsafe { sc(b"coop 1\n\0".as_ptr()) };
+        unsafe { exec() }; // дренирует очередь в pending (W2-B069)
+
+        let n = host.execute_server_commands();
+        assert_eq!(n, 4, "3 queued + 1 via pfnServerExecute");
+        assert_eq!(host.cvar_int("skill"), 3);
+        assert_eq!(host.cvar_int("deathmatch"), 1);
+        assert_eq!(host.cvar_int("coop"), 1);
+        assert_eq!(host.cvar_int("sv_cheats"), 1);
+        let st = host.spawn_state.as_ref().unwrap();
+        assert!(st.server_commands.is_empty() && st.server_executed_commands.is_empty());
+        assert_eq!(st.server_executed_count, 3, "pfnServerExecute дренировал очередь (skill/deathmatch/coop); sv_cheats уже лежал в pending");
+        assert_eq!(host.execute_server_commands(), 0, "повторный drain — пусто");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

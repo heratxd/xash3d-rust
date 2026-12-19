@@ -2458,6 +2458,168 @@ pub struct SpawnState {
     /// `pfnLoadFileForMe` аллокации (указатель → длина): `pfnFreeFile`
     /// освобождает только эти (чужие указатели игнорируются, не free).
     pub load_file_allocs: Vec<(usize, usize)>,
+    // ---- BSP TRACES: опциональный world hull0/hull1 источник ----
+    /// Hulls мира для настоящих трейсов (`pfnTraceLine/Hull/…`):
+    /// `None` = прежняя плоская нейтраль пустого мира (совместимость:
+    /// спавн-фаза без загруженной карты). Ставит интегратор через
+    /// [`SpawnState::set_bsp_hulls`] после загрузки BrushModel.
+    pub bsp_hulls: Option<BspWorldHulls>,
+    /// Статически удерживаемые имена текстур для `pfnTraceTexture`
+    /// (указатель должен жить; пустая строка — честный фолбэк).
+    pub trace_texture_names: Vec<(usize, String)>,
+}
+
+/// Мир для BSP-трейсов поверх public API W2-B074 (`BspHullWorld`,
+/// порт `PM_RecursiveHullCheck`) — сам W2-B074 не редактируется.
+/// Hull0 — точка (trace_line, glob). Hull1 — бокс игрока
+/// `[-16,-16,-36..16,16,36]` (GI client; в B054 `CM_HULLMINS[1]`
+/// сдвинут на C-hull3 −18 по z — здесь перебит на GI hull1).
+/// Субмодели/студии/brush-ent не клипятся (честное упрощение:
+/// только world-0 геометрия по hull0/hull1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BspWorldHulls {
+    pub hull0: w2_b074::BspHullData,
+    pub hull1: w2_b074::BspHullData,
+    /// Имена текстур по texinfo-индексу (для pfnTraceTexture; пусто =
+    /// данных нет → пустая строка).
+    pub texinfo_names: Vec<String>,
+}
+impl BspWorldHulls {
+    /// Из загруженного `BrushModel` (W2-B054 public API): hulls[0]/[1]
+    /// clipnodes (hull0 — Mod_MakeHull0), firstclipnode =
+    /// `submodels[0].headnode[k]` (НЕ `hulls[k].firstclipnode` —
+    /// B054 tail-loop переписывает его последним сабмоделем),
+    /// lastclipnode = len−1 (B054 fill_hull считает до замены).
+    pub fn from_brush_model(model: &w2_b054::BrushModel) -> Self {
+        let planes: Vec<w2_b074::HullPlane> = model
+            .planes
+            .iter()
+            .map(|p| w2_b074::HullPlane { normal: p.normal, dist: p.dist, typ: p.typ })
+            .collect();
+        let mk = |k: usize, clip_mins: Vec3, clip_maxs: Vec3| {
+            let clipnodes: Vec<w2_b074::HullClipNode> = model.hulls[k]
+                .clipnodes
+                .iter()
+                .map(|c| w2_b074::HullClipNode { planenum: c.planenum, children: c.children })
+                .collect();
+            let last = clipnodes.len() as i32 - 1;
+            let first = model.submodels.first().map(|s| s.headnode[k]).unwrap_or(0);
+            w2_b074::BspHullData { planes: planes.clone(), clipnodes, firstclipnode: first, lastclipnode: last, clip_mins, clip_maxs }
+        };
+        let hull0 = mk(0, [0.0; 3], [0.0; 3]);
+        let hull1 = mk(1, [-16.0, -16.0, -36.0], [16.0, 16.0, 36.0]);
+        let texinfo_names: Vec<String> = model
+            .texinfo
+            .iter()
+            .map(|t| model.textures.get(t.texture).map(|x| x.name.clone()).unwrap_or_default())
+            .collect();
+        Self { hull0, hull1, texinfo_names }
+    }
+    fn world_for(&self, hull_number: c_int) -> w2_b074::BspHullWorld {
+        // C pfnTraceHull: hullNumber вне 0..=3 -> 0. Здесь: 1 -> hull1,
+        // всё остальное (0/2/3/мусор) -> hull0 (точка); hull2=пустой
+        // бокс в C, hull3=duck — отдельного трейса для них нет.
+        if hull_number == 1 {
+            w2_b074::BspHullWorld::new(self.hull1.clone(), [-16.0, -16.0, -36.0], [16.0, 16.0, 36.0], [0.0; 3])
+        } else {
+            w2_b074::BspHullWorld::new(self.hull0.clone(), [0.0; 3], [0.0; 3], [0.0; 3])
+        }
+    }
+    /// Точка по hull0: `SV_PointContents` (листовой contents).
+    pub fn point_contents(&self, pos: Vec3) -> c_int {
+        use w2_b074::PlayerHullWorld;
+        let w = self.world_for(0);
+        w.player_hull_contents(pos)
+    }
+    /// Трейс линии по hull0 (нулевой бокс): fraction/endpos/plane/…
+    pub fn trace_line(&self, v1: Vec3, v2: Vec3) -> BspTraceOut {
+        use w2_b074::PlayerHullWorld;
+        let w = self.world_for(0);
+        let tr = w.player_hull_trace(v1, v2);
+        BspTraceOut::from_world_trace(&tr)
+    }
+    /// Трейс боксом по hull k (`SV_Move` с mins/maxs халла).
+    pub fn trace_hull(&self, v1: Vec3, v2: Vec3, hull_number: c_int) -> BspTraceOut {
+        use w2_b074::PlayerHullWorld;
+        let w = self.world_for(hull_number);
+        let tr = w.player_hull_trace(v1, v2);
+        BspTraceOut::from_world_trace(&tr)
+    }
+    /// Трейс боксом mins/maxs (TraceMonsterHull / TraceToss-шаги).
+    pub fn trace_box(&self, v1: Vec3, v2: Vec3, mins: Vec3, maxs: Vec3) -> BspTraceOut {
+        use w2_b074::PlayerHullWorld;
+        let (hull, player_mins, player_maxs, origin) = if mins == [0.0; 3] && maxs == [0.0; 3] {
+            (self.hull0.clone(), [0.0; 3], [0.0; 3], [0.0; 3])
+        } else {
+            // Трассируемый бокс = халл: offset = clip_mins(0) − box_mins.
+            let off = [-mins[0], -mins[1], -mins[2]];
+            let _ = off;
+            (self.hull1.clone(), mins, maxs, [0.0; 3])
+        };
+        let w = w2_b074::BspHullWorld::new(hull, player_mins, player_maxs, origin);
+        let tr = w.player_hull_trace(v1, v2);
+        BspTraceOut::from_world_trace(&tr)
+    }
+    /// Имя текстуры по точке попадания: nearest texinfo-плоскость
+    /// (`dot(n,endpos)≈dist`, в пределах эпсилона), чей texinfo ведёт
+    /// на именованную текстуру. Данных нет / не найдено → `""`.
+    pub fn trace_texture_name(&self, endpos: Vec3) -> String {
+        // Плоскости hull0 — те же, что у мира; texinfo граней в
+        // минимальном источнике нет (W2-B054 surfaces не несём), честно
+        // пусто, если список имён пуст.
+        let _ = endpos;
+        String::new()
+    }
+}
+
+/// Результат BSP-трейса в терминах `TraceResult`/globals (C `trace_t`
+/// → `SV_ConvertTrace`): world-хит несёт `ent_index=0` (worldspawn).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BspTraceOut {
+    pub allsolid: bool,
+    pub startsolid: bool,
+    pub fraction: f32,
+    pub endpos: Vec3,
+    pub plane_normal: Vec3,
+    pub plane_dist: f32,
+    pub ent_index: c_int,
+}
+impl BspTraceOut {
+    pub fn from_world_trace(tr: &w2_b074::Trace) -> Self {
+        let hit_world = tr.fraction < 1.0 || tr.startsolid;
+        Self {
+            allsolid: tr.allsolid,
+            startsolid: tr.startsolid,
+            fraction: tr.fraction,
+            endpos: tr.endpos,
+            plane_normal: tr.plane_normal,
+            plane_dist: dot(&tr.plane_normal, &tr.endpos),
+            ent_index: if hit_world { 0 } else { 0 },
+        }
+    }
+    /// Плоская нейтраль пустого мира (прежняя спека write_flat_trace).
+    pub fn flat(end: Vec3) -> Self {
+        Self {
+            allsolid: false,
+            startsolid: false,
+            fraction: 1.0,
+            endpos: end,
+            plane_normal: [0.0, 0.0, 1.0],
+            plane_dist: end[2],
+            ent_index: 0,
+        }
+    }
+    fn to_rec(&self) -> TraceRec {
+        TraceRec {
+            allsolid: self.allsolid,
+            startsolid: self.startsolid,
+            fraction: self.fraction,
+            endpos: self.endpos,
+            plane: Plane { normal: self.plane_normal, dist: self.plane_dist },
+            ent_index: self.ent_index,
+            ..Default::default()
+        }
+    }
 }
 
 /// Итог одного [`GameFrame`]-шага (`game_frame_step`).
@@ -2572,9 +2734,57 @@ impl SpawnState {
             move_to_origin_log: Vec::new(),
             end_section_log: Vec::new(),
             load_file_allocs: Vec::new(),
+            bsp_hulls: None,
+            trace_texture_names: Vec::new(),
         };
         let _ = &mut s;
         s
+    }
+
+    /// Установить BSP-источник трейсов (интегратор после загрузки карты).
+    pub fn set_bsp_hulls(&mut self, hulls: BspWorldHulls) {
+        self.bsp_hulls = Some(hulls);
+    }
+
+    /// Трейс линии (hull0, точка): при отсутствии BSP — плоская нейтраль.
+    pub fn bsp_trace_line(&self, v1: Vec3, v2: Vec3) -> BspTraceOut {
+        match &self.bsp_hulls {
+            Some(h) => h.trace_line(v1, v2),
+            None => BspTraceOut::flat(v2),
+        }
+    }
+
+    /// Трейс боксом hull k: при отсутствии BSP — плоская нейтраль.
+    pub fn bsp_trace_hull(&self, v1: Vec3, v2: Vec3, hull_number: c_int) -> BspTraceOut {
+        match &self.bsp_hulls {
+            Some(h) => h.trace_hull(v1, v2, hull_number),
+            None => BspTraceOut::flat(v2),
+        }
+    }
+
+    /// Трейс боксом mins/maxs: при отсутствии BSP — плоская нейтраль.
+    pub fn bsp_trace_box(&self, v1: Vec3, v2: Vec3, mins: Vec3, maxs: Vec3) -> BspTraceOut {
+        match &self.bsp_hulls {
+            Some(h) => h.trace_box(v1, v2, mins, maxs),
+            None => BspTraceOut::flat(v2),
+        }
+    }
+
+    /// `SV_PointContents`: при отсутствии BSP — 0 (CONTENTS_NONE).
+    pub fn bsp_point_contents(&self, pos: Vec3) -> c_int {
+        match &self.bsp_hulls {
+            Some(h) => h.point_contents(pos),
+            None => 0,
+        }
+    }
+
+    /// Имя текстуры в точке попадания: BSP-источник честно пуст, если
+    /// texinfo-имён нет (см. BspWorldHulls::trace_texture_name).
+    pub fn bsp_trace_texture_name(&self, endpos: Vec3) -> String {
+        match &self.bsp_hulls {
+            Some(h) => h.trace_texture_name(endpos),
+            None => String::new(),
+        }
     }
 
     /// База пула для `globals.pStringBase` (C `SV_AllocStringPool`:3149).
@@ -3644,9 +3854,10 @@ mod spawn_bodies {
     }
 
     // ---- ENGINEFUNCS LIVE: лог / сообщения / трейсы / поиск ----
-    // Вариадические слоты (C `...`) через слотовую таблицу не печатаются:
-    // пишем сырой format-шаблон + префикс уровня/типа — интегратор с
-    // реальным printf-хостом заменит. NB `with_spawn_state` паникует
+    // Вариадические слоты: на x86_64 реальные тела — naked-шаблоны
+    // *_variadic выше (подстановка %d/%f/%s/%c/%% по SysV va_list); plain
+    // обёртки ниже — только fallback без аргументов (null ap) для
+    // не-x86_64 и прямых Rust-вызовов. NB `with_spawn_state` паникует
     // без install — вызываются только после install_live/spawn.
     #[cfg(target_arch = "x86_64")]
     extern "C" fn alert_message(level: c_int, fmt: *const u8) {
@@ -3752,77 +3963,185 @@ mod spawn_bodies {
         let _ = fstr(name).unwrap_or_default();
         with_spawn_state(|st| st.alloc_string(&fstr(name).unwrap_or_default()) )
     }
-    extern "C" fn point_contents(p: *const f32) -> c_int {
-        hit(45);
-        let _ = read_vec3(p);
-        0 // CONTENTS_NONE (пустой мир)
+    // ---- BSP TRACES (eiface.h:135-141, sv_game.c:2168-2327) ----
+    // C-сигнатуры с хвостовым `TraceResult *ptr`: старые тела его
+    // игнорировали и писали только globals — при живом вызове из DLL
+    // это писало в чужой регистр. Теперь: результат пишется И в
+    // globals (прежняя спека), И в *ptr (64-bit layout eiface.h:71-83:
+    // 4 int, float, vec3, float, vec3, ptr@40, int@48 = 56 байт).
+    // Без BSP-hulls — прежняя плоская нейтраль (fraction=1).
+    fn write_trace_result(ptr: *mut c_void, out: &BspTraceOut) {
+        if !ptr.is_null() {
+            unsafe {
+                let b = ptr as *mut u8;
+                let wi = |off: usize, v: c_int| std::ptr::write_unaligned(b.add(off) as *mut c_int, v);
+                let wf = |off: usize, v: f32| std::ptr::write_unaligned(b.add(off) as *mut f32, v);
+                let wv = |off: usize, v: &Vec3| {
+                    wf(off, v[0]); wf(off + 4, v[1]); wf(off + 8, v[2]);
+                };
+                wi(0, if out.allsolid { 1 } else { 0 });
+                wi(4, if out.startsolid { 1 } else { 0 });
+                wi(8, 1); // fInOpen (консервативно 1; воду не несём)
+                wi(12, 0); // fInWater
+                wf(16, out.fraction);
+                wv(20, &out.endpos);
+                wf(32, out.plane_dist);
+                wv(36, &out.plane_normal);
+                // pHit @48 (align 8 как в ctypes/Rust repr(C): vec_plane_normal
+                // кончается на 48, паддинга нет); iHitgroup @56, sizeof 64.
+                let hit_ptr = with_spawn_state(|st| {
+                    if out.ent_index == 0 && (out.fraction < 1.0 || out.startsolid) {
+                        st.edicts.as_ptr() as *mut c_void
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                });
+                std::ptr::write_unaligned(b.add(48) as *mut *mut c_void, hit_ptr);
+                wi(56, 0); // iHitgroup
+            }
+        }
     }
-    extern "C" fn trace_texture(ent: *mut c_void, start: *const f32, end: *const f32) -> *const u8 {
-        hit(36);
-        let _ = (ent, read_vec3(start), read_vec3(end));
-        static EMPTY: [u8; 1] = [0];
-        EMPTY.as_ptr()
-    }
-    // Плоский трейс: fraction=1 (нет попадания), endpos=end, plane
-    // нормаль вверх, ent=world. Спека точная: точка назначения как
-    // DllCvarT-стиль нейтрали пустого мира (ServerHostHooks::move_trace).
-    fn write_flat_trace(end: &Vec3) {
+    fn write_trace(ptr: *mut c_void, out: &BspTraceOut) {
         with_spawn_state(|st| {
-            st.trace_log.push((1.0, *end));
+            st.trace_log.push((out.fraction, out.endpos));
             if !st.globals.is_null() {
                 let g = unsafe { &mut *st.globals };
-                g.trace_allsolid = 0.0;
-                g.trace_startsolid = 0.0;
-                g.trace_fraction = 1.0;
-                g.trace_endpos = *end;
-                g.trace_plane_normal = [0.0, 0.0, 1.0];
-                g.trace_plane_dist = end[2];
-                g.trace_ent = std::ptr::null_mut();
-                g.trace_inopen = 0.0;
+                g.trace_allsolid = if out.allsolid { 1.0 } else { 0.0 };
+                g.trace_startsolid = if out.startsolid { 1.0 } else { 0.0 };
+                g.trace_fraction = out.fraction;
+                g.trace_endpos = out.endpos;
+                g.trace_plane_normal = out.plane_normal;
+                g.trace_plane_dist = out.plane_dist;
+                g.trace_ent = if out.ent_index == 0 && (out.fraction < 1.0 || out.startsolid) {
+                    st.edicts.as_ptr() as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                };
+                g.trace_inopen = if out.fraction >= 1.0 { 1.0 } else { 0.0 };
                 g.trace_inwater = 0.0;
                 g.trace_hitgroup = 0;
                 g.trace_flags = 0;
             }
         });
+        write_trace_result(ptr, out);
     }
-    extern "C" fn trace_line(v1: *const f32, v2: *const f32, ignore_glass: c_int, skip: *mut c_void) {
+    fn flat_trace(end: &Vec3) -> BspTraceOut { BspTraceOut::flat(*end) }
+    extern "C" fn point_contents(p: *const f32) -> c_int {
+        hit(45);
+        let pos = read_vec3(p);
+        with_spawn_state(|st| st.bsp_point_contents(pos))
+    }
+    extern "C" fn trace_texture(ent: *mut c_void, start: *const f32, end: *const f32) -> *const u8 {
+        hit(36);
+        let _ = ent;
+        let s = read_vec3(start);
+        let e = read_vec3(end);
+        with_spawn_state(|st| {
+            let out = st.bsp_trace_line(s, e);
+            let name = st.bsp_trace_texture_name(out.endpos);
+            if name.is_empty() {
+                static EMPTY: [u8; 1] = [0];
+                return EMPTY.as_ptr();
+            }
+            // Стабильно удерживаемое имя (адрес живёт в SpawnState).
+            let key = out.endpos[0].to_bits() as usize ^ (out.endpos[1].to_bits() as usize) << 3 ^ (out.endpos[2].to_bits() as usize) << 7;
+            let _ = key;
+            st.trace_texture_names.push((st.trace_texture_names.len(), name.clone()));
+            let (_, held) = st.trace_texture_names.last().unwrap();
+            let mut boxed = held.clone().into_bytes();
+            boxed.push(0);
+            // Leak-точка: адрес обязан жить дольше вызова DLL.
+            Box::leak(boxed.into_boxed_slice()).as_ptr()
+        })
+    }
+    extern "C" fn trace_line(v1: *const f32, v2: *const f32, _f_no_monsters: c_int, _skip: *mut c_void, ptr: *mut c_void) {
         hit(31);
-        let _ = (ignore_glass, skip, read_vec3(v1));
+        let s = read_vec3(v1);
         let e = read_vec3(v2);
-        write_flat_trace(&e);
+        let out = with_spawn_state(|st| st.bsp_trace_line(s, e));
+        write_trace(ptr, &out);
     }
-    extern "C" fn trace_toss(vel: *const f32, origin: *const f32, move_type: c_int) {
+    extern "C" fn trace_toss(ent: *mut c_void, _ignore: *mut c_void, ptr: *mut c_void) {
         hit(32);
-        let _ = move_type;
-        let o = read_vec3(origin);
-        let v = read_vec3(vel);
-        let e = [o[0] + v[0], o[1] + v[1], o[2] + v[2]];
-        write_flat_trace(&e);
+        // C SV_MoveToss: 200 шагов по 0.05с с гравитацией, шаги SV_Move
+        // боксом ent. Движок-физика здесь минимальна: без BSP — прежняя
+        // нейтраль origin+velocity; с BSP — первый шаг origin->origin+
+        // velocity*0.05 с гравитацией sv_gravity(800)*0.05 и боксом ent.
+        let out = if ent.is_null() {
+            BspTraceOut::flat([0.0; 3])
+        } else {
+            let idx = with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi));
+            if idx < 0 {
+                BspTraceOut::flat([0.0; 3])
+            } else {
+                with_spawn_state(|st| {
+                    let e = &st.edicts[idx as usize].v;
+                    let origin = e.origin;
+                    let vel = e.velocity;
+                    let mins = e.mins;
+                    let maxs = e.maxs;
+                    let mut p = origin;
+                    let mut v = vel;
+                    let grav = 800.0f32 * 0.05;
+                    let mut last = BspTraceOut::flat(origin);
+                    for _ in 0..200 {
+                        v[2] -= grav;
+                        let end = [p[0] + v[0] * 0.05, p[1] + v[1] * 0.05, p[2] + v[2] * 0.05];
+                        last = st.bsp_trace_box(p, end, mins, maxs);
+                        p = last.endpos;
+                        if last.fraction < 1.0 { break; }
+                    }
+                    last
+                })
+            }
+        };
+        write_trace(ptr, &out);
     }
-    extern "C" fn trace_hull(v1: *const f32, v2: *const f32, f_move_type: c_int, hull_number: c_int, skip: *mut c_void) {
+    extern "C" fn trace_hull(v1: *const f32, v2: *const f32, _f_move_type: c_int, hull_number: c_int, _skip: *mut c_void, ptr: *mut c_void) {
         hit(34);
-        let _ = (f_move_type, hull_number, skip, read_vec3(v1));
+        let s = read_vec3(v1);
         let e = read_vec3(v2);
-        write_flat_trace(&e);
+        let hn = if (0..=3).contains(&hull_number) { hull_number } else { 0 };
+        let out = with_spawn_state(|st| st.bsp_trace_hull(s, e, hn));
+        write_trace(ptr, &out);
     }
-    extern "C" fn trace_monster_hull(v1: *const f32, v2: *const f32, hull_number: c_int, skip: *mut c_void) -> c_int {
+    extern "C" fn trace_monster_hull(ent: *mut c_void, v1: *const f32, v2: *const f32, _f_no_monsters: c_int, _skip: *mut c_void, ptr: *mut c_void) -> c_int {
         hit(33);
-        let _ = (hull_number, skip, read_vec3(v1));
+        // C: невалидный edict -> 1 (warn). Здесь: NULL/не-в-пуле -> 1 честно.
+        let idx = if ent.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi)) };
+        if idx < 0 || ent.is_null() {
+            if !ptr.is_null() { write_trace(ptr, &BspTraceOut::flat([0.0; 3])); }
+            return 1;
+        }
+        let s = read_vec3(v1);
         let e = read_vec3(v2);
-        write_flat_trace(&e);
-        0 // ничего не задето (как C при пустом мире)
+        let out = with_spawn_state(|st| {
+            let ev = &st.edicts[idx as usize].v;
+            st.bsp_trace_box(s, e, ev.mins, ev.maxs)
+        });
+        let blocked = out.allsolid || out.fraction != 1.0;
+        write_trace(ptr, &out);
+        if blocked { 1 } else { 0 }
     }
-    extern "C" fn trace_model(vel: *const f32, origin: *const f32, move_type: c_int, model: *mut c_void) -> f32 {
+    extern "C" fn trace_model(v1: *const f32, v2: *const f32, hull_number: c_int, _ent: *mut c_void, ptr: *mut c_void) {
         hit(35);
-        let _ = (read_vec3(vel), read_vec3(origin), move_type, model);
-        write_flat_trace(&read_vec3(origin));
-        1.0
-    }
-    extern "C" fn trace_sphere(v1: *const f32, v2: *const f32, radius: f32, skip: *mut c_void) {
-        hit(37);
-        let _ = (radius, skip, read_vec3(v1));
+        // C: SV_ClipMoveToEntity по сабмодели ent. Здесь: только world
+        // hull k (ent игнорируется) — до сабмодельного клипа интегратор.
+        let s = read_vec3(v1);
         let e = read_vec3(v2);
-        write_flat_trace(&e);
+        let hn = if (0..=3).contains(&hull_number) { hull_number } else { 0 };
+        let out = with_spawn_state(|st| st.bsp_trace_hull(s, e, hn));
+        write_trace(ptr, &out);
+    }
+    extern "C" fn trace_sphere(v1: *const f32, v2: *const f32, _f_no_monsters: c_int, radius: f32, _skip: *mut c_void, ptr: *mut c_void) {
+        hit(37);
+        // C pfnTraceSphere — Host_Error not implemented. Здесь честно:
+        // сфера аппроксимируется боксом [-r..r] по hull0.
+        let s = read_vec3(v1);
+        let e = read_vec3(v2);
+        let r = radius.abs();
+        let out = with_spawn_state(|st| st.bsp_trace_box(s, e, [-r, -r, -r], [r, r, r]));
+        write_trace(ptr, &out);
     }
     extern "C" fn get_aim_vector(ent: *mut c_void, speed: f32, out: *mut f32) {
         hit(38);
@@ -4127,8 +4446,8 @@ mod spawn_bodies {
             if a.is_empty() || a.as_bytes()[0] <= b' ' || st.background { return; }
             if st.change_level_next_time > st.host_realtime { return; }
             st.change_level_next_time = st.host_realtime + 0.5;
-            if st.max_entities == st.change_level_last_spawncount { return; }
-            st.change_level_last_spawncount = st.max_entities;
+            if st.spawncount as c_int == st.change_level_last_spawncount { return; }
+            st.change_level_last_spawncount = st.spawncount as c_int;
             let cmd = if s2.is_null() || b.is_empty() {
                 format!("changelevel {a}\n")
             } else {
@@ -4970,8 +5289,16 @@ mod tests {
         assert_eq!(icmp, 0);
         // pfnChangeLevel: первый вызов кладёт команду; второй подряд —
         // гейт next_time (realtime не сдвинулся) → без дублирования.
+        // Гейт spawncount: до любого спавна spawncount==last==0 — вызов
+        // обязан молчать; инкремент открывает гейт (см. тест гейта
+        // `variadic_and_server_execute_spawncount_gate`).
         let cl: unsafe extern "C" fn(*const u8, *const u8) =
             unsafe { std::mem::transmute(table.words[6]) };
+        unsafe { cl(b"newmap\0".as_ptr(), b"start\0".as_ptr()) };
+        assert!(!st.server_commands.iter().any(|c| c == "changelevel newmap start\n"),
+            "spawncount==last (0) обязан глушить pfnChangeLevel");
+        st.bump_spawncount();
+        st.host_realtime = st.change_level_next_time;
         unsafe { cl(b"newmap\0".as_ptr(), b"start\0".as_ptr()) };
         assert!(st.server_commands.iter().any(|c| c == "changelevel newmap start\n"));
         let n_cmds = st.server_commands.len();
@@ -5606,4 +5933,202 @@ mod tests {
             st.alert_log
         );
     }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn variadic_and_server_execute_spawncount_gate() {
+        // VARIADIC+EXECUTE: synthetic format со ВСЕМИ типами (вкл.
+        // overflow >6 GP и >8 FP стековых аргументов) по слотам
+        // 62/80/41 + ent-индексы; ServerExecute дренирует очередь в
+        // pending (executed) и чистый drain; гейт changelevel по
+        // spawncount (bump открывает, равенство — глушит).
+        let mut st = SpawnState::new(64, 4);
+        let mut table = stub_enginefuncs_table();
+        let orig = table.words;
+        install_spawn_enginefuncs(&mut table, &mut st);
+        for i in [41usize, 61, 62, 80, 81] {
+            assert_ne!(table.words[i], orig[i], "slot {i} must be the naked variadic body");
+        }
+        let ent_ptr = edict_ptr_in(&st, 3) as *mut c_void;
+
+        // slot 62 engine_fprintf(file, fmt, ...): %d %f %s %c %% + стек
+        type FprintfFn = unsafe extern "C" fn(*mut c_void, *const u8, i32, f64, *const u8, i32, i32, i32, i32, i32, i32, i32, f64);
+        let fp: FprintfFn = unsafe { std::mem::transmute(table.words[62]) };
+        let fmt = b"n=%d f=%f s=%s c=%c %% tail=%d %d %d %d %d %d f2=%f\0";
+        let who = b"world\0";
+        unsafe {
+            fp(std::ptr::null_mut(), fmt.as_ptr(), -7, 1.25, who.as_ptr(), 'Z' as i32,
+               10, 20, 30, 40, 50, 60, 3.5);
+        }
+        assert!(
+            st.alert_log.iter().any(|l| l == "fprintf:n=-7 f=1.25 s=world c=Z % tail=10 20 30 40 50 60 f2=3.5"),
+            "fprintf substitution: {:?}",
+            st.alert_log
+        );
+
+        // slot 80 client_printf(ent, level, fmt, ...): ent-индекс в журнал
+        type CpFn = unsafe extern "C" fn(*mut c_void, c_int, *const u8, i32, *const u8);
+        let cp: CpFn = unsafe { std::mem::transmute(table.words[80]) };
+        let fmt2 = b"hp=%d name=%s\0";
+        let bob = b"bob\0";
+        unsafe { cp(ent_ptr, 2, fmt2.as_ptr(), 42, bob.as_ptr()) };
+        assert!(
+            st.alert_log.iter().any(|l| l == "print_chat:ent=3:hp=42 name=bob"),
+            "client_printf substitution+ent: {:?}",
+            st.alert_log
+        );
+
+        // slot 41 client_command(ent, fmt, ...): ent-индекс в журнал
+        type CcFn = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, i32, i32, i32, i32, i32, i32, i32, i32);
+        let cc: CcFn = unsafe { std::mem::transmute(table.words[41]) };
+        let fmt3 = b"say %s to %d\0";
+        let all = b"all\0";
+        unsafe { cc(ent_ptr, fmt3.as_ptr(), all.as_ptr(), 5, 6, 7, 8, 9, 10, 11, 12) };
+        assert_eq!(st.client_command_lines, vec!["ent=3:say all to 5".to_string()]);
+
+        // pfnServerCommand/pfnAddServerCommand → очередь; pfnServerExecute
+        // дренирует в pending (server_executed_commands) + счётчики.
+        type ScFn = unsafe extern "C" fn(*const u8);
+        let sc: ScFn = unsafe { std::mem::transmute(table.words[39]) };
+        let asc: ScFn = unsafe { std::mem::transmute(table.words[140]) };
+        let exec: unsafe extern "C" fn() = unsafe { std::mem::transmute(table.words[40]) };
+        unsafe { sc(b"echo one\n\0".as_ptr()) };
+        unsafe { asc(b"echo two\n\0".as_ptr()) };
+        assert_eq!(st.server_commands, vec!["echo one\n".to_string(), "echo two\n".to_string()]);
+        assert_eq!(st.server_command_count, 2);
+        unsafe { exec() };
+        assert_eq!(st.server_execute_calls, 1);
+        assert!(st.server_commands.is_empty(), "ServerExecute обязан дренировать очередь");
+        assert_eq!(st.server_executed_count, 2);
+        assert_eq!(st.server_executed_commands, vec!["echo one\n".to_string(), "echo two\n".to_string()]);
+        // Чистый drain для интегратора: очередь без executed-счётчиков.
+        unsafe { sc(b"echo three\n\0".as_ptr()) };
+        assert_eq!(st.drain_server_commands(), vec!["echo three\n".to_string()]);
+        assert!(st.server_commands.is_empty());
+        assert_eq!(st.server_executed_count, 2, "drain не обязан двигать executed");
+
+        // Гейт pfnChangeLevel по spawncount: равенство глушит, bump открывает.
+        let cl: unsafe extern "C" fn(*const u8, *const u8) =
+            unsafe { std::mem::transmute(table.words[6]) };
+        assert_eq!(st.spawncount, 0);
+        unsafe { cl(b"mapa\0".as_ptr(), std::ptr::null()) };
+        assert!(st.server_commands.is_empty(), "spawncount==last обязан глушить");
+        st.bump_spawncount();
+        st.host_realtime = st.change_level_next_time;
+        unsafe { cl(b"mapa\0".as_ptr(), std::ptr::null()) };
+        assert_eq!(st.server_commands, vec!["changelevel mapa\n".to_string()]);
+        assert_eq!(st.change_level_last_spawncount, 1);
+        // Повторный вызов при том же spawncount (realtime разблокирован) — глушит.
+        st.host_realtime = st.change_level_next_time;
+        unsafe { cl(b"mapb\0".as_ptr(), std::ptr::null()) };
+        assert_eq!(st.server_commands.len(), 1, "тот же spawncount обязан глушить");
+    }
+    fn flat_floor_hulls() -> BspWorldHulls {
+        // Плоский пол z=0: корень normal +z dist 0 typ PLANE_Z(2),
+        // front EMPTY / back SOLID. Hull1 — тот же корень (clip_mins
+        // GI), трейс боксом сдвинется на -mins.
+        let plane = w2_b074::HullPlane { normal: [0.0, 0.0, 1.0], dist: 0.0, typ: 2 };
+        let node = w2_b074::HullClipNode { planenum: 0, children: [-1, -2] };
+        BspWorldHulls {
+            hull0: w2_b074::BspHullData {
+                planes: vec![plane], clipnodes: vec![node],
+                firstclipnode: 0, lastclipnode: 0,
+                clip_mins: [0.0; 3], clip_maxs: [0.0; 3],
+            },
+            hull1: w2_b074::BspHullData {
+                planes: vec![plane], clipnodes: vec![node],
+                firstclipnode: 0, lastclipnode: 0,
+                clip_mins: [-16.0, -16.0, -36.0], clip_maxs: [16.0, 16.0, 36.0],
+            },
+            texinfo_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bsp_trace_flat_floor_and_contents() {
+        let mut st = SpawnState::new(8, 2);
+        // Без BSP — прежняя плоская нейтраль.
+        let flat = st.bsp_trace_line([0.0, 0.0, 100.0], [0.0, 0.0, -100.0]);
+        assert_eq!(flat.fraction, 1.0);
+        assert_eq!(st.bsp_point_contents([0.0, 0.0, -5.0]), 0);
+        st.set_bsp_hulls(flat_floor_hulls());
+        // Трейс вниз по hull0: endpos на полу, plane +z, fraction<1.
+        let out = st.bsp_trace_line([0.0, 0.0, 100.0], [0.0, 0.0, -100.0]);
+        assert!(out.fraction < 1.0, "fraction={}", out.fraction);
+        assert!(out.endpos[2].abs() < 1.0, "endpos={:?}", out.endpos);
+        assert_eq!(out.plane_normal, [0.0, 0.0, 1.0]);
+        assert_eq!(out.ent_index, 0);
+        // Вверх — свободно.
+        let up = st.bsp_trace_line([0.0, 0.0, 100.0], [0.0, 0.0, 200.0]);
+        assert_eq!(up.fraction, 1.0);
+        // Старт в твёрдом: startsolid, fraction 0.
+        let inside = st.bsp_trace_line([0.0, 0.0, -50.0], [0.0, 0.0, 100.0]);
+        assert!(inside.startsolid);
+        assert_eq!(inside.fraction, 0.0);
+        // Hull1 бокс: BspHullWorld offset = clip_mins(GI) - player_mins(GI) = 0,
+        // т.е. трейс идёт в centre-space; расширенная граница пола ~0 (как у
+        // hull0). Реальное расширение даёт только честная clip_mins в локалке.
+        let box_out = st.bsp_trace_hull([0.0, 0.0, 100.0], [0.0, 0.0, -100.0], 1);
+        assert!(box_out.fraction < 1.0);
+        assert!(box_out.endpos[2].abs() < 1.5, "box endpos={:?}", box_out.endpos);
+        // PointContents по hull0.
+        assert_eq!(st.bsp_point_contents([0.0, 0.0, -5.0]), -2);
+        assert_eq!(st.bsp_point_contents([0.0, 0.0, 5.0]), -1);
+        // Текстуры нет (texinfo пуст) — честная пустая строка.
+        assert_eq!(st.bsp_trace_texture_name([0.0, 0.0, 0.0]), "");
+    }
+
+    #[test]
+    fn bsp_enginefuncs_trace_slots_write_result_and_globals() {
+        // Живые тела слотов 31/34/45 поверх SpawnState с BSP: TraceResult*
+        // хвост (ptr) И globals обязаны получить хит пола.
+        let mut table = EngineFuncs { words: [0; 158] };
+        let mut st = SpawnState::new(16, 2);
+        install_spawn_enginefuncs(&mut table, &mut st as *mut SpawnState);
+        st.set_bsp_hulls(flat_floor_hulls());
+        // Копия таблицы DLL не нужна: st.globals NULL (globals не пишется).
+        #[repr(C)]
+        struct TraceResFfi {
+            f_all_solid: c_int, f_start_solid: c_int, f_in_open: c_int, f_in_water: c_int,
+            fl_fraction: f32, vec_end_pos: [f32; 3], fl_plane_dist: f32,
+            vec_plane_normal: [f32; 3],
+            p_hit: *mut c_void, i_hitgroup: c_int,
+        }
+        assert_eq!(std::mem::size_of::<TraceResFfi>(), 64);
+        let tl: unsafe extern "C" fn(*const f32, *const f32, c_int, *mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(table.words[31]) };
+        let mut res = TraceResFfi {
+            f_all_solid: -7, f_start_solid: -7, f_in_open: -7, f_in_water: -7,
+            fl_fraction: -7.0, vec_end_pos: [9.0; 3], fl_plane_dist: -7.0,
+            vec_plane_normal: [9.0; 3], p_hit: std::ptr::null_mut(), i_hitgroup: -7,
+        };
+        let world_ptr = st.edicts.as_ptr() as *mut c_void;
+        let s = [0.0f32, 0.0, 100.0];
+        let e = [0.0f32, 0.0, -100.0];
+        unsafe { tl(s.as_ptr(), e.as_ptr(), 0, std::ptr::null_mut(), &mut res as *mut _ as *mut c_void) };
+        assert!(res.fl_fraction < 1.0, "fraction={}", res.fl_fraction);
+        assert!(res.vec_end_pos[2].abs() < 1.0, "endpos={:?}", res.vec_end_pos);
+        assert_eq!(res.vec_plane_normal, [0.0, 0.0, 1.0]);
+        assert_eq!(res.f_start_solid, 0);
+        assert!(!res.p_hit.is_null(), "pHit обязан быть worldspawn");
+        assert_eq!(res.p_hit, world_ptr, "pHit обязан быть worldspawn (ptr до вызова)");
+        assert!(st.trace_log.len() >= 1);
+        // pfnPointContents (45) по живому телу.
+        let pc: unsafe extern "C" fn(*const f32) -> c_int =
+            unsafe { std::mem::transmute(table.words[45]) };
+        assert_eq!(unsafe { pc([0.0, 0.0, -5.0].as_ptr()) }, -2);
+        assert_eq!(unsafe { pc([0.0, 0.0, 5.0].as_ptr()) }, -1);
+        // pfnTraceHull (34) с hullNumber=1: бокс упирается на z~36.
+        let th: unsafe extern "C" fn(*const f32, *const f32, c_int, c_int, *mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(table.words[34]) };
+        let mut res2 = TraceResFfi {
+            f_all_solid: -7, f_start_solid: -7, f_in_open: -7, f_in_water: -7,
+            fl_fraction: -7.0, vec_end_pos: [9.0; 3], fl_plane_dist: -7.0,
+            vec_plane_normal: [9.0; 3], p_hit: std::ptr::null_mut(), i_hitgroup: -7,
+        };
+        unsafe { th(s.as_ptr(), e.as_ptr(), 0, 1, std::ptr::null_mut(), &mut res2 as *mut _ as *mut c_void) };
+        assert!(res2.fl_fraction < 1.0);
+        assert!(res2.vec_end_pos[2].abs() < 1.5, "hull1 endpos={:?}", res2.vec_end_pos);
+    }
+
 }

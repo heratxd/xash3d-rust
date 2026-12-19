@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 w3_b081 = { path = "../W3-B081" }
+w2_b074 = { path = "../W2-B074" }
+w2_b054 = { path = "../W2-B054" }
