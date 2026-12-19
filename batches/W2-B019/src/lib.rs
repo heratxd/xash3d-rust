@@ -2573,6 +2573,12 @@ pub struct RealClientHost {
     pub client_game_dir_cstr: std::ffi::CString,
     pub client_level_cstr: std::ffi::CString,
     pub client_rng_state: u64,
+    // LIVE PMOVE: hull0/hull1 миры (BspHullWorld из BrushModel при
+    // загрузке мира, как player_world W2-B074) + scratch для PM-трейсов.
+    pub client_hull0: Option<w2_b074::BspHullWorld>,
+    pub client_hull1: Option<w2_b074::BspHullWorld>,
+    pub client_pm_trace_scratch: w2_b018::PmtraceFfi,
+    pub client_pm_steps: u64,
     /// Загруженная viewmodel текущего оружия (v_ak47 по умолчанию).
     pub viewmodel: Option<w2_b018::LoadedViewModel>,
     /// Попытка загрузки viewmodel уже делалась (guard на кадр).
@@ -2752,6 +2758,10 @@ impl RealClientHost {
             client_game_dir_cstr: std::ffi::CString::new("cstrike").expect("static"),
             client_level_cstr: std::ffi::CString::new("").expect("static"),
             client_rng_state: 0x9E3779B97F4A7C15,
+            client_hull0: None,
+            client_hull1: None,
+            client_pm_trace_scratch: w2_b018::PmtraceFfi::default(),
+            client_pm_steps: 0,
             viewmodel: None,
             viewmodel_tried: false,
             disconnect_engine_calls: 0,
@@ -3545,11 +3555,40 @@ impl RealClientHost {
                     clip_maxs: w2_b074::PLAYER_HULL1_MAXS,
                 };
                 self.player_world = Some(w2_b074::BspHullWorld::new(
-                    hull,
+                    hull.clone(),
                     w2_b074::PLAYER_HULL1_MINS,
                     w2_b074::PLAYER_HULL1_MAXS,
                     [0.0, 0.0, 0.0],
                 ));
+                // LIVE PMOVE: тот же мир кладём в клинтские халлы (hull1 —
+                // бокс игрока; hull0 — точка из hulls[0] того же BrushModel).
+                self.client_hull1 = self.player_world.clone();
+                if let Some(h0src) = brush.hulls.get(0) {
+                    let p0: Vec<w2_b074::HullPlane> = brush
+                        .planes
+                        .iter()
+                        .map(|p| w2_b074::HullPlane { normal: p.normal, dist: p.dist, typ: p.typ })
+                        .collect();
+                    let cn0: Vec<w2_b074::HullClipNode> = h0src
+                        .clipnodes
+                        .iter()
+                        .map(|c| w2_b074::HullClipNode { planenum: c.planenum, children: c.children })
+                        .collect();
+                    let head0 = brush.submodels.first().map(|s| s.headnode[0]).unwrap_or(0);
+                    self.client_hull0 = Some(w2_b074::BspHullWorld::new(
+                        w2_b074::BspHullData {
+                            planes: p0,
+                            clipnodes: cn0,
+                            firstclipnode: head0,
+                            lastclipnode: (h0src.clipnodes.len() as i32) - 1,
+                            clip_mins: [0.0; 3],
+                            clip_maxs: [0.0; 3],
+                        },
+                        [0.0; 3],
+                        [0.0; 3],
+                        [0.0; 3],
+                    ));
+                }
                 // Центр халла = ступни + (0,0,36); спадёт на пол шагом.
                 self.player_state = w2_b074::PlayerState {
                     origin: [org[0], org[1], org[2] + 36.0],
@@ -5454,6 +5493,429 @@ pub fn brush_to_render_model(brush: &w2_b054::BrushModel) -> w3_b020::Model {
 // пока plain-тела: хвостовые аргументы игнорируются (SysV caller сам
 // держит стек), naked-подстановка значений — следующим чанком.
 
+mod pm_bodies {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void};
+
+    fn host() -> &'static mut RealClientHost {
+        let p = CLIENT_HOST_RAW.with(|c| c.get());
+        debug_assert!(!p.is_null(), "pm body called before install");
+        unsafe { &mut *p }
+    }
+    fn read_vec(p: *const f32) -> [f32; 3] {
+        if p.is_null() {
+            [0.0; 3]
+        } else {
+            unsafe { [*p, *p.add(1), *p.add(2)] }
+        }
+    }
+    static EMPTY_CSTR: [u8; 1] = [0];
+
+    /// `PM_Info_ValueForKey(s, key)`: поиск ключа в инфо-строке.
+    extern "C" fn pm_info_value_for_key(s: *const c_char, key: *const c_char) -> *const c_char {
+        // s — инфо-строка (\key\value\key\value...). Ищем пару без аллокаций:
+        // возвращаем указатель внутрь s (как C Info_ValueForKey).
+        if s.is_null() || key.is_null() {
+            return EMPTY_CSTR.as_ptr() as *const c_char;
+        }
+        let info = unsafe { std::ffi::CStr::from_ptr(s) }.to_bytes();
+        let k = unsafe { std::ffi::CStr::from_ptr(key) }.to_bytes();
+        let mut i = 0usize;
+        while i + 1 < info.len() {
+            if info[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            let kstart = i + 1;
+            let mut kend = kstart;
+            while kend < info.len() && info[kend] != b'\\' {
+                kend += 1;
+            }
+            if &info[kstart..kend] == k {
+                return unsafe { s.add(kend + 1) };
+            }
+            i = kend;
+        }
+        EMPTY_CSTR.as_ptr() as *const c_char
+    }
+    extern "C" fn pm_particle(_origin: *const f32, _color: c_int, _life: f32, _zpos: c_int) {}
+    extern "C" fn pm_test_player_position(pos: *const f32, ptrace: *mut w2_b018::PmtraceFfi) -> c_int {
+        let h = host();
+        let pt = read_vec(pos);
+        let uh = h
+            .cl_game
+            .client_pmove
+            .as_ref()
+            .map(|p| p.usehull)
+            .unwrap_or(0);
+
+        let contents = match hull_for_usehull(h, uh) {
+            Some(w1) => {
+                use w2_b074::PlayerHullWorld as _;
+                w1.player_hull_contents(pt)
+            }
+            None => w2_b018::CONTENTS_EMPTY,
+        };
+        let solid = contents == w2_b074::CONTENTS_SOLID;
+        if !ptrace.is_null() {
+            unsafe {
+                *ptrace = w2_b018::PmtraceFfi {
+                    allsolid: solid as i32,
+                    startsolid: solid as i32,
+                    inopen: 1,
+                    inwater: 0,
+                    fraction: if solid { 0.0 } else { 1.0 },
+                    endpos: pt,
+                    plane_normal: [0.0, 0.0, 1.0],
+                    plane_dist: pt[2],
+                    ent: if solid { 0 } else { -1 },
+                    ..Default::default()
+                };
+            }
+        }
+
+        // C PM_TestPlayerPosition (engine/common/pm_trace.c:633-646):
+        // CONTENTS_SOLID -> индекс physent (мир = 0), свободно -> -1.
+        // PM_CheckStuck в DLL: `result == -1` = не застрял.
+        if solid {
+            0
+        } else {
+            -1
+        }
+    }
+    extern "C" fn pm_stuck_touch(_hitent: c_int, _ptraceresult: *mut c_void) {}
+    extern "C" fn pm_point_contents(p: *const f32, truecontents: *mut c_int) -> c_int {
+        let h = host();
+        let pt = read_vec(p);
+        let c = match h.client_hull0.as_ref() {
+            Some(w) => {
+                use w2_b074::PlayerHullWorld as _;
+                w.player_hull_contents(pt)
+            }
+            None => w2_b018::CONTENTS_EMPTY,
+        };
+        if !truecontents.is_null() {
+            unsafe { *truecontents = c };
+        }
+        c
+    }
+    extern "C" fn pm_true_point_contents(p: *const f32) -> c_int {
+        let h = host();
+        match h.client_hull0.as_ref() {
+            Some(w) => {
+                use w2_b074::PlayerHullWorld as _;
+                w.player_hull_contents(read_vec(p))
+            }
+            None => w2_b018::CONTENTS_EMPTY,
+        }
+    }
+    extern "C" fn pm_hull_point_contents(
+        _hull: *mut c_void,
+        _num: c_int,
+        p: *const f32,
+    ) -> c_int {
+        pm_true_point_contents(p)
+    }
+    fn hull_for_usehull(h: &RealClientHost, usehull: i32) -> Option<&w2_b074::BspHullWorld> {
+        // PM_HullForBsp (engine/common/pm_trace.c:121-135); usehull — C pmove-
+        // семантика (pm_shared/pm_defs.h:122): 1=присед->hulls[3], 2=точка->
+        // hulls[0], 3=большой->hulls[2], default(0=стоя)->hulls[1]. Host хранит
+        // только hull0(точка)/hull1(стоя-бокс): точка — лишь для usehull 2.
+        match usehull {
+            2 => h.client_hull0.as_ref().or(h.client_hull1.as_ref()),
+            _ => h.client_hull1.as_ref().or(h.client_hull0.as_ref()),
+        }
+    }
+
+    extern "C" fn pm_player_trace(
+        retvalue: *mut w2_b018::PmtraceFfi,
+        start: *const f32,
+        end: *const f32,
+        _trace_flags: c_int,
+        _ignore_pe: c_int,
+    ) -> *mut w2_b018::PmtraceFfi {
+        // sret ABI (pmtrace_t >16B): RDI=retvalue, RSI=start, RDX=end,
+        // RCX=flags, R8=ignore_pe. Возвращаем retvalue (как C _w32).
+        let h = host();
+        let (s, e) = (read_vec(start), read_vec(end));
+        let uh = h
+            .cl_game
+            .client_pmove
+            .as_ref()
+            .map(|p| p.usehull)
+            .unwrap_or(0);
+
+        let tr = match hull_for_usehull(h, uh) {
+            Some(w) => {
+                use w2_b074::PlayerHullWorld as _;
+                w.player_hull_trace(s, e)
+            }
+            None => w2_b074::Trace { fraction: 1.0, endpos: e, plane_normal: [0.0, 0.0, 1.0], allsolid: false, startsolid: false, ent: None },
+        };
+        if !retvalue.is_null() {
+            unsafe {
+                let mut out = w2_b018::PmtraceFfi::default();
+                client_bodies_fill(&mut out, &tr);
+                *retvalue = out;
+            }
+        }
+        retvalue
+    }
+    fn client_bodies_fill(out: &mut w2_b018::PmtraceFfi, tr: &w2_b074::Trace) {
+        *out = w2_b018::PmtraceFfi {
+            allsolid: tr.allsolid as i32,
+            startsolid: tr.startsolid as i32,
+            inopen: 1,
+            inwater: 0,
+            fraction: tr.fraction,
+            endpos: tr.endpos,
+            plane_normal: tr.plane_normal,
+            plane_dist: tr.plane_normal[0] * tr.endpos[0]
+                + tr.plane_normal[1] * tr.endpos[1]
+                + tr.plane_normal[2] * tr.endpos[2],
+            ent: tr.ent.map(|e| e as i32 + 1).unwrap_or(0),
+            ..Default::default()
+        };
+    }
+    extern "C" fn pm_trace_line(
+        start: *const f32,
+        end: *const f32,
+        flags: c_int,
+        usehull: c_int,
+        ignore_pe: c_int,
+    ) -> *mut w2_b018::PmtraceFfi {
+        let h = host();
+        let (s, e) = (read_vec(start), read_vec(end));
+        let world = hull_for_usehull(h, usehull);
+        let tr = match world {
+            Some(w) => {
+                use w2_b074::PlayerHullWorld as _;
+                w.player_hull_trace(s, e)
+            }
+            None => w2_b074::Trace { fraction: 1.0, endpos: e, plane_normal: [0.0, 0.0, 1.0], allsolid: false, startsolid: false, ent: None },
+        };
+        client_bodies_fill(&mut h.client_pm_trace_scratch, &tr);
+        let _ = (flags, ignore_pe);
+        &mut h.client_pm_trace_scratch as *mut w2_b018::PmtraceFfi
+    }
+    extern "C" fn pm_random_long(low: i64, high: i64) -> i64 {
+        let h = host();
+        h.client_rng_state = h
+            .client_rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let span = (high - low).max(0) as u64;
+        low + ((h.client_rng_state >> 32) % (span + 1)) as i64
+    }
+    extern "C" fn pm_random_float(low: f32, high: f32) -> f32 {
+        let h = host();
+        h.client_rng_state = h
+            .client_rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let frac = ((h.client_rng_state >> 32) as f32) / (u32::MAX as f32);
+        low + frac * (high - low)
+    }
+    extern "C" fn pm_get_model_type(_mod: *mut c_void) -> c_int {
+        1 // mod_brush = 1 (BSP-мир)
+    }
+    static ZERO_CSTR: [u8; 1] = [0];
+    extern "C" fn pm_get_model_bounds(
+        _mod: *mut c_void,
+        mins: *mut f32,
+        maxs: *mut f32,
+    ) {
+        for (dst, v) in [(mins, [-16.0, -16.0, -36.0]), (maxs, [16.0, 16.0, 36.0])] {
+            if !dst.is_null() {
+                unsafe {
+                    *dst = v[0];
+                    *dst.add(1) = v[1];
+                    *dst.add(2) = v[2];
+                }
+            }
+        }
+    }
+    extern "C" fn pm_trace_model(
+        _pent: *mut c_void,
+        _start: *const f32,
+        _end: *const f32,
+        _trace: *mut c_void,
+    ) -> f32 {
+        1.0
+    }
+    extern "C" fn pm_com_file_size(name: *const c_char) -> c_int {
+        let h = host();
+        let n = if name.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned()
+        };
+        h.fs.load_file(&n, false).map(|v| v.len() as c_int).unwrap_or(-1)
+    }
+    extern "C" fn pm_com_load_file(
+        path: *const c_char,
+        _usehunk: c_int,
+        plength: *mut c_int,
+    ) -> *mut u8 {
+        let h = host();
+        let n = if path.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy().into_owned()
+        };
+        match h.fs.load_file(&n, false) {
+            Some(mut v) => {
+                if !plength.is_null() {
+                    unsafe { *plength = v.len() as c_int };
+                }
+                v.push(0);
+                Box::leak(v.into_boxed_slice()).as_mut_ptr()
+            }
+            None => {
+                if !plength.is_null() {
+                    unsafe { *plength = 0 };
+                }
+                std::ptr::null_mut()
+            }
+        }
+    }
+    extern "C" fn pm_memfgets(
+        mem_file: *mut u8,
+        file_size: c_int,
+        file_pos: *mut c_int,
+        buffer: *mut c_char,
+        buffer_size: c_int,
+    ) -> *mut c_char {
+        if mem_file.is_null() || file_pos.is_null() || buffer.is_null() {
+            return std::ptr::null_mut();
+        }
+        let pos = unsafe { *file_pos };
+        if pos < 0 || pos >= file_size {
+            return std::ptr::null_mut();
+        }
+        let data =
+            unsafe { std::slice::from_raw_parts(mem_file, file_size as usize) };
+        let mut end = pos as usize;
+        while end < data.len() && data[end] != b'\n' {
+            end += 1;
+        }
+        if end < data.len() {
+            end += 1; // включить '\n'
+        }
+        let n = ((end - pos as usize) as c_int).min(buffer_size - 1).max(0) as usize;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr().add(pos as usize), buffer as *mut u8, n);
+            *buffer.add(n) = 0;
+            *file_pos = end as c_int;
+        }
+        buffer
+    }
+    extern "C" fn pm_play_sound(
+        _channel: c_int,
+        _sample: *const c_char,
+        _volume: f32,
+        _attenuation: f32,
+        _flags: c_int,
+        _pitch: c_int,
+    ) {
+    }
+    extern "C" fn pm_trace_texture(_ground: c_int, _vstart: *const f32, _vend: *const f32) -> *const c_char {
+        EMPTY_CSTR.as_ptr() as *const c_char
+    }
+    extern "C" fn pm_playback_event_full(
+        _flags: c_int,
+        _clientindex: c_int,
+        _eventindex: u16,
+        _delay: f32,
+        _origin: *const f32,
+        _angles: *const f32,
+        _fparam1: f32,
+        _fparam2: f32,
+        _iparam1: c_int,
+        _iparam2: c_int,
+        _bparam1: c_int,
+        _bparam2: c_int,
+    ) {
+    }
+    extern "C" fn pm_get_model_bounds_unused() {
+        let _ = ZERO_CSTR;
+    }
+
+    /// Заполнить callback-поля playermove-зеркала телами pm_bodies.
+    pub fn install_callbacks(pm: &mut w2_b018::PlayermoveFfi) {
+        pm.pm_info_value_for_key = pm_info_value_for_key as usize;
+        pm.pm_particle = pm_particle as usize;
+        pm.pm_test_player_position = pm_test_player_position as usize;
+        pm.con_nprintf = con_printf_plain as usize;
+        pm.con_dprintf = con_printf_plain as usize;
+        pm.con_printf = con_printf_plain as usize;
+        pm.sys_float_time = sys_float_time as usize;
+        pm.pm_stuck_touch = pm_stuck_touch as usize;
+        pm.pm_point_contents = pm_point_contents as usize;
+        pm.pm_true_point_contents = pm_true_point_contents as usize;
+        pm.pm_hull_point_contents = pm_hull_point_contents as usize;
+        pm.pm_player_trace = pm_player_trace as usize;
+        pm.pm_trace_line = pm_trace_line as usize;
+        pm.random_long = pm_random_long as usize;
+        pm.random_float = pm_random_float as usize;
+        pm.pm_get_model_type = pm_get_model_type as usize;
+        pm.pm_get_model_bounds = pm_get_model_bounds as usize;
+        pm.pm_hull_for_bsp = pm_hull_for_bsp as usize;
+        pm.pm_trace_model = pm_trace_model as usize;
+        pm.com_file_size = pm_com_file_size as usize;
+        pm.com_load_file = pm_com_load_file as usize;
+        pm.com_free_file = com_free_file_plain as usize;
+        pm.memfgets = pm_memfgets as usize;
+        pm.pm_play_sound = pm_play_sound as usize;
+        pm.pm_trace_texture = pm_trace_texture as usize;
+        pm.pm_playback_event_full = pm_playback_event_full as usize;
+        pm.pm_player_trace_ex = pm_player_trace as usize;
+        pm.pm_test_player_position_ex = pm_test_player_position as usize;
+        pm.pm_trace_line_ex = pm_trace_line as usize;
+        pm.pm_trace_surface = pm_trace_surface_null as usize;
+    }
+    extern "C" fn con_printf_plain(_fmt: *const c_char) {}
+    extern "C" fn sys_float_time() -> f64 {
+        host().cl_game.realtime
+    }
+    extern "C" fn com_free_file_plain(_buffer: *mut c_void) {}
+    extern "C" fn pm_hull_for_bsp(_pe: *mut c_void, offset: *mut f32) -> *mut c_void {
+        if !offset.is_null() {
+            unsafe {
+                *offset = 0.0;
+                *offset.add(1) = 0.0;
+                *offset.add(2) = 0.0;
+            }
+        }
+        let h = host();
+        let uh = h
+            .cl_game
+            .client_pmove
+            .as_ref()
+            .map(|p| p.usehull)
+            .unwrap_or(0);
+        match hull_for_usehull(h, uh) {
+            Some(w) => {
+                let off = w.offset();
+                if !offset.is_null() {
+                    unsafe {
+                        *offset = off[0];
+                        *offset.add(1) = off[1];
+                        *offset.add(2) = off[2];
+                    }
+                }
+                // hull_t* — наш BspHullData-зеркал нет; отдаём указатель
+                // на сам мир (клиент использует его как непрозрачный hull*).
+                w as *const w2_b074::BspHullWorld as *mut c_void
+            }
+            None => std::ptr::null_mut(),
+        }
+    }
+    extern "C" fn pm_trace_surface_null(_ground: c_int, _vstart: *const f32, _vend: *const f32) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+}
+
 /// Зеркало `cvar_t` (common/cvardef.h:29-36) для pfnRegisterVariable/
 /// pfnGetCvarPointer: клиент хранит указатель и читает name/string/value.
 #[repr(C)]
@@ -5769,6 +6231,79 @@ mod client_bodies {
         // Буферы COM_LoadFile текут на процесс (как usehunk в C) — free no-op.
     }
 
+    fn read_vec(p: *const f32) -> [f32; 3] {
+        if p.is_null() {
+            [0.0; 3]
+        } else {
+            unsafe { [*p, *p.add(1), *p.add(2)] }
+        }
+    }
+    fn hull_for_usehull(h: &RealClientHost, usehull: i32) -> Option<&w2_b074::BspHullWorld> {
+        // Как pm_bodies::hull_for_usehull: PM_HullForBsp (pm_trace.c:121-135)
+        // по C usehull (pm_defs.h:122) — точка только для 2, остальное бокс.
+        match usehull {
+            2 => h.client_hull0.as_ref().or(h.client_hull1.as_ref()),
+            _ => h.client_hull1.as_ref().or(h.client_hull0.as_ref()),
+        }
+    }
+    fn fill_pm_trace(out: &mut w2_b018::PmtraceFfi, tr: &w2_b074::Trace) {
+        *out = w2_b018::PmtraceFfi {
+            allsolid: tr.allsolid as i32,
+            startsolid: tr.startsolid as i32,
+            inopen: 1,
+            inwater: 0,
+            fraction: tr.fraction,
+            endpos: tr.endpos,
+            plane_normal: tr.plane_normal,
+            plane_dist: tr.plane_normal[0] * tr.endpos[0]
+                + tr.plane_normal[1] * tr.endpos[1]
+                + tr.plane_normal[2] * tr.endpos[2],
+            ent: tr.ent.map(|e| e as i32 + 1).unwrap_or(0),
+            ..Default::default()
+        };
+    }
+
+    /// `pfnPM_PointContents(p, truecontents)`: содержимое точки по hull0.
+    extern "C" fn pm_point_contents(p: *const f32, truecontents: *mut c_int) -> c_int {
+        let h = host();
+        let pt = read_vec(p);
+        let c = match h.client_hull0.as_ref() {
+            Some(w) => {
+                use w2_b074::PlayerHullWorld as _;
+                w.player_hull_contents(pt)
+            }
+            None => w2_b018::CONTENTS_EMPTY,
+        };
+        if !truecontents.is_null() {
+            unsafe { *truecontents = c };
+        }
+        c
+    }
+
+    /// `pfnPM_TraceLine(start, end, flags, usehull, ignore_pe)`:
+    /// трейс по hull_for_usehull(usehull) в C pmove-семантике (движок на
+    /// время трейса кладёт параметр в pmove->usehull, cl_pmove.c:605-606).
+    extern "C" fn pm_trace_line(
+        start: *const f32,
+        end: *const f32,
+        _flags: c_int,
+        usehull: c_int,
+        _ignore_pe: c_int,
+    ) -> *mut w2_b018::PmtraceFfi {
+        let h = host();
+        let (s, e) = (read_vec(start), read_vec(end));
+        let world = hull_for_usehull(h, usehull);
+        let tr = match world {
+            Some(w) => {
+                use w2_b074::PlayerHullWorld as _;
+                w.player_hull_trace(s, e)
+            }
+            None => w2_b074::Trace { fraction: 1.0, endpos: e, plane_normal: [0.0, 0.0, 1.0], allsolid: false, startsolid: false, ent: None },
+        };
+        fill_pm_trace(&mut h.client_pm_trace_scratch, &tr);
+        &mut h.client_pm_trace_scratch as *mut w2_b018::PmtraceFfi
+    }
+
     /// Снимок таблицы с живыми телами (для патча копий в DLL).
     pub fn snapshot_table(t: &[usize; w2_b018::CL_ENGFUNC_WORDS]) -> [usize; w2_b018::CL_ENGFUNC_WORDS] {
         let mut out = *t;
@@ -5819,6 +6354,9 @@ mod client_bodies {
         set(t, 105, get_client_old_time as *const () as *const ());
         set(t, 106, get_gravity as *const () as *const ());
         set(t, 121, cvar_set as *const () as *const ());
+        // PM_TraceLine (59) / PM_PointContents (57) поверх BSP-халлов.
+        set(t, 57, pm_point_contents as *const () as *const ());
+        set(t, 59, pm_trace_line as *const () as *const ());
     }
 }
 
@@ -5904,6 +6442,228 @@ impl RealClientHost {
                 w3_b081::dlclose_native(oh);
             }
         }
+    }
+
+    /// Подготовить playermove-зеркало: movevars по умолчанию C-движка,
+    /// player_mins/maxs из HUD_GetHullBounds (или дефолт HL), callback-поля.
+    pub fn setup_client_pmove(&mut self) {
+        if self.cl_game.client_pmove.is_none() {
+            let mut mv = Box::new(w2_b018::MovevarsFfi::default());
+            mv.gravity = self.cvars.variable_value("sv_gravity").max(0.0);
+            if mv.gravity == 0.0 {
+                mv.gravity = 800.0;
+            }
+            mv.friction = self.cvars.variable_value("sv_friction");
+            if mv.friction == 0.0 {
+                mv.friction = 4.0;
+            }
+            mv.stopspeed = self.cvars.variable_value("sv_stopspeed");
+            if mv.stopspeed == 0.0 {
+                mv.stopspeed = 75.0;
+            }
+            mv.maxspeed = self.cvars.variable_value("sv_maxvelocity");
+            if mv.maxspeed == 0.0 {
+                mv.maxspeed = 270.0;
+            }
+            self.cl_game.client_movevars = Some(mv);
+            let mut pm = w2_b018::PlayermoveFfi::new_zeroed();
+            pm.movevars = self
+                .cl_game
+                .client_movevars
+                .as_ref()
+                .map(|b| b.as_ref() as *const w2_b018::MovevarsFfi)
+                .unwrap_or(std::ptr::null());
+            pm_bodies::install_callbacks(&mut pm);
+            // Дефолтные халлы движка (Mod_SetupHulls, engine/common/model.c:
+            // 50-65), индекс = C pmove usehull (pm_defs.h:122):
+            // [0] стоя, [1] присед, [2] точка (нули), [3] большой.
+            pm.player_mins[0] = [-16.0, -16.0, -36.0];
+            pm.player_maxs[0] = [16.0, 16.0, 36.0];
+            pm.player_mins[1] = [-16.0, -16.0, -18.0];
+            pm.player_maxs[1] = [16.0, 16.0, 18.0];
+            pm.player_mins[3] = [-32.0, -32.0, -32.0];
+            pm.player_maxs[3] = [32.0, 32.0, 32.0];
+            pm.usehull = 0; // C standing
+            self.cl_game.client_pmove = Some(pm);
+        }
+        // Актуализировать player_mins/maxs из ClGame (HUD_GetHullBounds — ниже).
+        let (mins, maxs) = (
+            self.cl_game.player_mins,
+            self.cl_game.player_maxs,
+        );
+        // CL_SetSolidEntities (engine/client/cl_pmove.c:852-866): мир всегда
+        // physents[0]/visents[0], numphysent=numvisent=1. PM-код DLL ходит по
+        // physents[trace.ent] (PM_TouchTriggers) и ждёт индекс мира 0.
+        let world_model = self
+            .client_hull1
+            .as_ref()
+            .or(self.client_hull0.as_ref())
+            .map(|w| w as *const w2_b074::BspHullWorld as *mut std::ffi::c_void)
+            .unwrap_or(std::ptr::null_mut());
+        if let Some(pm) = self.cl_game.client_pmove.as_mut() {
+            for i in 0..4 {
+                if mins[i] != [0.0; 3] || maxs[i] != [0.0; 3] {
+                    pm.player_mins[i] = mins[i];
+                    pm.player_maxs[i] = maxs[i];
+                }
+            }
+            let mut world = w2_b018::PhysentFfi::default();
+            world.name[..5].copy_from_slice(b"world");
+            world.model = world_model;
+            world.solid = w2_b018::SOLID_BSP;
+            world.takedamage = 2; // DAMAGE_YES: CL_CopyEntityToPhysEnt, не-player
+            pm.physents[0] = world;
+            pm.visents[0] = world;
+            pm.numphysent = 1;
+            pm.numvisent = 1;
+            pm.nummoveent = 0;
+        }
+    }
+
+    /// Синхронизировать состояние клиента (origin/velocity/view_ofs/flags)
+    /// В playermove-зеркало перед HUD_PlayerMove (CL_SetupPMove минимум).
+    pub fn sync_client_pmove_in(&mut self, time_ms: f32, frametime: f32, usercmd: &w2_b018::UsercmdFfi) {
+        self.setup_client_pmove();
+        let pm = self.cl_game.client_pmove.as_mut().expect("setup done");
+        pm.time = time_ms;
+        pm.frametime = frametime;
+        pm.origin = self.player_state.origin;
+        pm.angles = usercmd.viewangles;
+        pm.oldangles = usercmd.viewangles;
+        pm.velocity = self.player_state.velocity;
+        pm.basevelocity = self.player_state.basevelocity;
+        pm.view_ofs = self.player_state.view_ofs;
+        pm.movedir = [0.0; 3];
+        pm.cmd = *usercmd;
+        // FL_* по const.h: FL_ONGROUND=(1<<9), FL_DUCKING=(1<<14).
+        const FL_ONGROUND: i32 = 1 << 9;
+        const FL_DUCKING: i32 = 1 << 14;
+        pm.flags = if self.player_state.onground { FL_ONGROUND } else { 0 };
+        if self.player_state.ducked {
+            pm.flags |= FL_DUCKING;
+        }
+        // Перевод usehull PlayerState (W2-B074 player_step: 1=стоя hull1,
+        // 3=присед hull3, 0=точка hull0, 2=большой hull2) -> C pmove usehull
+        // (pm_shared/pm_defs.h:122: 0=стоя, 1=присед, 2=точка; CL_SetupPMove
+        // cl_pmove.c:896 копирует ps->usehull напрямую в той же семантике).
+        pm.usehull = match self.player_state.usehull {
+            3 => 1,
+            0 => 2,
+            2 => 3,
+            _ => 0,
+        };
+        pm.onground = if self.player_state.onground { 0 } else { -1 };
+        // movetype держим WALK (3) как в серверном playerstate; если DLL
+        // сама выставила другой на прошлом шаге — не трогаем.
+        if pm.movetype == 0 {
+            pm.movetype = 3; // MOVETYPE_WALK
+        }
+        pm.maxspeed = self.cl_game.frame_maxspeed;
+        if pm.maxspeed <= 0.0 {
+            pm.maxspeed = 270.0;
+        }
+        pm.clientmaxspeed = pm.maxspeed;
+        pm.gravity = self
+            .cl_game
+            .client_movevars
+            .as_ref()
+            .map(|m| m.gravity)
+            .unwrap_or(800.0);
+        pm.friction = self
+            .cl_game
+            .client_movevars
+            .as_ref()
+            .map(|m| m.friction)
+            .unwrap_or(4.0);
+    }
+
+    /// Синхронизировать результат PM обратно в клиентское состояние.
+    pub fn sync_client_pmove_out(&mut self) {
+        let Some(pm) = self.cl_game.client_pmove.as_ref() else { return };
+        const FL_ONGROUND: i32 = 1 << 9;
+        const FL_DUCKING: i32 = 1 << 14;
+        self.player_state.origin = pm.origin;
+        self.player_state.velocity = pm.velocity;
+        self.player_state.basevelocity = pm.basevelocity;
+        self.player_state.view_ofs = pm.view_ofs;
+        // onground в pmove — индекс entity (0=мир), -1=в воздухе.
+        self.player_state.onground = pm.onground >= 0;
+        let _ = FL_ONGROUND;
+        self.player_state.ducked = pm.flags & FL_DUCKING != 0;
+        // Обратный перевод C pmove usehull -> PlayerState (см. sync-in;
+        // CL_FinishPMove cl_pmove.c:965 пишет pmove->usehull в ps напрямую).
+        self.player_state.usehull = match pm.usehull {
+            1 => 3,
+            2 => 0,
+            3 => 2,
+            _ => 1,
+        };
+        self.cl_game.refdef_viewangles = pm.angles;
+    }
+
+    /// Один живой `HUD_PlayerMove(pmove, server=false)` шаг:
+    /// sync-in → DLL → sync-out. Предусловия: handshake + setup.
+    pub fn client_player_move(&mut self, server: bool) -> i32 {
+        let addr = self
+            .cl_game
+            .client_dll_probe
+            .as_ref()
+            .and_then(|p| p.export_addrs.get("HUD_PlayerMove"))
+            .copied()
+            .unwrap_or(0);
+        if addr == 0 {
+            return -1;
+        }
+        self.patch_client_dll_copies_now();
+        let pm_ptr = self
+            .cl_game
+            .client_pmove
+            .as_ref()
+            .map(|b| b.as_ref() as *const w2_b018::PlayermoveFfi as *mut std::ffi::c_void)
+            .unwrap_or(std::ptr::null_mut());
+        if pm_ptr.is_null() {
+            return -1;
+        }
+        let f: unsafe extern "C" fn(*mut std::ffi::c_void, i32) =
+            unsafe { std::mem::transmute(addr) };
+        // SAFETY: addr — живой dlopen; pm в Box внутри ClGame.
+        unsafe { f(pm_ptr, server as i32) };
+        self.client_pm_steps += 1;
+        self.sync_client_pmove_out();
+        0
+    }
+
+    /// `CL_CreateMove` + `HUD_PlayerMove` один шаг (как CL_ProcessIMove):
+    /// клиент заполняет usercmd из кнопок аргументом, движок готовит
+    /// pmove и зовёт HUD_PlayerMove. Кнопки — из `buttons` (IN_ATTACK edge
+    /// считает клиент сам); msec из frametime.
+    pub fn client_create_move_and_step(
+        &mut self,
+        button_bits: u16,
+        frametime: f32,
+        viewangles: [f32; 3],
+    ) -> Result<w2_b018::UsercmdFfi, String> {
+        if !self.cl_game.client_dll_initialized {
+            return Err("client_create_move: dll not initialized".to_string());
+        }
+        self.patch_client_dll_copies_now();
+        let mut cmd = w2_b018::UsercmdFfi::default();
+        cmd.msec = (frametime * 1000.0).round().clamp(0.0, 255.0) as u8;
+        cmd.viewangles = viewangles;
+        cmd.buttons = button_bits;
+        // CL_CreateMove: клиент достраивает usercmd (velocity из кнопок).
+        self.cl_game.dll_create_move(frametime, &mut cmd, true);
+        if cmd.msec == 0 {
+            cmd.msec = (frametime * 1000.0).round().clamp(1.0, 255.0) as u8;
+        }
+        let time_ms = self.cl_game.time * 1000.0;
+        self.sync_client_pmove_in(time_ms, cmd.msec as f32 / 1000.0, &cmd);
+        let r = self.client_player_move(false);
+        if r != 0 {
+            return Err("client_create_move: HUD_PlayerMove export missing".to_string());
+        }
+        self.cl_game.client_prev_usercmd_buttons = cmd.buttons;
+        Ok(cmd)
     }
 
     /// `CL_LoadProgs` финал (cl_game.c:4109-4122): живые тела слотов →

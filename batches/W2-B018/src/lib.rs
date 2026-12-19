@@ -474,6 +474,295 @@ pub struct PhysEnt {
     pub solid: i32,
 }
 
+/// `usercmd_t` (common/usercmd.h:19-37) — зеркало для CL_CreateMove.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct UsercmdFfi {
+    pub lerp_msec: i16,
+    pub msec: u8,
+    pub _pad1: u8,
+    pub viewangles: vec3_t,
+    pub forwardmove: f32,
+    pub sidemove: f32,
+    pub upmove: f32,
+    pub lightlevel: u8,
+    pub buttons: u16,
+    pub impulse: u8,
+    pub weaponselect: u8,
+    pub impact_index: i32,
+    pub impact_position: vec3_t,
+}
+
+/// `movevars_t` (pm_shared/pm_movevars.h:15-50) — зеркало для pmove.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct MovevarsFfi {
+    pub gravity: f32,
+    pub stopspeed: f32,
+    pub maxspeed: f32,
+    pub spectatormaxspeed: f32,
+    pub accelerate: f32,
+    pub airaccelerate: f32,
+    pub wateraccelerate: f32,
+    pub friction: f32,
+    pub edgefriction: f32,
+    pub waterfriction: f32,
+    pub entgravity: f32,
+    pub bounce: f32,
+    pub stepsize: f32,
+    pub maxvelocity: f32,
+    pub zmax: f32,
+    pub waveheight: f32,
+    pub footsteps: i32,
+    pub skyname: [u8; 32],
+    pub rollangle: f32,
+    pub rollspeed: f32,
+    pub skycolor_r: f32,
+    pub skycolor_g: f32,
+    pub skycolor_b: f32,
+    pub skyvec_x: f32,
+    pub skyvec_y: f32,
+    pub skyvec_z: f32,
+    pub features: i32,
+    pub fog_settings: i32,
+    pub wateralpha: f32,
+    pub skydir_x: f32,
+    pub skydir_y: f32,
+    pub skydir_z: f32,
+    pub skyangle: f32,
+}
+impl Default for MovevarsFfi {
+    fn default() -> Self {
+        MovevarsFfi {
+            gravity: 800.0,
+            stopspeed: 75.0,
+            maxspeed: 270.0,
+            spectatormaxspeed: 320.0,
+            accelerate: 10.0,
+            airaccelerate: 10.0,
+            wateraccelerate: 10.0,
+            friction: 4.0,
+            edgefriction: 2.0,
+            waterfriction: 1.0,
+            entgravity: 1.0,
+            bounce: 1.0,
+            stepsize: 18.0,
+            maxvelocity: 2000.0,
+            zmax: 4096.0,
+            waveheight: 0.0,
+            footsteps: 1,
+            skyname: [0; 32],
+            rollangle: 2.0,
+            rollspeed: 200.0,
+            skycolor_r: 0.0,
+            skycolor_g: 0.0,
+            skycolor_b: 0.0,
+            skyvec_x: 0.0,
+            skyvec_y: 0.0,
+            skyvec_z: 1.0,
+            features: 0,
+            fog_settings: 0,
+            wateralpha: 1.0,
+            skydir_x: 0.0,
+            skydir_y: 0.0,
+            skydir_z: 0.0,
+            skyangle: 0.0,
+        }
+    }
+}
+
+/// `physent_t` (pm_defs.h:43-83) — зеркало для pmove массивов.
+/// Раскладка: name[32](0) player(32) origin(36..48) model*(48)
+/// studiomodel*(56) mins(64..76) maxs(76..88) info(88) angles(92..104)
+/// solid(104) skin(108) rendermode(112) frame(116) sequence(120)
+/// controller[4](124) blending[2](126) pad(128..132) movetype(132)
+/// takedamage(136) blooddecal(140) team(144) classnumber(148)
+/// iuser1..4(152..168) fuser1..4(168..184) vuser1(184)? — сверено с
+/// хедером; размер 208 для x64 (align 8).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct PhysentFfi {
+    pub name: [u8; 32],
+    pub player: i32,
+    pub origin: vec3_t,
+    pub model: *const std::ffi::c_void,
+    pub studiomodel: *const std::ffi::c_void,
+    pub mins: vec3_t,
+    pub maxs: vec3_t,
+    pub info: i32,
+    pub angles: vec3_t,
+    pub solid: i32,
+    pub skin: i32,
+    pub rendermode: i32,
+    pub frame: f32,
+    pub sequence: i32,
+    #[allow(dead_code)]
+    pub controller: [u8; 4],
+    #[allow(dead_code)]
+    pub blending: [u8; 2],
+    #[allow(dead_code)]
+    pub _pad_c: [u8; 2],
+    pub movetype: i32,
+    pub takedamage: i32,
+    pub blooddecal: i32,
+    pub team: i32,
+    pub classnumber: i32,
+    pub iuser1: i32,
+    pub iuser2: i32,
+    pub iuser3: i32,
+    pub iuser4: i32,
+    pub fuser1: f32,
+    pub fuser2: f32,
+    pub fuser3: f32,
+    pub fuser4: f32,
+    pub vuser1: vec3_t,
+    pub vuser2: vec3_t,
+    pub vuser3: vec3_t,
+    pub vuser4: vec3_t,
+}
+pub const MAX_PHYSENTS_FFI: usize = 600;
+pub const MAX_MOVEENTS_FFI: usize = 64;
+
+/// `pmtrace_t` (pmtrace.h:27-39) — зеркало результата трейсов:
+/// allsolid(0) startsolid(4) inopen(8) inwater(12) fraction(16)
+/// endpos(20..32) plane{normal(32..44),dist(44)} ent(48)
+/// deltavelocity(52..64) hitgroup(64) — размер 68 (align 4, без хвоста).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct PmtraceFfi {
+    pub allsolid: i32,
+    pub startsolid: i32,
+    pub inopen: i32,
+    pub inwater: i32,
+    pub fraction: f32,
+    pub endpos: vec3_t,
+    pub plane_normal: vec3_t,
+    pub plane_dist: f32,
+    pub ent: i32,
+    pub deltavelocity: vec3_t,
+    pub hitgroup: i32,
+}
+
+/// `playermove_t` (pm_defs.h:85-220) — зеркало gpMove для живого PM.
+/// Поля physents/moveents/visents/touchindex — массивы фиксированного
+/// размера, как в C (клиент пишет в них напрямую).
+#[derive(Debug)]
+#[repr(C)]
+pub struct PlayermoveFfi {
+    pub player_index: i32,
+    pub server: i32,
+    pub multiplayer: i32,
+    pub time: f32,
+    pub frametime: f32,
+    pub forward: vec3_t,
+    pub right: vec3_t,
+    pub up: vec3_t,
+    pub origin: vec3_t,
+    pub angles: vec3_t,
+    pub oldangles: vec3_t,
+    pub velocity: vec3_t,
+    pub movedir: vec3_t,
+    pub basevelocity: vec3_t,
+    pub view_ofs: vec3_t,
+    pub fl_duck_time: f32,
+    pub b_in_duck: i32,
+    pub fl_time_step_sound: i32,
+    pub i_step_left: i32,
+    pub fl_fall_velocity: f32,
+    pub punchangle: vec3_t,
+    pub fl_swim_time: f32,
+    pub fl_next_primary_attack: f32,
+    pub effects: i32,
+    pub flags: i32,
+    pub usehull: i32,
+    pub gravity: f32,
+    pub friction: f32,
+    pub oldbuttons: i32,
+    pub waterjumptime: f32,
+    pub dead: i32,
+    pub deadflag: i32,
+    pub spectator: i32,
+    pub movetype: i32,
+    pub onground: i32,
+    pub waterlevel: i32,
+    pub watertype: i32,
+    pub oldwaterlevel: i32,
+    pub sztexturename: [u8; 256],
+    pub chtexturetype: u8,
+    #[allow(dead_code)]
+    pub _pad_tex: [u8; 3],
+    pub maxspeed: f32,
+    pub clientmaxspeed: f32,
+    pub iuser1: i32,
+    pub iuser2: i32,
+    pub iuser3: i32,
+    pub iuser4: i32,
+    pub fuser1: f32,
+    pub fuser2: f32,
+    pub fuser3: f32,
+    pub fuser4: f32,
+    pub vuser1: vec3_t,
+    pub vuser2: vec3_t,
+    pub vuser3: vec3_t,
+    pub vuser4: vec3_t,
+    pub numphysent: i32,
+    pub physents: [PhysentFfi; MAX_PHYSENTS_FFI],
+    pub nummoveent: i32,
+    pub moveents: [PhysentFfi; MAX_MOVEENTS_FFI],
+    pub numvisent: i32,
+    pub visents: [PhysentFfi; MAX_PHYSENTS_FFI],
+    pub cmd: UsercmdFfi,
+    pub numtouch: i32,
+    pub touchindex: [PmtraceFfi; MAX_PHYSENTS_FFI],
+    pub physinfo: [u8; 256],
+    pub movevars: *const MovevarsFfi,
+    pub player_mins: [vec3_t; 4],
+    pub player_maxs: [vec3_t; 4],
+    pub pm_info_value_for_key: usize,
+    pub pm_particle: usize,
+    pub pm_test_player_position: usize,
+    pub con_nprintf: usize,
+    pub con_dprintf: usize,
+    pub con_printf: usize,
+    pub sys_float_time: usize,
+    pub pm_stuck_touch: usize,
+    pub pm_point_contents: usize,
+    pub pm_true_point_contents: usize,
+    pub pm_hull_point_contents: usize,
+    pub pm_player_trace: usize,
+    pub pm_trace_line: usize,
+    pub random_long: usize,
+    pub random_float: usize,
+    pub pm_get_model_type: usize,
+    pub pm_get_model_bounds: usize,
+    pub pm_hull_for_bsp: usize,
+    pub pm_trace_model: usize,
+    pub com_file_size: usize,
+    pub com_load_file: usize,
+    pub com_free_file: usize,
+    pub memfgets: usize,
+    pub runfuncs: i32,
+    #[allow(dead_code)]
+    pub _pad_runfuncs: [u8; 4],
+    pub pm_play_sound: usize,
+    pub pm_trace_texture: usize,
+    pub pm_playback_event_full: usize,
+    pub pm_player_trace_ex: usize,
+    pub pm_test_player_position_ex: usize,
+    pub pm_trace_line_ex: usize,
+    pub pm_trace_surface: usize,
+}
+impl PlayermoveFfi {
+    pub fn new_zeroed() -> Box<Self> {
+        let mut b = Box::new_uninit();
+        // SAFETY: тип plain-data, нулевая инициализация всего — валидна.
+        unsafe {
+            std::ptr::write_bytes(b.as_mut_ptr() as *mut u8, 0, std::mem::size_of::<Self>());
+            b.assume_init()
+        }
+    }
+}
+
 /// dedup: `event_info_t` (world.h) — обрезанно.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EventInfo {
@@ -822,7 +1111,8 @@ pub struct FogState {
 
 /// Объединённое состояние `clgame_static_t` + нужные куски `cl`/`cls`/`host`
 /// (client.h). Имена полей — как в C, где это возможно.
-#[derive(Debug, Clone)]
+/// Clone не выводим (PlayermoveFfi не Clone) — ручной impl ниже.
+#[derive(Debug)]
 pub struct ClGame {
     // clgame_static_t (client.h)
     pub h_instance: bool,
@@ -986,6 +1276,148 @@ pub struct ClGame {
     pub client_render_api: Option<Box<[usize; 132]>>,
     pub client_draw_funcs: Option<Box<[u8; 1024]>>,
     pub client_render_api_ready: bool,
+    // LIVE PMOVE (HUD_PlayerMoveInit/CL_CreateMove): gpMove-зеркало
+    // playermove_t (pm_defs.h) в Box — клиент пишет/читает поля напрямую.
+    pub client_pmove: Option<Box<PlayermoveFfi>>,
+    pub client_movevars: Option<Box<MovevarsFfi>>,
+    /// Зеркало предыдущего usercmd для edge-детекта в CL_CreateMove-обёртке.
+    pub client_prev_usercmd_buttons: u16,
+}
+
+impl Clone for ClGame {
+    fn clone(&self) -> Self {
+        // PlayermoveFfi/movevars в Box — клонируем только указатели-зеркала
+        // как новые нулевые (живой pmove не клонируется, как gpMove в C).
+        let mut c = Self::default();
+        c.h_instance = self.h_instance;
+        c.dll_funcs_present = self.dll_funcs_present.clone();
+        c.entities_present = self.entities_present;
+        c.entities = self.entities.clone();
+        c.static_entities_present = self.static_entities_present;
+        c.max_entities = self.max_entities;
+        c.max_remap_infos = self.max_remap_infos;
+        c.num_statics = self.num_statics;
+        c.mapname = self.mapname.clone();
+        c.itemspath = self.itemspath.clone();
+        c.gamefolder = self.gamefolder.clone();
+        c.game_version = self.game_version;
+        c.movevars_gravity = self.movevars_gravity;
+        c.cdtracks = self.cdtracks.clone();
+        c.sprites = self.sprites.clone();
+        c.load_sequence = self.load_sequence;
+        c.msg = self.msg.clone();
+        c.events_hooked = self.events_hooked.clone();
+        c.titles = self.titles.clone();
+        c.ds = self.ds.clone();
+        c.fade = self.fade;
+        c.shake = self.shake.clone();
+        c.center_print = self.center_print.clone();
+        c.scr_info = self.scr_info.clone();
+        c.net_requests = self.net_requests.clone();
+        c.viewent = self.viewent;
+        c.pmove_usehull = self.pmove_usehull;
+        c.pmove_physents = self.pmove_physents.clone();
+        c.pmove_visents = self.pmove_visents.clone();
+        c.pmove_numphysent = self.pmove_numphysent;
+        c.pmove_numvisent = self.pmove_numvisent;
+        c.player_mins = self.player_mins;
+        c.player_maxs = self.player_maxs;
+        c.mtime0 = self.mtime0;
+        c.lerp_frac = self.lerp_frac;
+        c.thirdperson = self.thirdperson;
+        c.maxclients = self.maxclients;
+        c.playernum = self.playernum;
+        c.players = self.players.clone();
+        c.time = self.time;
+        c.oldtime = self.oldtime;
+        c.serverinfo = self.serverinfo.clone();
+        c.predicted_usehull = self.predicted_usehull;
+        c.predicted_viewofs = self.predicted_viewofs;
+        c.frame_view_ofs = self.frame_view_ofs;
+        c.frame_physinfo = self.frame_physinfo.clone();
+        c.frame_maxspeed = self.frame_maxspeed;
+        c.frame_deadflag = self.frame_deadflag;
+        c.frame_flags = self.frame_flags;
+        c.frame_latency = self.frame_latency;
+        c.is_predicted = self.is_predicted;
+        c.video_prepped = self.video_prepped;
+        c.sound_index = self.sound_index.clone();
+        c.model_precache = self.model_precache.clone();
+        c.event_queue = self.event_queue.clone();
+        c.refdef_viewangles = self.refdef_viewangles;
+        c.cl_viewangles = self.cl_viewangles;
+        c.refdef_vieworg = self.refdef_vieworg;
+        c.refdef_crosshairangle = self.refdef_crosshairangle;
+        c.refdef_viewentity = self.refdef_viewentity;
+        c.refdef_paused = self.refdef_paused;
+        c.refdef_intermission = self.refdef_intermission;
+        c.refdef_viewport = self.refdef_viewport;
+        c.cls_state = self.cls_state;
+        c.draw_changelevel = self.draw_changelevel;
+        c.demo_recording = self.demo_recording;
+        c.demo_playback = self.demo_playback;
+        c.timedemo = self.timedemo;
+        c.packet_entities_count = self.packet_entities_count;
+        c.packet_loss = self.packet_loss;
+        c.netchan_rate = self.netchan_rate;
+        c.netchan_connect_time = self.netchan_connect_time;
+        c.netchan_remote = self.netchan_remote.clone();
+        c.net_local = self.net_local.clone();
+        c.loading_bar_tex = self.loading_bar_tex;
+        c.loading_bar_id = self.loading_bar_id;
+        c.pause_icon = self.pause_icon;
+        c.fill_image_id = self.fill_image_id;
+        c.default_texture = self.default_texture;
+        c.credits_font = self.credits_font.clone();
+        c.frametime = self.frametime;
+        c.realtime = self.realtime;
+        c.window_center_x = self.window_center_x;
+        c.window_center_y = self.window_center_y;
+        c.scr_width_v = self.scr_width_v;
+        c.scr_height_v = self.scr_height_v;
+        c.scr_centertime = self.scr_centertime;
+        c.scr_loading = self.scr_loading;
+        c.mempool_present = self.mempool_present;
+        c.hud_scale = self.hud_scale;
+        c.cl_crosshair = self.cl_crosshair;
+        c.allow_levelshots = self.allow_levelshots;
+        c.hud_utf8 = self.hud_utf8;
+        c.m_ignore = self.m_ignore;
+        c.con_fontsize = self.con_fontsize;
+        c.sprite_nearest = self.sprite_nearest;
+        c.menu_scr_width = self.menu_scr_width;
+        c.menu_scr_height = self.menu_scr_height;
+        c.hud = self.hud.clone();
+        c.weaponstarttime = self.weaponstarttime;
+        c.weaponseq = self.weaponseq;
+        c.viewent_animtime = self.viewent_animtime;
+        c.viewent_prevanimtime = self.viewent_prevanimtime;
+        c.viewent_sequencetime = self.viewent_sequencetime;
+        c.prev_buttons = self.prev_buttons;
+        c.weapon_attacking = self.weapon_attacking;
+        c.weapon_idle_seq = self.weapon_idle_seq;
+        c.weapon_fire_seq = self.weapon_fire_seq;
+        c.viewent_effects = self.viewent_effects;
+        c.crosshair = self.crosshair.clone();
+        c.text_channels = self.text_channels.clone();
+        c.text_buffers = self.text_buffers.clone();
+        c.msg_auto_index = self.msg_auto_index;
+        c.fog = self.fog.clone();
+        c.last_host_error = self.last_host_error.clone();
+        c.last_warning = self.last_warning.clone();
+        c.checkparm_buf = self.checkparm_buf.clone();
+        c.client_dll_probe = self.client_dll_probe.clone();
+        c.client_dll_initialized = self.client_dll_initialized;
+        c.client_engfuncs = self.client_engfuncs.clone();
+        c.client_render_api = self.client_render_api.clone();
+        c.client_draw_funcs = self.client_draw_funcs.clone();
+        c.client_render_api_ready = self.client_render_api_ready;
+        if let Some(mv) = self.client_movevars.as_ref() {
+            c.client_movevars = Some(Box::new(**mv));
+        }
+        c.client_prev_usercmd_buttons = self.client_prev_usercmd_buttons;
+        c
+    }
 }
 
 impl Default for ClGame {
@@ -1118,6 +1550,9 @@ impl Default for ClGame {
             client_render_api: None,
             client_draw_funcs: None,
             client_render_api_ready: false,
+            client_pmove: None,
+            client_movevars: None,
+            client_prev_usercmd_buttons: 0,
         }
     }
 }
@@ -3130,6 +3565,65 @@ impl ClGame {
         let r = unsafe { f(CL_RENDER_INTERFACE_VERSION_ORG, rp, dp) };
         self.client_render_api_ready = r != 0;
         Ok(self.client_render_api_ready)
+    }
+
+    /// `HUD_GetHullBounds(hullnum, mins, maxs)` (cdll_exp.h): клиент
+    /// сообщает халлы мода. Возвращает true, если экспортирован.
+    pub fn dll_get_hull_bounds(&mut self, hullnum: i32, mins: &mut vec3_t, maxs: &mut vec3_t) -> bool {
+        let addr = self
+            .client_dll_probe
+            .as_ref()
+            .and_then(|p| p.export_addrs.get("HUD_GetHullBounds"))
+            .copied()
+            .unwrap_or(0);
+        if addr == 0 {
+            return false;
+        }
+        let f: unsafe extern "C" fn(i32, *mut f32, *mut f32) -> i32 =
+            unsafe { std::mem::transmute(addr) };
+        let r = unsafe { f(hullnum, mins.as_mut_ptr(), maxs.as_mut_ptr()) };
+        r != 0
+    }
+
+    /// `CL_CreateMove(frametime, cmd, active)` (cdll_exp.h:39): клиент
+    /// заполняет usercmd из ввода. Возвращает true при живом экспорте.
+    pub fn dll_create_move(&mut self, frametime: f32, cmd: &mut UsercmdFfi, active: bool) -> bool {
+        let addr = self
+            .client_dll_probe
+            .as_ref()
+            .and_then(|p| p.export_addrs.get("CL_CreateMove"))
+            .copied()
+            .unwrap_or(0);
+        if addr == 0 {
+            return false;
+        }
+        let f: unsafe extern "C" fn(f32, *mut UsercmdFfi, i32) =
+            unsafe { std::mem::transmute(addr) };
+        // SAFETY: addr — живой dlopen; cmd — стековая структура вызывающего.
+        unsafe { f(frametime, cmd as *mut UsercmdFfi, active as i32) };
+        true
+    }
+
+    /// `HUD_PlayerMoveInit(pmove)` (cdll_exp.h:32).
+    pub fn dll_player_move_init(&mut self) -> bool {
+        let addr = self
+            .client_dll_probe
+            .as_ref()
+            .and_then(|p| p.export_addrs.get("HUD_PlayerMoveInit"))
+            .copied()
+            .unwrap_or(0);
+        let pm_ptr = self
+            .client_pmove
+            .as_ref()
+            .map(|b| b.as_ref() as *const PlayermoveFfi as *mut std::ffi::c_void)
+            .unwrap_or(std::ptr::null_mut());
+        if addr == 0 || pm_ptr.is_null() {
+            return false;
+        }
+        let f: unsafe extern "C" fn(*mut std::ffi::c_void) =
+            unsafe { std::mem::transmute(addr) };
+        unsafe { f(pm_ptr) };
+        true
     }
 
     /// Вызов экспорта `HUD_Init` (dllFuncs.pfnInit, cl_game.c:4122).
