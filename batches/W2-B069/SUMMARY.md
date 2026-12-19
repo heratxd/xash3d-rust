@@ -393,3 +393,33 @@ live counters: server_activate=1 client_connect=1 server_commands=44 server_exec
 - Variadic-слоты (Alert/ServerPrint/ClientPrintf/ClientCommand/EngineFprintf) пишут сырой format без подстановки аргументов.
 - `pfnServerExecute` не исполняет очередь (консоль — периметр интегратора); `net_messages` не уходят в сеть (нет подключений).
 - `pfnRunPlayerMove`→0, `pfnLoadFileForMe`/`pfnChangeLevel`/`pfnMoveToOrigin` остались стабами.
+
+## REMAINING audit+fix (2026-12-19)
+
+Инвентарь: `grep todo!/unimplemented! src` = 0; живые стабы — 8 слотов
+handshake-таблицы (6/7/8/11/95/96/97/98), которые spawn-install не патчил.
+Закрыто телами поверх `SpawnState` (install ставит их в обе таблицы):
+- `pfnChangeLevel`(6) — гейты C дословно + очередь `changelevel …`
+  (`change_level_last_spawncount/next_time/host_realtime/background`;
+  spawncount здесь = `max_entities` — точного поля нет, интегратору
+  заменить источником при склейке).
+- `pfnGetSpawnParms`(7)/`pfnSaveSpawnParms`(8) — C = Host_Error obsolete;
+  здесь честно счётчик+лог `alert_log` вместо аборта (фатальность —
+  решение живого мира).
+- `pfnMoveToOrigin`(11) — валидации `SV_IsValidEdict`/`!goal` (лог warn),
+  журнал `move_to_origin_log`. Сама `SV_MoveToOrigin` (Step/Fly) — физика
+  движка, REMAINING интегратору.
+- `COM_LoadFileForMe`(95)/`COM_FreeFile`(96) — по `vfs_files`: hit =
+  malloc-копия+`len`, free только своих указателей (`load_file_allocs`);
+  пустое имя/miss = NULL+`len=0` как C. Реальный FS — интегратор.
+- `pfnEndSection`(97) — `oem_end_credits` → лог Host_Credits (dedicated.c
+  там пустой), иначе очередь `endgame "…"`.
+- `COM_CompareFileTime`(98) — по `vfs_times` (FS_FileTime): оба есть →
+  -1/0/1 + возврат 1, иначе 0.
++1 тест `remaining_audit_slots_live_on_spawn_state` (8 слотов ≠ стабы,
+VFS hit/miss/free, compare, гейт changelevel, журнал, счётчики).
+Осталось (интегратор): тела трейсов `write_flat_trace` (BSP), исполнение
+`pfnServerExecute`-очереди, `pfnRunPlayerMove`→0 (PM), variadic-подстановка,
+реальный FS вместо `vfs_*`, физика MoveToOrigin.
+Проверка: `CS16_DIR=/home/heratxd/cs16base CARGO_TARGET_DIR=/tmp/opencode/rt-b069rem3 cargo test` —
+**21 passed; 0 failed; 0 ignored** (+0 doc).
