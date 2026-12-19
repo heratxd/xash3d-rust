@@ -168,7 +168,22 @@ pub const DPLANE_SIZE: u32 = 20; // sizeof(dplane_t): vec3 + float + int
 
 // прочее
 pub const CONTENTS_NONE: c_int = 0;
+pub const CONTENTS_EMPTY: c_int = -1;
 pub const CONTENTS_SOLID: c_int = -2;
+pub const CONTENTS_WATER: c_int = -3;
+pub const CONTENTS_SLIME: c_int = -4;
+pub const CONTENTS_LAVA: c_int = -5;
+pub const CONTENTS_SKY: c_int = -6;
+/// `SURF_PLANEBACK` (bspfile.h): грань обращена против нормали плоскости.
+pub const SURF_PLANEBACK: c_int = 1 << 1;
+pub const SOLID_TRIGGER: c_int = 1;
+pub const SOLID_BBOX: c_int = 2;
+pub const SOLID_SLIDEBOX: c_int = 3;
+
+/// Вода ли это по листовому contents (C: WATER/SLIME/LAVA — fInWater).
+pub fn is_water_contents(contents: c_int) -> bool {
+    matches!(contents, CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA)
+}
 pub const MOVE_NORMAL: c_int = 0;
 pub const WALKMOVE_NORMAL: c_int = 0;
 pub const WALKMOVE_WORLDONLY: c_int = 1;
@@ -2469,6 +2484,18 @@ pub struct SpawnState {
     pub trace_texture_names: Vec<(usize, String)>,
 }
 
+/// Одна грань world-модели для `SV_TraceTexture`: плоскость с учётом
+/// стороны (`SURF_PLANEBACK` разворачивает normal/dist), имя текстуры
+/// (texinfo → textures) и полигон грани (вершины по surfedges; пуст —
+/// только плоскость, проверка попадания в полигон пропускается).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BspTexSurface {
+    pub plane_normal: Vec3,
+    pub plane_dist: f32,
+    pub texture_name: String,
+    pub verts: Vec<Vec3>,
+}
+
 /// Мир для BSP-трейсов поверх public API W2-B074 (`BspHullWorld`,
 /// порт `PM_RecursiveHullCheck`) — сам W2-B074 не редактируется.
 /// Hull0 — точка (trace_line, glob). Hull1 — бокс игрока
@@ -2483,7 +2510,73 @@ pub struct BspWorldHulls {
     /// Имена текстур по texinfo-индексу (для pfnTraceTexture; пусто =
     /// данных нет → пустая строка).
     pub texinfo_names: Vec<String>,
+    /// Грани world-сабмодели (`submodels[0].firstface..+numfaces`):
+    /// plane/texinfo/текстура/полигон — источник `SV_TraceTexture`.
+    /// Пусто = данных нет → пустая строка честно.
+    pub tex_surfaces: Vec<BspTexSurface>,
 }
+/// Эпсилон расстояния точки попадания до плоскости грани для
+/// `SV_TraceTexture` (hull-трейс останавливается на плоскости с
+/// DIST_EPSILON-отступом; 1.0u покрывает его с запасом, но не хватает
+/// соседних параллельных граней вплотную — те режет полигон).
+pub const TEX_PLANE_EPS: f32 = 1.0;
+
+/// Точка внутри (простого) полигона грани: проекция на плоскость,
+/// отбрасывается доминантная ось нормали; чёт-нечёт (ray cast) плюс
+/// попадание на ребро = внутри. Грани BSP — выпуклые/простые, этого
+/// достаточно; вырожденные (<3 вершин) — false (плоскостной фолбэк).
+fn point_in_face_poly(verts: &[Vec3], normal: &Vec3, p: Vec3) -> bool {
+    if verts.len() < 3 { return false; }
+    let an = [normal[0].abs(), normal[1].abs(), normal[2].abs()];
+    let drop = if an[0] >= an[1] && an[0] >= an[2] { 0 } else if an[1] >= an[2] { 1 } else { 2 };
+    let idx: Vec<usize> = (0..3).filter(|&i| i != drop).collect();
+    let (ia, ib) = (idx[0], idx[1]);
+    let (px, py) = (p[ia], p[ib]);
+    let mut inside = false;
+    let n = verts.len();
+    for i in 0..n {
+        let v1 = verts[i];
+        let v2 = verts[(i + 1) % n];
+        let (x1, y1, x2, y2) = (v1[ia], v1[ib], v2[ia], v2[ib]);
+        // На ребре (с допуском) — внутри.
+        let cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1);
+        let seg_len2 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+        if seg_len2 > 0.0 && cross.abs() <= 1e-3 * seg_len2.sqrt()
+            && px >= x1.min(x2) - 1e-3 && px <= x1.max(x2) + 1e-3
+            && py >= y1.min(y2) - 1e-3 && py <= y1.max(y2) + 1e-3 {
+            return true;
+        }
+        if (y1 > py) != (y2 > py) {
+            let xint = x1 + (py - y1) * (x2 - x1) / (y2 - y1);
+            if px < xint { inside = !inside; }
+        }
+    }
+    inside
+}
+
+/// Slab-entry сегмента в AABB (зеркало W2-B064 `seg_aabb_entry`):
+/// `(t, axis)` ближайшей входной грани, t∈[0,1] (0 = старт внутри).
+pub fn seg_aabb_entry_axis(from: Vec3, to: Vec3, mins: Vec3, maxs: Vec3) -> Option<(f32, usize)> {
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    let mut axis = 0usize;
+    for i in 0..3 {
+        let d = to[i] - from[i];
+        if d == 0.0 {
+            if from[i] < mins[i] || from[i] > maxs[i] { return None; }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (mins[i] - from[i]) * inv;
+            let mut t1 = (maxs[i] - from[i]) * inv;
+            if t0 > t1 { std::mem::swap(&mut t0, &mut t1); }
+            if t0 > tmin { tmin = t0; axis = i; }
+            if t1 < tmax { tmax = t1; }
+            if tmin > tmax { return None; }
+        }
+    }
+    Some((tmin, axis))
+}
+
 impl BspWorldHulls {
     /// Из загруженного `BrushModel` (W2-B054 public API): hulls[0]/[1]
     /// clipnodes (hull0 — Mod_MakeHull0), firstclipnode =
@@ -2513,7 +2606,42 @@ impl BspWorldHulls {
             .iter()
             .map(|t| model.textures.get(t.texture).map(|x| x.name.clone()).unwrap_or_default())
             .collect();
-        Self { hull0, hull1, texinfo_names }
+        // Грани world-модели: faces[firstface..firstface+numfaces]
+        // сабмодели 0 (W2-B054 MSurface {plane, texinfo, flags}).
+        let tex_surfaces: Vec<BspTexSurface> = {
+            let (first, num) = model
+                .submodels
+                .first()
+                .map(|s| (s.firstface.max(0) as usize, s.numfaces.max(0) as usize))
+                .unwrap_or((0, 0));
+            let mut out = Vec::with_capacity(num.min(model.surfaces.len()));
+            for surf in model.surfaces.iter().skip(first).take(num) {
+                let Some(pl) = model.planes.get(surf.plane) else { continue };
+                let name = texinfo_names.get(surf.texinfo).cloned().unwrap_or_default();
+                if name.is_empty() { continue; }
+                let back = surf.flags & w2_b054::SURF_PLANEBACK != 0;
+                let (nrm, dst) = if back {
+                    ([-pl.normal[0], -pl.normal[1], -pl.normal[2]], -pl.dist)
+                } else {
+                    (pl.normal, pl.dist)
+                };
+                let mut verts = Vec::new();
+                for k in 0..surf.numedges.max(0) as usize {
+                    let Some(&se) = model.surfedges.get(surf.firstedge as usize + k) else { break };
+                    let vidx = if se >= 0 {
+                        model.edges.get(se as usize).map(|e| e.v[0] as usize)
+                    } else {
+                        model.edges.get((-se) as usize).map(|e| e.v[1] as usize)
+                    };
+                    if let Some(p) = vidx.and_then(|i| model.vertexes.get(i)) {
+                        verts.push(p.position);
+                    }
+                }
+                out.push(BspTexSurface { plane_normal: nrm, plane_dist: dst, texture_name: name, verts });
+            }
+            out
+        };
+        Self { hull0, hull1, texinfo_names, tex_surfaces }
     }
     fn world_for(&self, hull_number: c_int) -> w2_b074::BspHullWorld {
         // C pfnTraceHull: hullNumber вне 0..=3 -> 0. Здесь: 1 -> hull1,
@@ -2531,19 +2659,24 @@ impl BspWorldHulls {
         let w = self.world_for(0);
         w.player_hull_contents(pos)
     }
+    /// fInWater по точке конца: contents hull0 в WATER/SLIME/LAVA.
+    fn enrich_inwater(&self, mut out: BspTraceOut) -> BspTraceOut {
+        out.inwater = is_water_contents(self.point_contents(out.endpos));
+        out
+    }
     /// Трейс линии по hull0 (нулевой бокс): fraction/endpos/plane/…
     pub fn trace_line(&self, v1: Vec3, v2: Vec3) -> BspTraceOut {
         use w2_b074::PlayerHullWorld;
         let w = self.world_for(0);
         let tr = w.player_hull_trace(v1, v2);
-        BspTraceOut::from_world_trace(&tr)
+        self.enrich_inwater(BspTraceOut::from_world_trace(&tr))
     }
     /// Трейс боксом по hull k (`SV_Move` с mins/maxs халла).
     pub fn trace_hull(&self, v1: Vec3, v2: Vec3, hull_number: c_int) -> BspTraceOut {
         use w2_b074::PlayerHullWorld;
         let w = self.world_for(hull_number);
         let tr = w.player_hull_trace(v1, v2);
-        BspTraceOut::from_world_trace(&tr)
+        self.enrich_inwater(BspTraceOut::from_world_trace(&tr))
     }
     /// Трейс боксом mins/maxs (TraceMonsterHull / TraceToss-шаги).
     pub fn trace_box(&self, v1: Vec3, v2: Vec3, mins: Vec3, maxs: Vec3) -> BspTraceOut {
@@ -2558,17 +2691,32 @@ impl BspWorldHulls {
         };
         let w = w2_b074::BspHullWorld::new(hull, player_mins, player_maxs, origin);
         let tr = w.player_hull_trace(v1, v2);
-        BspTraceOut::from_world_trace(&tr)
+        self.enrich_inwater(BspTraceOut::from_world_trace(&tr))
     }
-    /// Имя текстуры по точке попадания: nearest texinfo-плоскость
-    /// (`dot(n,endpos)≈dist`, в пределах эпсилона), чей texinfo ведёт
-    /// на именованную текстуру. Данных нет / не найдено → `""`.
+    /// Имя текстуры по точке попадания (`SV_TraceTexture` минимум):
+    /// ближайшая грань world-модели по расстоянию до её плоскости
+    /// (`|dot(n,endpos)-dist| <= TEX_PLANE_EPS`). Грант, чей полигон
+    /// реально содержит точку (проекция на плоскость, ray-cast),
+    /// выигрывает у плоскостного фолбэка; равенство — первая грань.
+    /// Данных нет (нет граней / все безымянны) или точка дальше эпсилона
+    /// от всех плоскостей → `""` честно.
     pub fn trace_texture_name(&self, endpos: Vec3) -> String {
-        // Плоскости hull0 — те же, что у мира; texinfo граней в
-        // минимальном источнике нет (W2-B054 surfaces не несём), честно
-        // пусто, если список имён пуст.
-        let _ = endpos;
-        String::new()
+        let mut contained: Option<(f32, &str)> = None;
+        let mut plane_only: Option<(f32, &str)> = None;
+        for s in &self.tex_surfaces {
+            if s.texture_name.is_empty() { continue; }
+            let d = (dot(&s.plane_normal, &endpos) - s.plane_dist).abs();
+            if d > TEX_PLANE_EPS { continue; }
+            let hit_poly = s.verts.len() >= 3 && point_in_face_poly(&s.verts, &s.plane_normal, endpos);
+            let slot = if hit_poly { &mut contained } else { &mut plane_only };
+            if slot.map_or(true, |(best, _)| d < best) {
+                *slot = Some((d, s.texture_name.as_str()));
+            }
+        }
+        match contained.or(plane_only) {
+            Some((_, name)) => name.to_string(),
+            None => String::new(),
+        }
     }
 }
 
@@ -2578,6 +2726,9 @@ impl BspWorldHulls {
 pub struct BspTraceOut {
     pub allsolid: bool,
     pub startsolid: bool,
+    /// Точка конца в воде: hull0-contents(endpos) ∈ {WATER, SLIME, LAVA}
+    /// (ставит `BspWorldHulls` после трейса; `false` без BSP).
+    pub inwater: bool,
     pub fraction: f32,
     pub endpos: Vec3,
     pub plane_normal: Vec3,
@@ -2590,6 +2741,7 @@ impl BspTraceOut {
         Self {
             allsolid: tr.allsolid,
             startsolid: tr.startsolid,
+            inwater: false, // обогащает вызывающий hull (нужен hull0)
             fraction: tr.fraction,
             endpos: tr.endpos,
             plane_normal: tr.plane_normal,
@@ -2602,6 +2754,7 @@ impl BspTraceOut {
         Self {
             allsolid: false,
             startsolid: false,
+            inwater: false,
             fraction: 1.0,
             endpos: end,
             plane_normal: [0.0, 0.0, 1.0],
@@ -2613,6 +2766,7 @@ impl BspTraceOut {
         TraceRec {
             allsolid: self.allsolid,
             startsolid: self.startsolid,
+            inwater: self.inwater,
             fraction: self.fraction,
             endpos: self.endpos,
             plane: Plane { normal: self.plane_normal, dist: self.plane_dist },
@@ -2785,6 +2939,143 @@ impl SpawnState {
             Some(h) => h.trace_texture_name(endpos),
             None => String::new(),
         }
+    }
+
+    /// Индекс edict в пуле по указателю (-1 = вне пула / NULL).
+    fn pool_index_of(&self, ptr: *mut EdictFfi) -> c_int {
+        if ptr.is_null() { return -1; }
+        let base = self.edicts.as_ptr() as usize;
+        let off = (ptr as usize).wrapping_sub(base);
+        let size = std::mem::size_of::<EdictFfi>();
+        if size == 0 || off % size != 0 { return -1; }
+        let idx = off / size;
+        if idx < self.edicts.len() { idx as c_int } else { -1 }
+    }
+
+    /// AABB сущности для entity-клипа: absmin/absmax, если заданы
+    /// (absmax > absmin по любой оси — линковка DLL/SetSize их ставит
+    /// не всегда), иначе origin+mins..origin+maxs.
+    fn ent_aabb(&self, idx: usize) -> (Vec3, Vec3) {
+        let v = &self.edicts[idx].v;
+        if v.absmax[0] > v.absmin[0] || v.absmax[1] > v.absmin[1] || v.absmax[2] > v.absmin[2] {
+            (v.absmin, v.absmax)
+        } else {
+            (
+                [v.origin[0] + v.mins[0], v.origin[1] + v.mins[1], v.origin[2] + v.mins[2]],
+                [v.origin[0] + v.maxs[0], v.origin[1] + v.maxs[1], v.origin[2] + v.maxs[2]],
+            )
+        }
+    }
+
+    /// Entity-clip по AABB (зеркало W2-B064 `Server::trace_move_local` —
+    /// `SV_ClipToLinks`): slab-entry сегмента `v1→v2` в бокс сущности,
+    /// расширенный на свип-бокс трейса (Минковский: центр пути в
+    /// `[aabb_min-sweep_maxs, aabb_max-sweep_mins]`). Скипы как в B064/C:
+    /// world(0), free, SOLID_NOT/TRIGGER, ignore/skip, owner-пары,
+    /// zero-size touch против sized свипа; `t==0` (старт внутри) и
+    /// `t>=1` — не хит. `only=Some(i)` — клип только этой сущности
+    /// (`SV_ClipMoveToEntity` для TraceModel). Возврат: (idx, t, normal).
+    fn clip_entities(&self, v1: Vec3, v2: Vec3, sweep_mins: Vec3, sweep_maxs: Vec3,
+                     only: Option<usize>, ignore: c_int, skip: c_int) -> Option<(c_int, f32, Vec3)> {
+        let sweep_sized = sweep_mins != sweep_maxs;
+        let ignore_owner = if ignore >= 0 && (ignore as usize) < self.edicts.len() {
+            self.pool_index_of(self.edicts[ignore as usize].v.owner)
+        } else { -1 };
+        let mut best: Option<(c_int, f32, Vec3)> = None;
+        let consider = |idx: usize, best: &mut Option<(c_int, f32, Vec3)>| {
+            if idx == 0 || idx >= self.edicts.len() { return; }
+            let e = &self.edicts[idx];
+            if e.free != 0 { return; }
+            if e.v.solid == SOLID_NOT || e.v.solid == SOLID_TRIGGER { return; }
+            if ignore >= 0 && idx as c_int == ignore { return; }
+            if skip >= 0 && idx as c_int == skip { return; }
+            if ignore_owner >= 0 && idx as c_int == ignore_owner { return; }
+            let owner_idx = self.pool_index_of(e.v.owner);
+            if owner_idx >= 0 && owner_idx == ignore { return; }
+            let (amin, amax) = self.ent_aabb(idx);
+            let touch: Vec3 = [amax[0] - amin[0], amax[1] - amin[1], amax[2] - amin[2]];
+            if sweep_sized && vec_len(&touch) == 0.0 { return; }
+            let lo = [amin[0] - sweep_maxs[0], amin[1] - sweep_maxs[1], amin[2] - sweep_maxs[2]];
+            let hi = [amax[0] - sweep_mins[0], amax[1] - sweep_mins[1], amax[2] - sweep_mins[2]];
+            let Some((t, axis)) = seg_aabb_entry_axis(v1, v2, lo, hi) else { return };
+            if t <= 0.0 || t >= 1.0 { return; }
+            let better = match &*best { None => true, Some((_, bt, _)) => t < *bt };
+            if better {
+                let mut n = [0.0f32; 3];
+                n[axis] = if v2[axis] - v1[axis] > 0.0 { -1.0 } else { 1.0 };
+                *best = Some((idx as c_int, t, n));
+            }
+        };
+        match only {
+            Some(i) => consider(i, &mut best),
+            None => for i in 0..self.edicts.len() { consider(i, &mut best); },
+        }
+        best
+    }
+
+    /// Ближайший хит world vs entity; tie → world (как B064
+    /// `combine_trace`: сущности в C лишь укорачивают трейс).
+    fn combine_world_entity(&self, world: BspTraceOut, v1: Vec3, v2: Vec3,
+                            hit: Option<(c_int, f32, Vec3)>) -> BspTraceOut {
+        let Some((idx, t, nrm)) = hit else { return world };
+        if t >= world.fraction { return world; }
+        let endpos = [
+            v1[0] + (v2[0] - v1[0]) * t,
+            v1[1] + (v2[1] - v1[1]) * t,
+            v1[2] + (v2[2] - v1[2]) * t,
+        ];
+        let inwater = match &self.bsp_hulls {
+            Some(h) => is_water_contents(h.point_contents(endpos)),
+            None => false,
+        };
+        BspTraceOut {
+            allsolid: false,
+            startsolid: false,
+            inwater,
+            fraction: t,
+            endpos,
+            plane_normal: nrm,
+            plane_dist: dot(&nrm, &endpos),
+            ent_index: idx,
+        }
+    }
+
+    /// Свип-бокс hull k для entity-расширения (зеркало `world_for`):
+    /// hull1 — бокс игрока, остальное — точка.
+    fn hull_sweep_box(hull_number: c_int) -> (Vec3, Vec3) {
+        if hull_number == 1 {
+            ([-16.0, -16.0, -36.0], [16.0, 16.0, 36.0])
+        } else {
+            ([0.0; 3], [0.0; 3])
+        }
+    }
+
+    /// `pfnTraceModel` (eiface.h:135): world-трейс hull k + entity-clip
+    /// по AABB одной сущности `ent_index` (`SV_ClipMoveToEntity`-минимум:
+    /// brush-сабмодели/студии честно аппроксимируются своим AABB —
+    /// точного hull-клипа по сабмодели здесь нет). Ближайший хит
+    /// выигрывает, tie → world. `ent_index<=0` — только world.
+    pub fn bsp_trace_model(&self, v1: Vec3, v2: Vec3, hull_number: c_int, ent_index: c_int) -> BspTraceOut {
+        let world = self.bsp_trace_hull(v1, v2, hull_number);
+        if ent_index <= 0 || (ent_index as usize) >= self.edicts.len() { return world; }
+        let (smins, smaxs) = Self::hull_sweep_box(hull_number);
+        let hit = self.clip_entities(v1, v2, smins, smaxs, Some(ent_index as usize), -1, -1);
+        self.combine_world_entity(world, v1, v2, hit)
+    }
+
+    /// `pfnTraceMonsterHull` (eiface.h:135): world-трейс свип-боксом
+    /// сущности `ent_index` (её mins/maxs) + entity-clip по AABB всех
+    /// solid-сущностей пула кроме ignore=`ent_index`/skip (зеркало
+    /// `SV_Move`MOVE_NORMAL в C). Ближайший хит выигрывает, tie → world.
+    pub fn bsp_trace_monster_hull(&self, v1: Vec3, v2: Vec3, ent_index: c_int, skip_index: c_int) -> BspTraceOut {
+        let (mins, maxs) = if ent_index >= 0 && (ent_index as usize) < self.edicts.len() {
+            (self.edicts[ent_index as usize].v.mins, self.edicts[ent_index as usize].v.maxs)
+        } else {
+            ([0.0; 3], [0.0; 3])
+        };
+        let world = self.bsp_trace_box(v1, v2, mins, maxs);
+        let hit = self.clip_entities(v1, v2, mins, maxs, None, ent_index, skip_index);
+        self.combine_world_entity(world, v1, v2, hit)
     }
 
     /// База пула для `globals.pStringBase` (C `SV_AllocStringPool`:3149).
@@ -3970,6 +4261,19 @@ mod spawn_bodies {
     // globals (прежняя спека), И в *ptr (64-bit layout eiface.h:71-83:
     // 4 int, float, vec3, float, vec3, ptr@40, int@48 = 56 байт).
     // Без BSP-hulls — прежняя плоская нейтраль (fraction=1).
+    /// pHit/trace_ent по хиту: world (0) → worldspawn, сущность (>0) →
+    /// её edict; промах (fraction=1 и не startsolid) → NULL.
+    fn hit_edict_ptr(st: &SpawnState, out: &BspTraceOut) -> *mut c_void {
+        if !(out.fraction < 1.0 || out.startsolid || out.allsolid) {
+            return std::ptr::null_mut();
+        }
+        let idx = out.ent_index;
+        if idx >= 0 && (idx as usize) < st.edicts.len() {
+            edict_ptr_in(st, idx as usize) as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        }
+    }
     fn write_trace_result(ptr: *mut c_void, out: &BspTraceOut) {
         if !ptr.is_null() {
             unsafe {
@@ -3981,21 +4285,15 @@ mod spawn_bodies {
                 };
                 wi(0, if out.allsolid { 1 } else { 0 });
                 wi(4, if out.startsolid { 1 } else { 0 });
-                wi(8, 1); // fInOpen (консервативно 1; воду не несём)
-                wi(12, 0); // fInWater
+                wi(8, 1); // fInOpen (консервативно 1)
+                wi(12, if out.inwater { 1 } else { 0 }); // fInWater: hull0-contents(endpos)
                 wf(16, out.fraction);
                 wv(20, &out.endpos);
                 wf(32, out.plane_dist);
                 wv(36, &out.plane_normal);
                 // pHit @48 (align 8 как в ctypes/Rust repr(C): vec_plane_normal
                 // кончается на 48, паддинга нет); iHitgroup @56, sizeof 64.
-                let hit_ptr = with_spawn_state(|st| {
-                    if out.ent_index == 0 && (out.fraction < 1.0 || out.startsolid) {
-                        st.edicts.as_ptr() as *mut c_void
-                    } else {
-                        std::ptr::null_mut()
-                    }
-                });
+                let hit_ptr = with_spawn_state(|st| hit_edict_ptr(st, out));
                 std::ptr::write_unaligned(b.add(48) as *mut *mut c_void, hit_ptr);
                 wi(56, 0); // iHitgroup
             }
@@ -4012,13 +4310,9 @@ mod spawn_bodies {
                 g.trace_endpos = out.endpos;
                 g.trace_plane_normal = out.plane_normal;
                 g.trace_plane_dist = out.plane_dist;
-                g.trace_ent = if out.ent_index == 0 && (out.fraction < 1.0 || out.startsolid) {
-                    st.edicts.as_ptr() as *mut c_void
-                } else {
-                    std::ptr::null_mut()
-                };
+                g.trace_ent = hit_edict_ptr(st, out);
                 g.trace_inopen = if out.fraction >= 1.0 { 1.0 } else { 0.0 };
-                g.trace_inwater = 0.0;
+                g.trace_inwater = if out.inwater { 1.0 } else { 0.0 };
                 g.trace_hitgroup = 0;
                 g.trace_flags = 0;
             }
@@ -4115,22 +4409,23 @@ mod spawn_bodies {
         }
         let s = read_vec3(v1);
         let e = read_vec3(v2);
-        let out = with_spawn_state(|st| {
-            let ev = &st.edicts[idx as usize].v;
-            st.bsp_trace_box(s, e, ev.mins, ev.maxs)
-        });
+        let skip_idx = if _skip.is_null() { -1 } else { with_spawn_state(|st| index_of_ptr(st, _skip as *mut EdictFfi)) };
+        let out = with_spawn_state(|st| st.bsp_trace_monster_hull(s, e, idx, skip_idx));
         let blocked = out.allsolid || out.fraction != 1.0;
         write_trace(ptr, &out);
         if blocked { 1 } else { 0 }
     }
-    extern "C" fn trace_model(v1: *const f32, v2: *const f32, hull_number: c_int, _ent: *mut c_void, ptr: *mut c_void) {
+    extern "C" fn trace_model(v1: *const f32, v2: *const f32, hull_number: c_int, ent: *mut c_void, ptr: *mut c_void) {
         hit(35);
-        // C: SV_ClipMoveToEntity по сабмодели ent. Здесь: только world
-        // hull k (ent игнорируется) — до сабмодельного клипа интегратор.
+        // C: SV_ClipMoveToEntity по сабмодели ent. Здесь: world hull k
+        // + entity-clip по AABB этой сущности (tie -> world); ent NULL
+        // или вне пула -> только world. Студии/brush-точные халлы —
+        // REMAINING интегратору (см. bsp_trace_model).
         let s = read_vec3(v1);
         let e = read_vec3(v2);
         let hn = if (0..=3).contains(&hull_number) { hull_number } else { 0 };
-        let out = with_spawn_state(|st| st.bsp_trace_hull(s, e, hn));
+        let ent_idx = if ent.is_null() { 0 } else { with_spawn_state(|st| index_of_ptr(st, ent as *mut EdictFfi)) };
+        let out = with_spawn_state(|st| st.bsp_trace_model(s, e, hn, ent_idx));
         write_trace(ptr, &out);
     }
     extern "C" fn trace_sphere(v1: *const f32, v2: *const f32, _f_no_monsters: c_int, radius: f32, _skip: *mut c_void, ptr: *mut c_void) {
@@ -6041,7 +6336,104 @@ mod tests {
                 clip_mins: [-16.0, -16.0, -36.0], clip_maxs: [16.0, 16.0, 36.0],
             },
             texinfo_names: Vec::new(),
+            tex_surfaces: Vec::new(),
         }
+    }
+
+    /// Пол z=0 с гранью-текстурой: квадрат 100x100 на плоскости z=0,
+    /// текстура `synthetic/floor` (синтетический BSP-минимум).
+    fn textured_floor_hulls() -> BspWorldHulls {
+        let mut h = flat_floor_hulls();
+        h.tex_surfaces = vec![BspTexSurface {
+            plane_normal: [0.0, 0.0, 1.0],
+            plane_dist: 0.0,
+            texture_name: "synthetic/floor".to_string(),
+            verts: vec![
+                [-50.0, -50.0, 0.0], [50.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0], [-50.0, 50.0, 0.0],
+            ],
+        }];
+        h
+    }
+
+    #[test]
+    fn bsp_trace_texture_synthetic_plane_and_polygon() {
+        let mut st = SpawnState::new(8, 2);
+        st.set_bsp_hulls(textured_floor_hulls());
+        // Точка на плоскости внутри полигона -> имя текстуры.
+        assert_eq!(st.bsp_trace_texture_name([0.0, 0.0, 0.0]), "synthetic/floor");
+        // Точка на той же плоскости, но вне полигона: плоскостной
+        // минимум (ближайшая грань по |dot-dist|) всё ещё честен.
+        assert_eq!(st.bsp_trace_texture_name([200.0, 0.0, 0.0]), "synthetic/floor");
+        // Далеко от плоскости (dist=500) -> честная пустота.
+        assert_eq!(st.bsp_trace_texture_name([0.0, 0.0, 500.0]), "");
+        // Сквозной трейс: endpos на полу -> то же имя.
+        let out = st.bsp_trace_line([0.0, 0.0, 100.0], [0.0, 0.0, -100.0]);
+        assert_eq!(st.bsp_trace_texture_name(out.endpos), "synthetic/floor");
+    }
+
+    #[test]
+    fn bsp_trace_model_and_monster_hull_entity_clip_nearer_than_wall() {
+        // Пол z=0 (world), ent2 — solid AABB на оси x. Entity-хит ближе
+        // свободного конца трейса обязан выиграть; мимо бокса — world.
+        let mut st = SpawnState::new(16, 2);
+        st.set_bsp_hulls(flat_floor_hulls());
+        st.init_edict_in_pool(2);
+        st.edicts[2].free = 0;
+        st.edicts[2].v.solid = SOLID_BBOX;
+        st.edicts[2].v.absmin = [50.0, -10.0, 40.0];
+        st.edicts[2].v.absmax = [60.0, 10.0, 60.0];
+        st.edicts[2].v.origin = [55.0, 0.0, 50.0];
+        // TraceModel по ent2: горизонталь x 0->200 на z=50: entity на
+        // x=50 ближе свободного конца (world fraction=1) -> хит ent2.
+        let m = st.bsp_trace_model([0.0, 0.0, 50.0], [200.0, 0.0, 50.0], 0, 2);
+        assert_eq!(m.ent_index, 2, "entity-хит обязан выиграть: {:?}", m.endpos);
+        assert!(m.endpos[0] > 49.0 && m.endpos[0] < 51.0, "endpos={:?}", m.endpos);
+        assert!(m.fraction < 1.0);
+        // TraceModel мимо бокса (z=90 выше absmax): только world, промах.
+        let miss = st.bsp_trace_model([0.0, 0.0, 90.0], [200.0, 0.0, 90.0], 0, 2);
+        assert_eq!(miss.fraction, 1.0);
+        assert_eq!(miss.ent_index, 0);
+        // TraceMonsterHull (ignore=1): свип-бокс игрока находит ent2.
+        let mh = st.bsp_trace_monster_hull([0.0, 0.0, 50.0], [200.0, 0.0, 50.0], 1, -1);
+        assert_eq!(mh.ent_index, 2, "monster hull обязан бить entity: {:?}", mh.endpos);
+        // Вниз на пол (world) при ent2 в стороне — world-хит.
+        let down = st.bsp_trace_model([0.0, 0.0, 100.0], [0.0, 0.0, -100.0], 0, 2);
+        assert!(down.fraction < 1.0);
+        assert_eq!(down.ent_index, 0, "пол — world: {:?}", down);
+        assert!(down.endpos[2].abs() < 1.0);
+    }
+
+    #[test]
+    fn bsp_trace_inwater_from_end_contents() {
+        // hull0: front (z>=0) WATER(-3), back SOLID. Трейс, кончающийся
+        // в воде (fraction=1, endpos в воде), обязан нести inwater.
+        let mut st = SpawnState::new(8, 2);
+        let plane = w2_b074::HullPlane { normal: [0.0, 0.0, 1.0], dist: 0.0, typ: 2 };
+        let node = w2_b074::HullClipNode { planenum: 0, children: [-3, -2] };
+        let mk = |clip_mins: Vec3, clip_maxs: Vec3| w2_b074::BspHullData {
+            planes: vec![plane], clipnodes: vec![node.clone()],
+            firstclipnode: 0, lastclipnode: 0, clip_mins, clip_maxs,
+        };
+        st.set_bsp_hulls(BspWorldHulls {
+            hull0: mk([0.0; 3], [0.0; 3]),
+            hull1: mk([-16.0, -16.0, -36.0], [16.0, 16.0, 36.0]),
+            texinfo_names: Vec::new(),
+            tex_surfaces: Vec::new(),
+        });
+        assert!(is_water_contents(-3) && is_water_contents(-4) && is_water_contents(-5));
+        assert!(!is_water_contents(-1) && !is_water_contents(-2) && !is_water_contents(0));
+        // Конец в воде (z=50 > 0): fraction=1, но inwater=true.
+        let wet = st.bsp_trace_line([0.0, 0.0, 100.0], [0.0, 0.0, 50.0]);
+        assert_eq!(wet.fraction, 1.0);
+        assert!(wet.inwater, "endpos в воде обязан ставить inwater: {:?}", wet.endpos);
+        let rec = wet.to_rec();
+        assert!(rec.inwater);
+        assert_eq!(trace_to_result(&rec).f_in_water, 1);
+        // Старт в твёрдом: endpos=start в solid — не вода.
+        let inside = st.bsp_trace_line([0.0, 0.0, -50.0], [0.0, 0.0, 100.0]);
+        assert!(inside.startsolid);
+        assert!(!inside.inwater, "endpos=start в solid, не вода");
     }
 
     #[test]

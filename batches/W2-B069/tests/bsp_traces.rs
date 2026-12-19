@@ -56,8 +56,8 @@ fn bsp_traces_real_awp_lego_spawn() {
     // Вверх — свободно.
     let up = st.bsp_trace_line(eye, [eye[0], eye[1], eye[2] + 500.0]);
     assert_eq!(up.fraction, 1.0);
-    // Текстура: texinfo-имён в минимальном источнике нет → пустая строка честно.
+    // Текстура: SV_TraceTexture по поверхностям world-модели (texinfo).
     let tex = st.bsp_trace_texture_name(down0.endpos);
     eprintln!("live trace_texture_name={tex:?}");
-    assert_eq!(tex, "");
+    assert!(!tex.is_empty(), "texinfo-имя обязано находиться на полу спавна");
 }
